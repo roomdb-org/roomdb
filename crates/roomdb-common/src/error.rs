@@ -41,6 +41,10 @@ pub enum Error {
     #[error("a transaction is already active")]
     TransactionActive,
 
+    /// Another open transaction holds a lock this operation needs. Retry after it ends.
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     /// The operation is not implemented yet for this backend.
     #[error("not supported yet: {0}")]
     Unsupported(&'static str),

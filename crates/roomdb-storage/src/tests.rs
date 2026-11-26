@@ -1,22 +1,25 @@
-//! Storage tests, including the M2 gate: a crash suite that checks committed data
-//! survives every crash and uncommitted data never does.
+//! Storage tests, including the crash suite: committed data survives every crash,
+//! uncommitted data never does, and interleaved transactions never disturb each other.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use roomdb_common::{Error, Rng};
 use roomdb_sim::{CrashMode, SimVfs, SplitMix64};
 
-use crate::BTree;
+use crate::{BTree, TxnId};
 
 const PATH: &str = "db";
 const PAGE: u32 = 4096;
+const SLOTS: usize = 3;
+/// Stands in for a transaction id that is not open. The engine must reject it.
+const DEAD: TxnId = u64::MAX;
 
 fn model_entries(model: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> {
     model.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-/// How a crash treats unsynced writes. Mirrors [`CrashMode`] with a strategy-friendly shape.
+/// How a crash treats unsynced writes.
 #[derive(Debug, Clone, Copy)]
 enum Pick {
     Drop,
@@ -36,12 +39,13 @@ impl Pick {
 
 #[derive(Debug, Clone)]
 enum Op {
-    Begin,
-    Commit,
-    Rollback,
-    Put(Vec<u8>, Vec<u8>),
-    Delete(Vec<u8>),
-    Get(Vec<u8>),
+    /// Starts a transaction in a slot. Ignored if the slot is busy.
+    Begin(usize),
+    Commit(usize),
+    Rollback(usize),
+    Put(usize, Vec<u8>, Vec<u8>),
+    Delete(usize, Vec<u8>),
+    Get(usize, Vec<u8>),
     Checkpoint,
     Crash(Pick),
     Reopen,
@@ -67,14 +71,18 @@ fn pick() -> impl Strategy<Value = Pick> {
     ]
 }
 
+fn slot() -> impl Strategy<Value = usize> {
+    0..SLOTS
+}
+
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        2 => Just(Op::Begin),
-        3 => Just(Op::Commit),
-        1 => Just(Op::Rollback),
-        10 => (key(), value()).prop_map(|(k, v)| Op::Put(k, v)),
-        3 => key().prop_map(Op::Delete),
-        2 => key().prop_map(Op::Get),
+        3 => slot().prop_map(Op::Begin),
+        3 => slot().prop_map(Op::Commit),
+        2 => slot().prop_map(Op::Rollback),
+        10 => (slot(), key(), value()).prop_map(|(s, k, v)| Op::Put(s, k, v)),
+        3 => (slot(), key()).prop_map(|(s, k)| Op::Delete(s, k)),
+        2 => (slot(), key()).prop_map(|(s, k)| Op::Get(s, k)),
         1 => Just(Op::Checkpoint),
         2 => pick().prop_map(Op::Crash),
         1 => Just(Op::Reopen),
@@ -82,13 +90,22 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
+/// Model state for one open transaction.
+#[derive(Debug, Default)]
+struct SlotModel {
+    id: Option<TxnId>,
+    /// Keys this transaction has locked, which is every key it has touched.
+    touched: BTreeSet<Vec<u8>>,
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 300, ..ProptestConfig::default() })]
 
-    /// Model: `committed` is what must survive any crash; `live` is what the tree
-    /// shows now, which differs only while a transaction is open.
+    /// Model. `committed` is what must survive any crash. `live` is what the tree
+    /// shows now. Each key is locked by one open transaction, so a key's live value
+    /// is either the committed value or the value written by its lock holder.
     #[test]
-    fn committed_data_survives_every_crash_and_uncommitted_data_never_does(
+    fn interleaved_transactions_are_isolated_and_durable(
         ops in prop::collection::vec(op(), 1..300),
         cache in 2usize..=8,
     ) {
@@ -96,62 +113,90 @@ proptest! {
         let mut tree = Some(BTree::create(&vfs, PATH, PAGE, cache).unwrap());
         let mut committed: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let mut live = committed.clone();
-        let mut active = false;
+        let mut slots: Vec<SlotModel> = (0..SLOTS).map(|_| SlotModel::default()).collect();
+        let mut locks: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
 
         for op in ops {
             match op {
-                Op::Begin => {
-                    let r = tree.as_mut().unwrap().begin();
-                    if active {
-                        prop_assert!(matches!(r, Err(Error::TransactionActive)));
-                    } else {
-                        r.unwrap();
-                        active = true;
+                Op::Begin(s) => {
+                    if slots[s].id.is_none() {
+                        slots[s].id = Some(tree.as_mut().unwrap().begin().unwrap());
                     }
                 }
-                Op::Commit => {
-                    let r = tree.as_mut().unwrap().commit();
-                    if active {
+                Op::Commit(s) => {
+                    let id = slots[s].id.unwrap_or(DEAD);
+                    let r = tree.as_mut().unwrap().commit(id);
+                    if slots[s].id.is_some() {
                         r.unwrap();
-                        committed = live.clone();
-                        active = false;
-                    } else {
-                        prop_assert!(matches!(r, Err(Error::NoTransaction)));
-                    }
-                }
-                Op::Rollback => {
-                    let r = tree.as_mut().unwrap().rollback();
-                    if active {
-                        r.unwrap();
-                        live = committed.clone();
-                        active = false;
+                        for k in std::mem::take(&mut slots[s].touched) {
+                            match live.get(&k) {
+                                Some(v) => { committed.insert(k.clone(), v.clone()); }
+                                None => { committed.remove(&k); }
+                            }
+                            locks.remove(&k);
+                        }
+                        slots[s].id = None;
                     } else {
                         prop_assert!(matches!(r, Err(Error::NoTransaction)));
                     }
                 }
-                Op::Put(k, v) => {
-                    let r = tree.as_mut().unwrap().put(&k, &v);
-                    if active {
+                Op::Rollback(s) => {
+                    let id = slots[s].id.unwrap_or(DEAD);
+                    let r = tree.as_mut().unwrap().rollback(id);
+                    if slots[s].id.is_some() {
                         r.unwrap();
-                        live.insert(k, v);
+                        for k in std::mem::take(&mut slots[s].touched) {
+                            match committed.get(&k) {
+                                Some(v) => { live.insert(k.clone(), v.clone()); }
+                                None => { live.remove(&k); }
+                            }
+                            locks.remove(&k);
+                        }
+                        slots[s].id = None;
                     } else {
                         prop_assert!(matches!(r, Err(Error::NoTransaction)));
                     }
                 }
-                Op::Delete(k) => {
-                    let present = live.contains_key(&k);
-                    let r = tree.as_mut().unwrap().delete(&k);
-                    if active {
+                Op::Put(s, k, v) => {
+                    let id = slots[s].id.unwrap_or(DEAD);
+                    let r = tree.as_mut().unwrap().put(id, &k, &v);
+                    if slots[s].id.is_none() {
+                        prop_assert!(matches!(r, Err(Error::NoTransaction)));
+                    } else if locks.get(&k).is_some_and(|&owner| owner != s) {
+                        prop_assert!(matches!(r, Err(Error::Conflict(_))));
+                    } else {
+                        r.unwrap();
+                        live.insert(k.clone(), v);
+                        locks.insert(k.clone(), s);
+                        slots[s].touched.insert(k);
+                    }
+                }
+                Op::Delete(s, k) => {
+                    let id = slots[s].id.unwrap_or(DEAD);
+                    let r = tree.as_mut().unwrap().delete(id, &k);
+                    if slots[s].id.is_none() {
+                        prop_assert!(matches!(r, Err(Error::NoTransaction)));
+                    } else if locks.get(&k).is_some_and(|&owner| owner != s) {
+                        prop_assert!(matches!(r, Err(Error::Conflict(_))));
+                    } else {
+                        let present = live.remove(&k).is_some();
                         prop_assert_eq!(r.unwrap(), present);
-                        live.remove(&k);
-                    } else if present {
-                        prop_assert!(matches!(r, Err(Error::NoTransaction)));
-                    } else {
-                        prop_assert!(!r.unwrap());
+                        locks.insert(k.clone(), s);
+                        slots[s].touched.insert(k);
                     }
                 }
-                Op::Get(k) => {
-                    prop_assert_eq!(tree.as_mut().unwrap().get(&k).unwrap(), live.get(&k).cloned());
+                Op::Get(s, k) => {
+                    let id = slots[s].id.unwrap_or(DEAD);
+                    let r = tree.as_mut().unwrap().get(id, &k);
+                    if slots[s].id.is_none() {
+                        prop_assert!(matches!(r, Err(Error::NoTransaction)));
+                    } else if locks.get(&k).is_some_and(|&owner| owner != s) {
+                        prop_assert!(matches!(r, Err(Error::Conflict(_))));
+                    } else {
+                        prop_assert_eq!(r.unwrap(), live.get(&k).cloned());
+                        locks.insert(k.clone(), s);
+                        slots[s].touched.insert(k);
+                    }
                 }
                 Op::Checkpoint => {
                     tree.as_mut().unwrap().checkpoint().unwrap();
@@ -161,18 +206,20 @@ proptest! {
                     vfs.crash(p.mode());
                     tree = Some(BTree::open(&vfs, PATH, cache).unwrap());
                     live = committed.clone();
-                    active = false;
+                    slots = (0..SLOTS).map(|_| SlotModel::default()).collect();
+                    locks.clear();
                     let t = tree.as_mut().unwrap();
                     t.check().unwrap();
                     prop_assert_eq!(t.entries().unwrap(), model_entries(&committed));
                 }
                 Op::Reopen => {
-                    // A clean close with a transaction still open: its records are in the
-                    // log, so recovery must undo them.
+                    // A clean close with transactions still open: their records are in
+                    // the log, so recovery must undo them.
                     tree.take();
                     tree = Some(BTree::open(&vfs, PATH, cache).unwrap());
                     live = committed.clone();
-                    active = false;
+                    slots = (0..SLOTS).map(|_| SlotModel::default()).collect();
+                    locks.clear();
                     let t = tree.as_mut().unwrap();
                     t.check().unwrap();
                     prop_assert_eq!(t.entries().unwrap(), model_entries(&committed));
@@ -185,6 +232,7 @@ proptest! {
             }
         }
 
+        // Finish: the tree must show exactly the live state, and a crash must keep the committed state.
         let t = tree.as_mut().unwrap();
         t.check().unwrap();
         prop_assert_eq!(t.entries().unwrap(), model_entries(&live));
@@ -192,17 +240,56 @@ proptest! {
 }
 
 #[test]
+fn rollback_of_one_transaction_leaves_neighbours_in_the_same_pages_intact() {
+    // Keys share leaves, so byte-level undo would corrupt the neighbour. Logical undo must not.
+    let vfs = SimVfs::new();
+    let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+    let a = tree.begin().unwrap();
+    let b = tree.begin().unwrap();
+    for i in 0..60u32 {
+        if i % 2 == 0 {
+            tree.put(a, &i.to_be_bytes(), &[1u8; 30]).unwrap();
+        } else {
+            tree.put(b, &i.to_be_bytes(), &[2u8; 30]).unwrap();
+        }
+    }
+    tree.rollback(a).unwrap();
+    tree.commit(b).unwrap();
+    tree.check().unwrap();
+    let entries = tree.entries().unwrap();
+    let expected: Vec<(Vec<u8>, Vec<u8>)> = (0..60u32)
+        .filter(|i| i % 2 == 1)
+        .map(|i| (i.to_be_bytes().to_vec(), vec![2u8; 30]))
+        .collect();
+    assert_eq!(entries, expected);
+}
+
+#[test]
+fn key_locks_fail_fast_and_release_at_commit() {
+    let vfs = SimVfs::new();
+    let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+    let a = tree.begin().unwrap();
+    let b = tree.begin().unwrap();
+    tree.put(a, b"k", b"1").unwrap();
+    assert!(matches!(tree.get(b, b"k"), Err(Error::Conflict(_))));
+    assert!(matches!(tree.put(b, b"k", b"2"), Err(Error::Conflict(_))));
+    tree.commit(a).unwrap();
+    assert_eq!(tree.get(b, b"k").unwrap(), Some(b"1".to_vec()));
+    tree.commit(b).unwrap();
+}
+
+#[test]
 fn uncommitted_changes_written_by_a_checkpoint_are_undone_after_a_crash() {
     for seed in 0..20 {
         let vfs = SimVfs::new();
         let mut tree = BTree::create(&vfs, PATH, PAGE, 4).unwrap();
-        tree.begin().unwrap();
-        tree.put(b"kept", b"1").unwrap();
-        tree.commit().unwrap();
+        let t = tree.begin().unwrap();
+        tree.put(t, b"kept", b"1").unwrap();
+        tree.commit(t).unwrap();
 
-        tree.begin().unwrap();
-        tree.put(b"lost", b"2").unwrap();
-        tree.delete(b"kept").unwrap();
+        let t = tree.begin().unwrap();
+        tree.put(t, b"lost", b"2").unwrap();
+        tree.delete(t, b"kept").unwrap();
         // Checkpoint writes the open transaction's changes into the data file.
         tree.checkpoint().unwrap();
         drop(tree);
@@ -227,22 +314,22 @@ fn committed_data_survives_torn_page_writes() {
         let mut tree = BTree::create(&vfs, PATH, PAGE, 2).unwrap();
         let mut expected = BTreeMap::new();
         for batch in 0..6u32 {
-            tree.begin().unwrap();
+            let t = tree.begin().unwrap();
             for i in 0..80u32 {
                 let k = (batch * 80 + i).to_be_bytes().to_vec();
                 let v = vec![(i % 251) as u8; 200];
-                tree.put(&k, &v).unwrap();
+                tree.put(t, &k, &v).unwrap();
                 expected.insert(k, v);
             }
-            tree.commit().unwrap();
+            tree.commit(t).unwrap();
             if batch == 2 {
                 tree.checkpoint().unwrap();
             }
         }
         // An unfinished transaction that touches many pages, then a crash.
-        tree.begin().unwrap();
+        let t = tree.begin().unwrap();
         for i in 0..80u32 {
-            tree.put(&(i * 3).to_be_bytes(), &[0xEE; 100]).unwrap();
+            tree.put(t, &(i * 3).to_be_bytes(), &[0xEE; 100]).unwrap();
         }
         drop(tree);
         vfs.crash(CrashMode::Torn(seed));
@@ -271,11 +358,11 @@ fn thirty_thousand_keys_split_delete_and_survive_crash() {
     }
 
     for chunk in order.chunks(1000) {
-        tree.begin().unwrap();
+        let t = tree.begin().unwrap();
         for &k in chunk {
-            tree.put(&k.to_be_bytes(), &[k as u8; 40]).unwrap();
+            tree.put(t, &k.to_be_bytes(), &[k as u8; 40]).unwrap();
         }
-        tree.commit().unwrap();
+        tree.commit(t).unwrap();
     }
     tree.check().unwrap();
     tree.checkpoint().unwrap();
@@ -284,19 +371,21 @@ fn thirty_thousand_keys_split_delete_and_survive_crash() {
     let mut tree = BTree::open(&vfs, PATH, 32).unwrap();
     tree.check().unwrap();
     assert_eq!(tree.entries().unwrap().len(), n as usize);
+    let t = tree.begin().unwrap();
     assert_eq!(
-        tree.get(&12_345u32.to_be_bytes()).unwrap(),
+        tree.get(t, &12_345u32.to_be_bytes()).unwrap(),
         Some(vec![12_345u32 as u8; 40])
     );
+    tree.commit(t).unwrap();
 
     let evens: Vec<u32> = order.iter().copied().filter(|k| k % 2 == 0).collect();
     let odds: Vec<u32> = order.iter().copied().filter(|k| k % 2 == 1).collect();
     for chunk in evens.chunks(1000).chain(odds.chunks(1000)) {
-        tree.begin().unwrap();
+        let t = tree.begin().unwrap();
         for &k in chunk {
-            assert!(tree.delete(&k.to_be_bytes()).unwrap());
+            assert!(tree.delete(t, &k.to_be_bytes()).unwrap());
         }
-        tree.commit().unwrap();
+        tree.commit(t).unwrap();
     }
     tree.check().unwrap();
     assert!(tree.entries().unwrap().is_empty());
@@ -309,15 +398,22 @@ fn thirty_thousand_keys_split_delete_and_survive_crash() {
 }
 
 #[test]
-fn writes_need_a_transaction_and_transactions_do_not_nest() {
+fn writes_need_a_transaction_and_ids_are_checked() {
     let vfs = SimVfs::new();
     let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
-    assert!(matches!(tree.put(b"k", b"v"), Err(Error::NoTransaction)));
-    tree.begin().unwrap();
-    assert!(matches!(tree.begin(), Err(Error::TransactionActive)));
-    tree.put(b"k", b"v").unwrap();
-    tree.commit().unwrap();
-    assert_eq!(tree.get(b"k").unwrap(), Some(b"v".to_vec()));
+    assert!(matches!(
+        tree.put(DEAD, b"k", b"v"),
+        Err(Error::NoTransaction)
+    ));
+    let t = tree.begin().unwrap();
+    let u = tree.begin().unwrap();
+    assert_ne!(t, u, "transaction ids must be unique");
+    tree.put(t, b"k", b"v").unwrap();
+    tree.commit(t).unwrap();
+    assert!(matches!(tree.commit(t), Err(Error::NoTransaction)));
+    tree.rollback(u).unwrap();
+    let reader = tree.begin().unwrap();
+    assert_eq!(tree.get(reader, b"k").unwrap(), Some(b"v".to_vec()));
 }
 
 #[test]
@@ -335,20 +431,20 @@ fn limits_and_page_sizes_are_enforced() {
     let mut tree = BTree::create(&vfs, "c", PAGE, 8).unwrap();
     assert_eq!(tree.max_key_len(), 512);
     assert_eq!(tree.max_value_len(), 1024);
-    tree.begin().unwrap();
+    let t = tree.begin().unwrap();
     assert!(matches!(
-        tree.put(&[0u8; 513], b"v"),
+        tree.put(t, &[0u8; 513], b"v"),
         Err(Error::KeyTooLarge { len: 513, max: 512 })
     ));
     assert!(matches!(
-        tree.put(b"k", &[0u8; 1025]),
+        tree.put(t, b"k", &[0u8; 1025]),
         Err(Error::ValueTooLarge {
             len: 1025,
             max: 1024
         })
     ));
-    tree.put(&[0u8; 512], &[0u8; 1024]).unwrap();
-    tree.commit().unwrap();
+    tree.put(t, &[0u8; 512], &[0u8; 1024]).unwrap();
+    tree.commit(t).unwrap();
     tree.check().unwrap();
 }
 
@@ -372,17 +468,22 @@ mod os_backend {
         let vfs = OsVfs;
         {
             let mut tree = BTree::create(&vfs, p, 8192, 16).unwrap();
-            tree.begin().unwrap();
+            let t = tree.begin().unwrap();
             for i in 0..2000u32 {
-                tree.put(&i.to_be_bytes(), &[i as u8; 64]).unwrap();
+                tree.put(t, &i.to_be_bytes(), &[i as u8; 64]).unwrap();
             }
-            tree.commit().unwrap();
+            tree.commit(t).unwrap();
             tree.checkpoint().unwrap();
         }
         let mut tree = BTree::open(&vfs, p, 16).unwrap();
         tree.check().unwrap();
         assert_eq!(tree.entries().unwrap().len(), 2000);
-        assert_eq!(tree.get(&7u32.to_be_bytes()).unwrap(), Some(vec![7u8; 64]));
+        let t = tree.begin().unwrap();
+        assert_eq!(
+            tree.get(t, &7u32.to_be_bytes()).unwrap(),
+            Some(vec![7u8; 64])
+        );
+        tree.commit(t).unwrap();
     }
 
     #[test]
@@ -393,12 +494,15 @@ mod os_backend {
         let vfs = OsVfs;
         {
             let mut tree = BTree::create(&vfs, p, PAGE, 8).unwrap();
-            tree.begin().unwrap();
-            tree.put(b"k", b"v").unwrap();
-            tree.commit().unwrap();
+            let t = tree.begin().unwrap();
+            tree.put(t, b"k", b"v").unwrap();
+            tree.commit(t).unwrap();
         }
         let mut tree = BTree::open(&vfs, p, 8).unwrap();
-        assert_eq!(tree.get(b"k").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(
+            tree.entries().unwrap(),
+            vec![(b"k".to_vec(), b"v".to_vec())]
+        );
     }
 
     #[test]
@@ -409,9 +513,9 @@ mod os_backend {
         let vfs = OsVfs;
         {
             let mut tree = BTree::create(&vfs, p, PAGE, 8).unwrap();
-            tree.begin().unwrap();
-            tree.put(b"k", b"v").unwrap();
-            tree.commit().unwrap();
+            let t = tree.begin().unwrap();
+            tree.put(t, b"k", b"v").unwrap();
+            tree.commit(t).unwrap();
             tree.checkpoint().unwrap();
         }
         // Page 1 is the root leaf and starts at offset `PAGE`. Flip one bit in its body.
@@ -421,6 +525,7 @@ mod os_backend {
         std::fs::write(p, bytes).unwrap();
 
         let mut tree = BTree::open(&vfs, p, 8).unwrap();
-        assert!(matches!(tree.get(b"k"), Err(Error::Corrupt(_))));
+        let t = tree.begin().unwrap();
+        assert!(matches!(tree.get(t, b"k"), Err(Error::Corrupt(_))));
     }
 }

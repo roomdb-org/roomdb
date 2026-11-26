@@ -31,6 +31,7 @@ pub use roomdb_common::{Error, Result, Vfs, VfsFile};
 pub use roomdb_storage::os::{OsFile, OsVfs, SystemClock};
 
 use roomdb_storage::BTree;
+use roomdb_storage::TxnId;
 
 /// Settings for creating or opening a database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,16 +78,20 @@ impl<V: Vfs> Database<V> {
 
     /// Starts a transaction. Dropping it without committing rolls it back.
     pub fn begin(&mut self) -> Result<Transaction<'_, V>> {
-        self.tree.begin()?;
+        let id = self.tree.begin()?;
         Ok(Transaction {
             tree: &mut self.tree,
+            id,
             finished: false,
         })
     }
 
     /// Returns the value for `key`, if present.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.tree.get(key)
+        let mut tx = self.begin()?;
+        let value = tx.get(key)?;
+        tx.commit()?;
+        Ok(value)
     }
 
     /// Inserts or replaces `key` in its own transaction.
@@ -121,46 +126,50 @@ impl<V: Vfs> Database<V> {
 }
 
 /// An open transaction. Commit it to make its changes durable; otherwise it is rolled back.
+///
+/// The facade allows one transaction at a time, because it borrows the database.
+/// The storage layer already supports several open transactions by id.
 #[derive(Debug)]
 pub struct Transaction<'a, V: Vfs> {
     tree: &'a mut BTree<V>,
+    id: TxnId,
     finished: bool,
 }
 
 impl<V: Vfs> Transaction<'_, V> {
     /// Returns the value for `key`, including changes made in this transaction.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.tree.get(key)
+        self.tree.get(self.id, key)
     }
 
     /// Inserts or replaces `key`.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.tree.put(key, value)
+        self.tree.put(self.id, key, value)
     }
 
     /// Removes `key`. Returns whether it was present.
     pub fn delete(&mut self, key: &[u8]) -> Result<bool> {
-        self.tree.delete(key)
+        self.tree.delete(self.id, key)
     }
 
     /// Makes the transaction's changes durable. Returns once they are in the log on disk.
     pub fn commit(mut self) -> Result<()> {
         self.finished = true;
-        self.tree.commit()
+        self.tree.commit(self.id)
     }
 
     /// Discards the transaction's changes.
     pub fn rollback(mut self) -> Result<()> {
         self.finished = true;
-        self.tree.rollback()
+        self.tree.rollback(self.id)
     }
 }
 
 impl<V: Vfs> Drop for Transaction<'_, V> {
     fn drop(&mut self) {
         if !self.finished {
-            // Nothing useful to do with an error in drop; the log keeps the rollback safe to retry.
-            let _ = self.tree.rollback();
+            // Nothing useful to do with an error in drop; recovery rolls back any leftovers.
+            let _ = self.tree.rollback(self.id);
         }
     }
 }
@@ -189,7 +198,7 @@ mod tests {
         }
         {
             let mut tx = db.begin().unwrap();
-            tx.put(b"also-lost", b"3").unwrap();
+            tx.put(b"also-kept", b"3").unwrap();
             tx.commit().unwrap();
         }
         drop(db);
@@ -198,7 +207,7 @@ mod tests {
         let mut db = Database::open(&vfs, "db", Options::default()).unwrap();
         assert_eq!(db.get(b"kept").unwrap(), Some(b"1".to_vec()));
         assert_eq!(db.get(b"lost").unwrap(), None);
-        assert_eq!(db.get(b"also-lost").unwrap(), Some(b"3".to_vec()));
+        assert_eq!(db.get(b"also-kept").unwrap(), Some(b"3".to_vec()));
     }
 
     #[test]

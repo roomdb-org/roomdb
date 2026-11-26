@@ -11,7 +11,7 @@ use crate::pager::{PageId, corrupt, le32, le64};
 /// Log sequence number: the position of a record in the logical log.
 pub(crate) type Lsn = u64;
 /// Transaction identifier. Assigned from the log position when the transaction begins.
-pub(crate) type TxnId = u64;
+pub type TxnId = u64;
 
 const MAGIC: &[u8; 8] = b"ROOMWAL1";
 pub(crate) const HEADER_LEN: u64 = 64;
@@ -50,6 +50,39 @@ pub(crate) enum Record {
     Abort { txn: TxnId, prev: Lsn },
     /// Written by a checkpoint: the transactions still open, with their last records.
     Checkpoint { active: Vec<(TxnId, Lsn)> },
+    /// Start of a transaction. Its LSN is the transaction id, so ids are unique.
+    Begin { txn: TxnId },
+    /// Logical record of a key operation. Undo restores `old` for `key`, or removes
+    /// the key if `old` is `None`. `prev` is the transaction's last record before the
+    /// operation, so undo skips the operation's physical changes.
+    Op {
+        txn: TxnId,
+        prev: Lsn,
+        key: Vec<u8>,
+        old: Option<Vec<u8>>,
+    },
+    /// Marks an undo of an `Op` as finished. `undo_next` is the next record to undo.
+    Compensate {
+        txn: TxnId,
+        prev: Lsn,
+        undo_next: Lsn,
+    },
+}
+
+impl Record {
+    /// The transaction this record belongs to, if any.
+    pub(crate) fn txn(&self) -> Option<TxnId> {
+        match self {
+            Record::Update { txn, .. }
+            | Record::Clr { txn, .. }
+            | Record::Commit { txn, .. }
+            | Record::Abort { txn, .. }
+            | Record::Begin { txn }
+            | Record::Op { txn, .. }
+            | Record::Compensate { txn, .. } => Some(*txn),
+            Record::FullPage { .. } | Record::Checkpoint { .. } => None,
+        }
+    }
 }
 
 impl Record {
@@ -111,6 +144,38 @@ impl Record {
                     put_u64(&mut b, *last);
                 }
             }
+            Record::Begin { txn } => {
+                b.push(7);
+                put_u64(&mut b, *txn);
+            }
+            Record::Op {
+                txn,
+                prev,
+                key,
+                old,
+            } => {
+                b.push(8);
+                put_u64(&mut b, *txn);
+                put_u64(&mut b, *prev);
+                put_bytes(&mut b, key);
+                match old {
+                    None => b.push(0),
+                    Some(v) => {
+                        b.push(1);
+                        put_bytes(&mut b, v);
+                    }
+                }
+            }
+            Record::Compensate {
+                txn,
+                prev,
+                undo_next,
+            } => {
+                b.push(9);
+                put_u64(&mut b, *txn);
+                put_u64(&mut b, *prev);
+                put_u64(&mut b, *undo_next);
+            }
         }
         b
     }
@@ -154,6 +219,28 @@ impl Record {
                 }
                 Record::Checkpoint { active }
             }
+            7 => Record::Begin { txn: c.u64()? },
+            8 => {
+                let txn = c.u64()?;
+                let prev = c.u64()?;
+                let key = c.bytes()?;
+                let old = match c.u8()? {
+                    0 => None,
+                    1 => Some(c.bytes()?),
+                    flag => return Err(corrupt(format!("bad presence flag {flag}"))),
+                };
+                Record::Op {
+                    txn,
+                    prev,
+                    key,
+                    old,
+                }
+            }
+            9 => Record::Compensate {
+                txn: c.u64()?,
+                prev: c.u64()?,
+                undo_next: c.u64()?,
+            },
             other => return Err(corrupt(format!("unknown record type {other}"))),
         };
         if c.pos != bytes.len() {

@@ -1,19 +1,19 @@
-//! Storage engine: pages, the log and the control file, with transactions,
-//! checkpoints and crash recovery.
+//! Storage engine: pages, the log and the control file, with several open
+//! transactions, checkpoints, and the physical half of crash recovery.
 //!
 //! The protocol:
 //!
-//! * Each page change in a transaction is logged before it is applied in memory.
-//!   The first change to a page after a checkpoint also logs the page's full
-//!   image, so recovery can rebuild a page that a torn write damaged.
-//! * Commit makes the log durable. A page reaches the data file only after the log
-//!   records that describe it are durable, so uncommitted changes sit in memory
-//!   until a checkpoint writes them out.
-//! * Recovery redoes the log from the last checkpoint, then undoes transactions that
-//!   never committed. Undo logs compensation records, so a crash during recovery
-//!   is safe to recover from again.
-//!
-//! Limitation: the log is never truncated, so recovery time grows with history.
+//! * Each page change is logged before it is applied in memory, tagged with its
+//!   transaction. The first change to a page after a checkpoint also logs the
+//!   page's full image, so recovery can rebuild a page a torn write damaged.
+//! * A key operation is logged as one logical `Op` record after its physical
+//!   changes. Undoing an `Op` runs the inverse operation by key (see `btree`), so a
+//!   rollback never restores raw bytes that another transaction may have shared.
+//!   The physical changes of a completed operation are skipped during undo.
+//! * Commit makes the log durable. A page reaches the data file only after the
+//!   records that describe it are durable (the WAL rule).
+//! * Recovery redoes physical changes from the last checkpoint. The B+tree then
+//!   undoes every transaction that never committed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,20 +41,14 @@ pub(crate) struct Header {
     pub(crate) free_head: PageId,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ActiveTxn {
-    id: TxnId,
-    /// The transaction's most recent record, or zero if it has none yet.
-    last: Lsn,
-}
-
 #[derive(Debug)]
 pub(crate) struct Engine<F: VfsFile> {
     pager: Pager<F>,
     wal: Wal<F>,
     ctl: Ctl<F>,
     header: Header,
-    txn: Option<ActiveTxn>,
+    /// Open transactions, each with its most recent record.
+    txns: BTreeMap<TxnId, Lsn>,
     /// Pages whose full image is in the log since the last checkpoint.
     full_image_logged: BTreeSet<PageId>,
 }
@@ -82,7 +76,7 @@ impl<F: VfsFile> Engine<F> {
             wal,
             ctl,
             header,
-            txn: None,
+            txns: BTreeMap::new(),
             full_image_logged: BTreeSet::new(),
         };
         engine.pager.install(0, encode_header(&header), true)?;
@@ -96,7 +90,8 @@ impl<F: VfsFile> Engine<F> {
         Ok(engine)
     }
 
-    /// Opens an existing database and recovers it if the last run did not shut down cleanly.
+    /// Opens a database and replays the log's physical changes. Transactions still
+    /// open afterwards are listed by [`Engine::open_txns`] for the caller to undo.
     pub(crate) fn open(data: F, wal_file: F, ctl_file: F, cache_pages: usize) -> Result<Self> {
         let (ctl, checkpoint) = Ctl::open(ctl_file)?;
         let (mut wal, records) = Wal::open(wal_file)?;
@@ -113,7 +108,7 @@ impl<F: VfsFile> Engine<F> {
                 page_count: 2,
                 free_head: 0,
             },
-            txn: None,
+            txns: BTreeMap::new(),
             full_image_logged: BTreeSet::new(),
         };
         engine.recover(records, checkpoint)?;
@@ -129,48 +124,51 @@ impl<F: VfsFile> Engine<F> {
         self.pager.read(id)
     }
 
-    /// Starts a transaction. Only one may be open at a time.
-    pub(crate) fn begin(&mut self) -> Result<()> {
-        if self.txn.is_some() {
-            return Err(Error::TransactionActive);
-        }
-        self.txn = Some(ActiveTxn {
-            id: self.wal.end(),
-            last: 0,
-        });
-        Ok(())
+    /// Transactions still open, with their most recent records. Used after recovery.
+    pub(crate) fn open_txns(&self) -> Vec<(TxnId, Lsn)> {
+        self.txns.iter().map(|(&t, &l)| (t, l)).collect()
     }
 
-    /// Commits the open transaction. Returns once its changes are durable in the log.
-    pub(crate) fn commit(&mut self) -> Result<()> {
-        let txn = self.txn.take().ok_or(Error::NoTransaction)?;
-        self.wal.append(&Record::Commit {
-            txn: txn.id,
-            prev: txn.last,
-        })?;
+    /// The most recent record of an open transaction.
+    pub(crate) fn last_of(&self, txn: TxnId) -> Result<Lsn> {
+        self.txns.get(&txn).copied().ok_or(Error::NoTransaction)
+    }
+
+    /// Starts a transaction. Its id is the LSN of its `Begin` record.
+    pub(crate) fn begin(&mut self) -> Result<TxnId> {
+        let id = self.wal.end();
+        self.wal.append(&Record::Begin { txn: id })?;
+        self.txns.insert(id, id);
+        Ok(id)
+    }
+
+    /// Commits a transaction. Returns once its records are durable in the log.
+    pub(crate) fn commit(&mut self, txn: TxnId) -> Result<()> {
+        let last = self.last_of(txn)?;
+        self.wal.append(&Record::Commit { txn, prev: last })?;
         self.wal.flush()?;
+        self.txns.remove(&txn);
         self.pager.set_durable(self.wal.durable());
         self.pager.trim()
     }
 
-    /// Rolls back the open transaction by undoing its changes.
-    pub(crate) fn rollback(&mut self) -> Result<()> {
-        let txn = self.txn.take().ok_or(Error::NoTransaction)?;
-        self.undo_txn(txn.id, txn.last)?;
-        self.header = decode_header(&self.pager.read(0)?)?;
+    /// Ends a transaction after its undo has been logged.
+    pub(crate) fn abort(&mut self, txn: TxnId) -> Result<()> {
+        let last = self.last_of(txn)?;
+        self.wal.append(&Record::Abort { txn, prev: last })?;
+        self.txns.remove(&txn);
         self.pager.trim()
     }
 
     /// Writes a checkpoint: flushes dirty pages, then records where recovery may start.
-    /// Works with a transaction open; its uncommitted changes are written out too,
-    /// and recovery undoes them if they never commit.
+    /// Open transactions are recorded too, so recovery can undo them if they never commit.
     pub(crate) fn checkpoint(&mut self) -> Result<()> {
         self.wal.flush()?;
         self.pager.set_durable(self.wal.durable());
         self.pager.flush_all()?;
         self.pager.sync_data()?;
 
-        let active = self.txn.map(|t| vec![(t.id, t.last)]).unwrap_or_default();
+        let active: Vec<(TxnId, Lsn)> = self.open_txns();
         let lsn = self.wal.append(&Record::Checkpoint { active })?;
         self.wal.flush()?;
         self.pager.set_durable(self.wal.durable());
@@ -179,9 +177,9 @@ impl<F: VfsFile> Engine<F> {
         Ok(())
     }
 
-    /// Changes a page inside the open transaction. Logs the change before applying it.
-    pub(crate) fn write(&mut self, id: PageId, new: Vec<u8>) -> Result<()> {
-        let txn = self.txn.ok_or(Error::NoTransaction)?;
+    /// Changes a page for transaction `txn`. Logs the change before applying it.
+    pub(crate) fn write(&mut self, txn: TxnId, id: PageId, new: Vec<u8>) -> Result<()> {
+        let last = self.last_of(txn)?;
         let mut old = self.pager.read(id)?;
         let mut new = new;
         // The checksum and LSN belong to the storage layer, not the node code.
@@ -189,34 +187,88 @@ impl<F: VfsFile> Engine<F> {
         let Some((start, end)) = changed_range(&old, &new) else {
             return Ok(());
         };
-        if !self.full_image_logged.contains(&id) {
-            self.wal.append(&Record::FullPage {
-                page: id,
-                image: old.clone(),
-            })?;
-            self.full_image_logged.insert(id);
-        }
+        self.ensure_full_image(id, &old)?;
         let lsn = self.wal.append(&Record::Update {
-            txn: txn.id,
-            prev: txn.last,
+            txn,
+            prev: last,
             page: id,
             offset: start as u32,
             before: old[start..end].to_vec(),
             after: new[start..end].to_vec(),
         })?;
-        self.txn = Some(ActiveTxn {
-            id: txn.id,
-            last: lsn,
-        });
+        self.txns.insert(txn, lsn);
         old[start..end].copy_from_slice(&new[start..end]);
         set_lsn(&mut old, lsn);
         self.pager.install(id, old, true)
     }
 
+    /// Logs the logical record of a completed key operation. `start` is the
+    /// transaction's last record before the operation began.
+    pub(crate) fn log_op(
+        &mut self,
+        txn: TxnId,
+        key: &[u8],
+        old: Option<Vec<u8>>,
+        start: Lsn,
+    ) -> Result<()> {
+        let lsn = self.wal.append(&Record::Op {
+            txn,
+            prev: start,
+            key: key.to_vec(),
+            old,
+        })?;
+        self.txns.insert(txn, lsn);
+        Ok(())
+    }
+
+    /// Logs that an undo of an `Op` is finished. Undo continues at `undo_next`.
+    pub(crate) fn log_compensate(&mut self, txn: TxnId, undo_next: Lsn) -> Result<()> {
+        let last = self.last_of(txn)?;
+        let lsn = self.wal.append(&Record::Compensate {
+            txn,
+            prev: last,
+            undo_next,
+        })?;
+        self.txns.insert(txn, lsn);
+        Ok(())
+    }
+
+    /// Reads a log record back.
+    pub(crate) fn read_record(&mut self, lsn: Lsn) -> Result<Record> {
+        self.wal.read(lsn)
+    }
+
+    /// Restores bytes of a page as the undo of an `Update`, logging a compensation
+    /// record. `undo_next` is the record before that `Update`.
+    pub(crate) fn undo_physical(
+        &mut self,
+        txn: TxnId,
+        page: PageId,
+        offset: u32,
+        before: &[u8],
+        undo_next: Lsn,
+    ) -> Result<()> {
+        let last = self.last_of(txn)?;
+        let mut image = self.pager.read(page)?;
+        self.ensure_full_image(page, &image)?;
+        let lsn = self.wal.append(&Record::Clr {
+            txn,
+            prev: last,
+            page,
+            offset,
+            bytes: before.to_vec(),
+            undo_next,
+        })?;
+        self.txns.insert(txn, lsn);
+        let start = offset as usize;
+        image[start..start + before.len()].copy_from_slice(before);
+        set_lsn(&mut image, lsn);
+        self.pager.install(page, image, true)
+    }
+
     /// Returns a page id for new contents, reusing a freed page if one exists.
-    /// Must run inside a transaction.
-    pub(crate) fn allocate(&mut self) -> Result<PageId> {
-        self.txn.ok_or(Error::NoTransaction)?;
+    pub(crate) fn allocate(&mut self, txn: TxnId) -> Result<PageId> {
+        self.last_of(txn)?;
         let id = if self.header.free_head != 0 {
             let id = self.header.free_head;
             let image = self.pager.read(id)?;
@@ -232,24 +284,30 @@ impl<F: VfsFile> Engine<F> {
                 .install(id, vec![0u8; self.header.page_size], true)?;
             id
         };
-        self.write_header()?;
+        self.write_header(txn)?;
         Ok(id)
     }
 
     /// Puts a page on the free list.
-    pub(crate) fn free(&mut self, id: PageId) -> Result<()> {
+    pub(crate) fn free(&mut self, txn: TxnId, id: PageId) -> Result<()> {
         let mut image = vec![0u8; self.header.page_size];
         image[0] = TYPE_FREE;
         image[PAGE_HEADER_LEN..PAGE_HEADER_LEN + 8]
             .copy_from_slice(&self.header.free_head.to_le_bytes());
-        self.write(id, image)?;
+        self.write(txn, id, image)?;
         self.header.free_head = id;
-        self.write_header()
+        self.write_header(txn)
     }
 
-    pub(crate) fn set_root(&mut self, root: PageId) -> Result<()> {
+    pub(crate) fn set_root(&mut self, txn: TxnId, root: PageId) -> Result<()> {
         self.header.root = root;
-        self.write_header()
+        self.write_header(txn)
+    }
+
+    /// Re-reads the header from page 0. Needed after an undo, which can change it.
+    pub(crate) fn reload_header(&mut self) -> Result<()> {
+        self.header = decode_header(&self.pager.read(0)?)?;
+        Ok(())
     }
 
     /// Page ids on the free list, in list order. Used by consistency checks.
@@ -270,64 +328,25 @@ impl<F: VfsFile> Engine<F> {
         Ok(ids)
     }
 
-    fn write_header(&mut self) -> Result<()> {
+    fn write_header(&mut self, txn: TxnId) -> Result<()> {
         let image = encode_header(&self.header);
-        self.write(0, image)
+        self.write(txn, 0, image)
     }
 
-    /// Undoes a transaction's updates from `last` backwards, logging a compensation
-    /// record for each, then logs the abort.
-    fn undo_txn(&mut self, txn: TxnId, last: Lsn) -> Result<()> {
-        let mut chain_last = last;
-        let mut next = last;
-        while next != 0 {
-            match self.wal.read(next)? {
-                Record::Update {
-                    prev,
-                    page,
-                    offset,
-                    before,
-                    ..
-                } => {
-                    let mut image = self.pager.read(page)?;
-                    if !self.full_image_logged.contains(&page) {
-                        self.wal.append(&Record::FullPage {
-                            page,
-                            image: image.clone(),
-                        })?;
-                        self.full_image_logged.insert(page);
-                    }
-                    let lsn = self.wal.append(&Record::Clr {
-                        txn,
-                        prev: chain_last,
-                        page,
-                        offset,
-                        bytes: before.clone(),
-                        undo_next: prev,
-                    })?;
-                    let start = offset as usize;
-                    image[start..start + before.len()].copy_from_slice(&before);
-                    set_lsn(&mut image, lsn);
-                    self.pager.install(page, image, true)?;
-                    chain_last = lsn;
-                    next = prev;
-                }
-                Record::Clr { undo_next, .. } => next = undo_next,
-                other => {
-                    return Err(corrupt(format!(
-                        "undo of transaction {txn} reached {other:?}"
-                    )));
-                }
-            }
+    /// Logs the first change to a page since the last checkpoint with its full image.
+    fn ensure_full_image(&mut self, id: PageId, image: &[u8]) -> Result<()> {
+        if !self.full_image_logged.contains(&id) {
+            self.wal.append(&Record::FullPage {
+                page: id,
+                image: image.to_vec(),
+            })?;
+            self.full_image_logged.insert(id);
         }
-        self.wal.append(&Record::Abort {
-            txn,
-            prev: chain_last,
-        })?;
         Ok(())
     }
 
-    /// Analysis, redo and undo, then a checkpoint that makes the recovered state durable.
+    /// Analysis and redo. Afterwards `txns` holds the transactions that never
+    /// finished, each with its last record.
     fn recover(&mut self, records: Vec<(Lsn, Record)>, checkpoint: Lsn) -> Result<()> {
         let start = if checkpoint == 0 {
             self.wal.base()
@@ -336,7 +355,7 @@ impl<F: VfsFile> Engine<F> {
         };
         let records: BTreeMap<Lsn, Record> = records.into_iter().collect();
 
-        // Analysis: which transactions were open when the log ends.
+        // Analysis: transactions open at the end of the log.
         let mut open: BTreeMap<TxnId, Lsn> = BTreeMap::new();
         if checkpoint != 0 {
             match records.get(&checkpoint) {
@@ -350,17 +369,18 @@ impl<F: VfsFile> Engine<F> {
         }
         for (&lsn, record) in records.range(start..) {
             match record {
-                Record::Update { txn, .. } | Record::Clr { txn, .. } => {
-                    open.insert(*txn, lsn);
-                }
                 Record::Commit { txn, .. } | Record::Abort { txn, .. } => {
                     open.remove(txn);
                 }
-                Record::FullPage { .. } | Record::Checkpoint { .. } => {}
+                other => {
+                    if let Some(txn) = other.txn() {
+                        open.insert(txn, lsn);
+                    }
+                }
             }
         }
 
-        // Redo: repeat every logged change that the pages do not already reflect.
+        // Redo: repeat every physical change the pages do not already reflect.
         for (&lsn, record) in records.range(start..) {
             match record {
                 Record::FullPage { page, image } => self.redo_full_page(*page, lsn, image)?,
@@ -379,17 +399,8 @@ impl<F: VfsFile> Engine<F> {
                 _ => {}
             }
         }
-        self.reload_header()?;
-
-        // Undo: roll back whatever never committed, most recent first.
-        let mut losers: Vec<(TxnId, Lsn)> = open.into_iter().collect();
-        losers.sort_by_key(|&(_, lsn)| std::cmp::Reverse(lsn));
-        for (txn, last) in losers {
-            self.undo_txn(txn, last)?;
-        }
-        self.reload_header()?;
-
-        self.checkpoint()
+        self.txns = open;
+        self.reload_header()
     }
 
     fn redo_full_page(&mut self, page: PageId, lsn: Lsn, image: &[u8]) -> Result<()> {
@@ -416,11 +427,6 @@ impl<F: VfsFile> Engine<F> {
         current[start..start + bytes.len()].copy_from_slice(bytes);
         set_lsn(&mut current, lsn);
         self.pager.install(page, current, true)
-    }
-
-    fn reload_header(&mut self) -> Result<()> {
-        self.header = decode_header(&self.pager.read(0)?)?;
-        Ok(())
     }
 }
 
