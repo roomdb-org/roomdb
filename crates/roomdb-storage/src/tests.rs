@@ -8,7 +8,7 @@ use roomdb_common::{Error, Rng};
 use roomdb_sim::{CrashMode, SimVfs, SplitMix64};
 
 use crate::tuple::TupleHeader;
-use crate::{BTree, TxnId};
+use crate::{BTree, PurgeStats, TxnId};
 
 const PATH: &str = "db";
 const PAGE: u32 = 4096;
@@ -708,8 +708,25 @@ mod snapshot_oracle {
         RPut(usize, Vec<u8>, Vec<u8>),
         RCommit(usize),
         Checkpoint,
+        Purge,
         Crash(Pick),
         Reopen,
+    }
+
+    /// Every key the generator can produce.
+    fn all_keys() -> Vec<Vec<u8>> {
+        let alphabet = *b"abc";
+        let mut keys = Vec::new();
+        for len in 1..=3usize {
+            for n in 0..alphabet.len().pow(len as u32) {
+                keys.push(
+                    (0..len)
+                        .map(|i| alphabet[(n / alphabet.len().pow(i as u32)) % alphabet.len()])
+                        .collect(),
+                );
+            }
+        }
+        keys
     }
 
     fn skey() -> impl Strategy<Value = Vec<u8>> {
@@ -731,6 +748,7 @@ mod snapshot_oracle {
             1 => (r.clone(), skey(), Just(vec![1u8])).prop_map(|(i, k, v)| SOp::RPut(i, k, v)),
             2 => r.prop_map(SOp::RCommit),
             1 => Just(SOp::Checkpoint),
+            2 => Just(SOp::Purge),
             1 => pick().prop_map(SOp::Crash),
             1 => Just(SOp::Reopen),
         ]
@@ -859,6 +877,18 @@ mod snapshot_oracle {
                     SOp::Checkpoint => {
                         tree.as_mut().unwrap().checkpoint().unwrap();
                     }
+                    SOp::Purge => {
+                        // Purge must not change what any open reader sees. Check every key
+                        // in the key space for every reader, not just the ones generated.
+                        let t = tree.as_mut().unwrap();
+                        t.purge().unwrap();
+                        t.check().unwrap();
+                        for (id, snap) in readers.iter().flatten() {
+                            for key in all_keys() {
+                                prop_assert_eq!(t.get(*id, &key).unwrap(), snap.get(&key).cloned());
+                            }
+                        }
+                    }
                     SOp::Crash(p) => {
                         tree.take();
                         vfs.crash(p.mode());
@@ -928,5 +958,121 @@ mod snapshot_oracle {
         assert!(tree.entries().unwrap().is_empty());
         let r = tree.begin_snapshot().unwrap();
         assert_eq!(tree.get(r, b"k").unwrap(), None);
+    }
+}
+
+mod purge {
+    use super::*;
+    use crate::tuple::TupleHeader;
+
+    fn chain_len(tree: &mut BTree<SimVfs>, key: &[u8]) -> usize {
+        tree.version_chain(key).unwrap().len()
+    }
+
+    #[test]
+    fn purge_reclaims_superseded_versions_and_their_undo_pages() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        for round in 0..200u32 {
+            let t = tree.begin().unwrap();
+            tree.put(t, b"hot", &vec![(round % 251) as u8; 900])
+                .unwrap();
+            tree.commit(t).unwrap();
+        }
+        assert_eq!(chain_len(&mut tree, b"hot"), 200);
+        let stats = tree.purge().unwrap();
+        assert_eq!(stats.versions_cut, 199);
+        assert!(stats.undo_pages_freed > 0);
+        assert_eq!(chain_len(&mut tree, b"hot"), 1);
+        assert_eq!(
+            tree.entries().unwrap(),
+            vec![(b"hot".to_vec(), vec![199u8; 900])]
+        );
+        tree.check().unwrap();
+
+        // Purge is durable: after a torn crash the state is the same.
+        tree.checkpoint().unwrap();
+        drop(tree);
+        vfs.crash(CrashMode::Torn(5));
+        let mut tree = BTree::open(&vfs, PATH, 8).unwrap();
+        tree.check().unwrap();
+        assert_eq!(chain_len(&mut tree, b"hot"), 1);
+        // Purging again finds nothing more to do.
+        assert_eq!(tree.purge().unwrap(), PurgeStats::default());
+    }
+
+    #[test]
+    fn purge_keeps_the_versions_an_open_snapshot_needs() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t = tree.begin().unwrap();
+        tree.put(t, b"k", b"v1").unwrap();
+        tree.commit(t).unwrap();
+        let snapshot = tree.begin_snapshot().unwrap();
+        for v in ["v2", "v3", "v4", "v5"] {
+            let t = tree.begin().unwrap();
+            tree.put(t, b"k", v.as_bytes()).unwrap();
+            tree.commit(t).unwrap();
+        }
+        tree.purge().unwrap();
+        assert_eq!(tree.get(snapshot, b"k").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(chain_len(&mut tree, b"k"), 2, "v1 and v5 remain");
+        tree.check().unwrap();
+
+        tree.commit(snapshot).unwrap();
+        tree.purge().unwrap();
+        assert_eq!(chain_len(&mut tree, b"k"), 1);
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn tombstones_go_once_everyone_sees_the_delete_and_wait_for_older_snapshots() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t = tree.begin().unwrap();
+        tree.put(t, b"k", b"v1").unwrap();
+        tree.commit(t).unwrap();
+
+        let snapshot = tree.begin_snapshot().unwrap();
+        let t = tree.begin().unwrap();
+        tree.delete(t, b"k").unwrap();
+        tree.commit(t).unwrap();
+        assert_eq!(
+            tree.purge().unwrap().keys_removed,
+            0,
+            "snapshot still needs v1"
+        );
+        assert_eq!(tree.get(snapshot, b"k").unwrap(), Some(b"v1".to_vec()));
+
+        tree.commit(snapshot).unwrap();
+        let stats = tree.purge().unwrap();
+        assert_eq!(stats.keys_removed, 1);
+        assert!(tree.version_chain(b"k").unwrap().is_empty());
+        assert!(tree.entries().unwrap().is_empty());
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn keys_locked_by_an_open_transaction_keep_their_chains_so_it_can_roll_back() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        for v in ["a", "b", "c"] {
+            let t = tree.begin().unwrap();
+            tree.put(t, b"k", v.as_bytes()).unwrap();
+            tree.commit(t).unwrap();
+        }
+        let writer = tree.begin().unwrap();
+        tree.put(writer, b"k", b"draft").unwrap();
+        let before: Vec<(TupleHeader, Vec<u8>)> = tree.version_chain(b"k").unwrap();
+        let stats = tree.purge().unwrap();
+        assert_eq!(stats.versions_cut, 0);
+        assert_eq!(tree.version_chain(b"k").unwrap(), before);
+
+        tree.rollback(writer).unwrap();
+        assert_eq!(
+            tree.entries().unwrap(),
+            vec![(b"k".to_vec(), b"c".to_vec())]
+        );
+        tree.check().unwrap();
     }
 }

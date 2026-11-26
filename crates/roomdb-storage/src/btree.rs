@@ -23,7 +23,7 @@ use std::fmt;
 
 use roomdb_common::{Error, Result, Vfs};
 
-use crate::engine::Engine;
+use crate::engine::{Engine, undo_page_of};
 use crate::node::{Node, split_internal, split_leaf};
 use crate::pager::{PageId, check_page_size, corrupt};
 use crate::tuple::{self, TupleHeader};
@@ -59,6 +59,24 @@ struct Removal {
     found: bool,
     /// The node freed its own page because it became empty.
     empty: bool,
+}
+
+/// What a purge reclaimed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PurgeStats {
+    /// Superseded versions that no snapshot can reach any more.
+    pub versions_cut: usize,
+    /// Keys whose newest version was a tombstone visible to everyone.
+    pub keys_removed: usize,
+    /// Undo pages that held no reachable record.
+    pub undo_pages_freed: usize,
+}
+
+/// Where a version is stored: in its leaf entry, or in the undo area.
+#[derive(Debug, Clone, Copy)]
+enum Loc {
+    Entry,
+    Undo(u64),
 }
 
 /// The data file's name is `path`; its log and control file are `path-wal` and `path-ctl`.
@@ -308,6 +326,148 @@ impl<V: Vfs> BTree<V> {
             }
             stored = self.eng.read_undo(header.undo)?;
         }
+    }
+
+    /// Reclaims versions that no snapshot can read, and frees undo pages left empty.
+    ///
+    /// The horizon is the oldest open snapshot, or the log end if none is open. A
+    /// version can go once a newer one committed before the horizon: every snapshot
+    /// taken at or after the horizon sees that newer one or something newer. Keys
+    /// locked by an open transaction keep their chains, so it can still roll back.
+    ///
+    /// Purge runs as one transaction with nothing interleaved, so a crash mid-purge
+    /// undoes it cleanly.
+    pub fn purge(&mut self) -> Result<PurgeStats> {
+        let readers: Vec<TxnId> = self.read_only.iter().copied().collect();
+        let horizon = readers
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.eng.log_end());
+        let mut stats = PurgeStats::default();
+        let txn = self.eng.begin()?;
+
+        for (key, stored) in self.raw_entries()? {
+            if self.locks.contains_key(&key) {
+                continue;
+            }
+            let versions = self.version_locations(&stored)?;
+            // Everyone sees the delete: the key can go, with its whole history.
+            if versions[0].1.tombstone && self.eng.committed_before(versions[0].1.writer, horizon) {
+                self.remove_physical(txn, &key)?;
+                stats.keys_removed += 1;
+                stats.versions_cut += versions.len() - 1;
+                continue;
+            }
+            // A version is needed if it is the head, or the newest one visible to an
+            // open snapshot. Future snapshots see the head.
+            let mut needed = vec![false; versions.len()];
+            needed[0] = true;
+            for &reader in &readers {
+                if let Some(i) = versions
+                    .iter()
+                    .position(|(_, h, _)| self.eng.committed_before(h.writer, reader))
+                {
+                    needed[i] = true;
+                }
+            }
+            let kept: Vec<usize> = (0..versions.len()).filter(|&i| needed[i]).collect();
+            stats.versions_cut += versions.len() - kept.len();
+            // Relink the kept versions, each to the next one kept.
+            for (pos, &i) in kept.iter().enumerate() {
+                let want = match kept.get(pos + 1) {
+                    None => 0,
+                    Some(&j) => match versions[j].0 {
+                        Loc::Undo(ptr) => ptr,
+                        Loc::Entry => return Err(corrupt("head version named as an older one")),
+                    },
+                };
+                if versions[i].1.undo != want {
+                    let (loc, header, payload) = versions[i].clone();
+                    let relinked = TupleHeader {
+                        undo: want,
+                        ..header
+                    };
+                    self.write_at(txn, &key, loc, &tuple::encode(relinked, &payload))?;
+                }
+            }
+        }
+
+        // Undo pages that still hold a reachable record must stay; the rest go.
+        let mut reachable_pages = BTreeSet::new();
+        for (_, stored) in self.raw_entries()? {
+            for (_, header, _) in self.version_locations(&stored)? {
+                if header.undo != 0 {
+                    reachable_pages.insert(undo_page_of(header.undo));
+                }
+            }
+        }
+        let pages = self.eng.undo_pages()?;
+        if let Some((&tail, older)) = pages.split_first() {
+            let mut kept = vec![tail];
+            let mut freed = Vec::new();
+            for &page in older {
+                if reachable_pages.contains(&page) {
+                    kept.push(page);
+                } else {
+                    freed.push(page);
+                }
+            }
+            for (k, &page) in kept.iter().enumerate() {
+                let next = kept.get(k + 1).copied().unwrap_or(0);
+                self.eng.set_undo_prev(txn, page, next)?;
+            }
+            for page in freed {
+                self.eng.free(txn, page)?;
+                stats.undo_pages_freed += 1;
+            }
+        }
+
+        self.eng.commit(txn)?;
+        Ok(stats)
+    }
+
+    /// Each version in a chain, newest first, with where it is stored and its payload.
+    fn version_locations(&mut self, stored: &[u8]) -> Result<Vec<(Loc, TupleHeader, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let mut loc = Loc::Entry;
+        let mut bytes = stored.to_vec();
+        loop {
+            let (header, payload) = tuple::decode(&bytes)?;
+            out.push((loc, header, payload.to_vec()));
+            if header.undo == 0 {
+                return Ok(out);
+            }
+            loc = Loc::Undo(header.undo);
+            bytes = self.eng.read_undo(header.undo)?;
+        }
+    }
+
+    /// Writes new bytes for a version stored at `loc`. The length must not change.
+    fn write_at(&mut self, txn: TxnId, key: &[u8], loc: Loc, bytes: &[u8]) -> Result<()> {
+        match loc {
+            Loc::Entry => self.put_stored(txn, key, bytes),
+            Loc::Undo(ptr) => self.eng.rewrite_undo(txn, ptr, bytes),
+        }
+    }
+
+    /// Every stored entry, including tombstones, in key order.
+    fn raw_entries(&mut self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let root = self.eng.header().root;
+        self.collect_raw(root, &mut out)?;
+        Ok(out)
+    }
+
+    fn collect_raw(&mut self, id: PageId, out: &mut Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+        match self.load(id)? {
+            Node::Leaf { keys, values } => out.extend(keys.into_iter().zip(values)),
+            Node::Internal { children, .. } => {
+                for child in children {
+                    self.collect_raw(child, out)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Takes the key's lock for `txn`, or fails if another open transaction holds it.

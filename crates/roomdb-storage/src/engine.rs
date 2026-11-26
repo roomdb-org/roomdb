@@ -141,7 +141,46 @@ impl<F: VfsFile> Engine<F> {
     /// snapshot is the reader's begin position, so a version is visible when its
     /// writer committed before that point (or is the reader itself).
     pub(crate) fn visible_to(&self, reader: TxnId, writer: TxnId) -> bool {
-        writer == reader || self.commits.get(&writer).is_some_and(|&c| c < reader)
+        writer == reader || self.committed_before(writer, reader)
+    }
+
+    /// Whether `writer` committed at a log position before `lsn`.
+    pub(crate) fn committed_before(&self, writer: TxnId, lsn: Lsn) -> bool {
+        self.commits.get(&writer).is_some_and(|&c| c < lsn)
+    }
+
+    /// The log position the next record will take. Used as the purge horizon when no snapshot is open.
+    pub(crate) fn log_end(&self) -> Lsn {
+        self.wal.end()
+    }
+
+    /// Replaces a superseded version in place. The new bytes must be the same length.
+    pub(crate) fn rewrite_undo(&mut self, txn: TxnId, ptr: u64, bytes: &[u8]) -> Result<()> {
+        self.last_of(txn)?;
+        let page = ptr / UNDO_PTR_SCALE;
+        let at = (ptr % UNDO_PTR_SCALE) as usize;
+        let mut image = self.pager.read(page)?;
+        if image[0] != TYPE_UNDO || at + 4 > image.len() {
+            return Err(corrupt(format!(
+                "undo pointer {ptr} does not name a record"
+            )));
+        }
+        let len = u32_at(&image, at) as usize;
+        if len != bytes.len() || at + 4 + len > image.len() {
+            return Err(corrupt("undo record rewrite must keep its length"));
+        }
+        image[at + 4..at + 4 + len].copy_from_slice(bytes);
+        self.write(txn, page, image)
+    }
+
+    /// Sets the link from an undo page to the older undo page before it.
+    pub(crate) fn set_undo_prev(&mut self, txn: TxnId, page: PageId, prev: PageId) -> Result<()> {
+        let mut image = self.pager.read(page)?;
+        if image[0] != TYPE_UNDO {
+            return Err(corrupt(format!("page {page} is not an undo page")));
+        }
+        image[16..24].copy_from_slice(&prev.to_le_bytes());
+        self.write(txn, page, image)
     }
 
     /// Reads a page, checking its checksum.
@@ -536,6 +575,11 @@ impl<F: VfsFile> Engine<F> {
         set_lsn(&mut current, lsn);
         self.pager.install(page, current, true)
     }
+}
+
+/// The undo page that an undo pointer names.
+pub(crate) fn undo_page_of(ptr: u64) -> PageId {
+    ptr / UNDO_PTR_SCALE
 }
 
 /// Reads the page size from the file header, which is written at creation and never changes.
