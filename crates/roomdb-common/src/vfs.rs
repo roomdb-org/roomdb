@@ -1,5 +1,4 @@
 use std::io;
-use std::ops::Range;
 use std::sync::atomic::AtomicU64;
 
 /// The only way RoomDB reaches storage. Production uses `roomdb_storage::os::OsVfs`;
@@ -30,7 +29,7 @@ pub trait Vfs {
     fn sync_dir(&self, dir: &str) -> io::Result<()>;
 }
 
-/// Mode for byte-range locks. Used for the write lease and process slots (M2).
+/// Mode for a file lock. Exclusive is the write lease; shared is for readers (later).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockMode {
     /// Many holders may share the range.
@@ -78,11 +77,13 @@ pub trait VfsFile {
     /// Flushes data and length to durable storage. See the durability contract above.
     fn sync(&mut self) -> io::Result<()>;
 
-    /// Takes a byte-range lock. Signature fixed in M1; implemented in M2.
-    fn lock(&mut self, mode: LockMode, range: Range<u64>) -> io::Result<()>;
+    /// Takes a lock on the whole file, without waiting. Fails with `WouldBlock` if
+    /// another open handle holds a conflicting lock. Locks belong to this handle:
+    /// they end when it is unlocked, dropped, or its process dies.
+    fn lock(&mut self, mode: LockMode) -> io::Result<()>;
 
-    /// Releases a byte-range lock. Signature fixed in M1; implemented in M2.
-    fn unlock(&mut self, range: Range<u64>) -> io::Result<()>;
+    /// Releases this handle's lock, if it holds one.
+    fn unlock(&mut self) -> io::Result<()>;
 
     /// Maps `len` bytes of this file as shared memory. Signature fixed in M1; implemented in M2.
     fn map_shared(&mut self, len: usize) -> io::Result<Box<dyn SharedRegion>>;

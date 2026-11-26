@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, atomic::AtomicU64, atomic::Ordering};
 
 use roomdb_common::{Clock, LockMode, Rng, SharedRegion, Vfs, VfsFile};
@@ -84,6 +83,10 @@ impl FileState {
 #[derive(Debug, Default)]
 struct DiskState {
     files: BTreeMap<String, FileState>,
+    /// Locks held per file, by handle owner. Released when a handle drops or a crash happens.
+    locks: BTreeMap<String, BTreeMap<u64, LockMode>>,
+    /// Owner id for the next handle. Each open or create makes a new handle.
+    next_owner: u64,
     /// Names created since the last `sync_dir`. A crash removes them.
     created_unsynced: BTreeSet<String>,
     /// Files removed since the last `sync_dir`. A crash restores them.
@@ -111,6 +114,8 @@ impl SimVfs {
     /// Simulates a power loss. Open handles are invalid afterwards; reopen by name.
     pub fn crash(&self, mode: CrashMode) {
         let mut disk = self.lock();
+        // Every process dies in a crash, so every lock is gone.
+        disk.locks.clear();
         let created = std::mem::take(&mut disk.created_unsynced);
         for name in created {
             disk.files.remove(&name);
@@ -153,6 +158,15 @@ impl SimVfs {
 pub struct SimFile {
     disk: Arc<Mutex<DiskState>>,
     name: String,
+    /// The handle's identity for locks. Two handles on one file are two processes.
+    owner: u64,
+}
+
+impl Drop for SimFile {
+    fn drop(&mut self) {
+        // A closed handle is a closed file description: its locks go with it.
+        let _ = self.unlock();
+    }
 }
 
 impl SimFile {
@@ -181,20 +195,26 @@ impl Vfs for SimVfs {
         }
         disk.files.insert(path.to_owned(), FileState::default());
         disk.created_unsynced.insert(path.to_owned());
+        let owner = disk.next_owner;
+        disk.next_owner += 1;
         Ok(SimFile {
             disk: Arc::clone(&self.disk),
             name: path.to_owned(),
+            owner,
         })
     }
 
     fn open(&self, path: &str) -> io::Result<SimFile> {
-        let disk = self.lock();
+        let mut disk = self.lock();
         if !disk.files.contains_key(path) {
             return Err(io::Error::new(io::ErrorKind::NotFound, path.to_owned()));
         }
+        let owner = disk.next_owner;
+        disk.next_owner += 1;
         Ok(SimFile {
             disk: Arc::clone(&self.disk),
             name: path.to_owned(),
+            owner,
         })
     }
 
@@ -277,18 +297,31 @@ impl VfsFile for SimFile {
         })
     }
 
-    fn lock(&mut self, _mode: LockMode, _range: Range<u64>) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "byte-range locks arrive in M2",
-        ))
+    fn lock(&mut self, mode: LockMode) -> io::Result<()> {
+        let mut disk = self
+            .disk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let holders = disk.locks.entry(self.name.clone()).or_default();
+        let conflict = holders.iter().any(|(&other, &held)| {
+            other != self.owner && (mode == LockMode::Exclusive || held == LockMode::Exclusive)
+        });
+        if conflict {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "file is locked"));
+        }
+        holders.insert(self.owner, mode);
+        Ok(())
     }
 
-    fn unlock(&mut self, _range: Range<u64>) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "byte-range locks arrive in M2",
-        ))
+    fn unlock(&mut self) -> io::Result<()> {
+        let mut disk = self
+            .disk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(holders) = disk.locks.get_mut(&self.name) {
+            holders.remove(&self.owner);
+        }
+        Ok(())
     }
 
     fn map_shared(&mut self, _len: usize) -> io::Result<Box<dyn SharedRegion>> {

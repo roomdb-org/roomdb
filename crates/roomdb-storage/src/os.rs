@@ -7,7 +7,6 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::Instant;
@@ -86,18 +85,16 @@ impl VfsFile for OsFile {
         sync_durably(&self.file)
     }
 
-    fn lock(&mut self, _mode: LockMode, _range: Range<u64>) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "byte-range locks arrive in M2",
-        ))
+    fn lock(&mut self, mode: LockMode) -> io::Result<()> {
+        let op = match mode {
+            LockMode::Exclusive => libc::LOCK_EX,
+            LockMode::Shared => libc::LOCK_SH,
+        };
+        flock(&self.file, op | libc::LOCK_NB)
     }
 
-    fn unlock(&mut self, _range: Range<u64>) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "byte-range locks arrive in M2",
-        ))
+    fn unlock(&mut self) -> io::Result<()> {
+        flock(&self.file, libc::LOCK_UN)
     }
 
     fn map_shared(&mut self, _len: usize) -> io::Result<Box<dyn SharedRegion>> {
@@ -106,6 +103,20 @@ impl VfsFile for OsFile {
             "shared mappings arrive in M2",
         ))
     }
+}
+
+/// Applies a whole-file `flock`. Locks follow the open file description, so two
+/// handles conflict even inside one process, and a lock ends when its file closes.
+#[allow(unsafe_code)]
+fn flock(file: &File, op: libc::c_int) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor belongs to `file`, which outlives this call, and flock
+    // takes no pointers.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+    if rc == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// On macOS, `fsync` does not flush the drive's cache, so `F_FULLFSYNC` is required.

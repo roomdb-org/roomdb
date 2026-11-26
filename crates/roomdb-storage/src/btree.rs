@@ -21,7 +21,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use roomdb_common::{Error, Result, Vfs};
+use std::io;
+
+use roomdb_common::{Error, LockMode, Result, Vfs, VfsFile};
 
 use crate::engine::{Engine, FROZEN, undo_page_of};
 use crate::node::{Node, split_internal, split_leaf};
@@ -32,6 +34,9 @@ use crate::wal::{Lsn, Record, TxnId};
 /// An ordered key-value store on one database, with its log and control file beside it.
 pub struct BTree<V: Vfs> {
     eng: Engine<V::File>,
+    /// The write lease. Holding this handle's exclusive lock makes this process the only writer.
+    /// Held only to keep the lock: the lease ends when this handle closes.
+    _lease: V::File,
     /// Which open transaction holds each key.
     locks: BTreeMap<Vec<u8>, TxnId>,
     /// The keys each open transaction holds, for release at its end.
@@ -82,11 +87,12 @@ enum Loc {
 }
 
 /// The data file's name is `path`; its log and control file are `path-wal` and `path-ctl`.
-fn companion_names(path: &str) -> [String; 3] {
+fn companion_names(path: &str) -> [String; 4] {
     [
         path.to_owned(),
         format!("{path}-wal"),
         format!("{path}-ctl"),
+        format!("{path}-lock"),
     ]
 }
 
@@ -94,13 +100,16 @@ impl<V: Vfs> BTree<V> {
     /// Creates a new database. Fails if any of its files already exists.
     pub fn create(vfs: &V, path: &str, page_size: u32, cache_pages: usize) -> Result<Self> {
         let size = check_page_size(page_size)?;
-        let [data, wal, ctl] = companion_names(path);
+        let [data, wal, ctl, lock] = companion_names(path);
+        let mut lease = vfs.create(&lock)?;
+        lease.lock(LockMode::Exclusive).map_err(lock_error)?;
         let data = vfs.create(&data)?;
         let wal = vfs.create(&wal)?;
         let ctl = vfs.create(&ctl)?;
         vfs.sync_dir(parent_dir(path))?;
         Ok(Self {
             eng: Engine::create(data, wal, ctl, size, cache_pages)?,
+            _lease: lease,
             locks: BTreeMap::new(),
             held: BTreeMap::new(),
             read_only: BTreeSet::new(),
@@ -110,12 +119,16 @@ impl<V: Vfs> BTree<V> {
     /// Opens a database. If the last run ended with transactions still open, they
     /// are rolled back and a checkpoint is written before this returns.
     pub fn open(vfs: &V, path: &str, cache_pages: usize) -> Result<Self> {
-        let [data, wal, ctl] = companion_names(path);
+        let [data, wal, ctl, lock] = companion_names(path);
+        // Take the lease before touching the data: recovery must never run beside another writer.
+        let mut lease = vfs.open(&lock)?;
+        lease.lock(LockMode::Exclusive).map_err(lock_error)?;
         let data = vfs.open(&data)?;
         let wal = vfs.open(&wal)?;
         let ctl = vfs.open(&ctl)?;
         let mut tree = Self {
             eng: Engine::open(data, wal, ctl, cache_pages)?,
+            _lease: lease,
             locks: BTreeMap::new(),
             held: BTreeMap::new(),
             read_only: BTreeSet::new(),
@@ -954,6 +967,15 @@ impl<V: Vfs> BTree<V> {
             }
         }
         Ok(())
+    }
+}
+
+/// Maps a refused lock to [`Error::Locked`]. Other I/O errors pass through.
+fn lock_error(e: io::Error) -> Error {
+    if e.kind() == io::ErrorKind::WouldBlock {
+        Error::Locked
+    } else {
+        Error::Io(e)
     }
 }
 

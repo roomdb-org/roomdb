@@ -45,6 +45,10 @@ pub enum Error {
     #[error("transaction is read-only")]
     ReadOnlyTransaction,
 
+    /// Another process holds the database's write lease.
+    #[error("database is locked by another writer")]
+    Locked,
+
     /// Another open transaction holds a lock this operation needs. Retry after it ends.
     #[error("conflict: {0}")]
     Conflict(String),

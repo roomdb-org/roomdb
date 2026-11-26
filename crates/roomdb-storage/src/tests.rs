@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
-use roomdb_common::{Error, Rng};
+use roomdb_common::{Error, LockMode, Rng, Vfs, VfsFile};
 use roomdb_sim::{CrashMode, SimVfs, SplitMix64};
 
 use crate::tuple::TupleHeader;
@@ -1148,5 +1148,69 @@ mod commit_table {
         assert_eq!(tree.commit_table_len(), 0);
         assert_eq!(tree.entries().unwrap().len(), 50);
         tree.check().unwrap();
+    }
+}
+
+mod write_lease {
+    use super::*;
+
+    #[test]
+    fn a_second_writer_is_refused_until_the_first_lets_go() {
+        let vfs = SimVfs::new();
+        let first = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        assert!(matches!(BTree::open(&vfs, PATH, 8), Err(Error::Locked)));
+        drop(first);
+        let second = BTree::open(&vfs, PATH, 8);
+        assert!(second.is_ok());
+    }
+
+    #[test]
+    fn a_crashed_writer_releases_the_lease() {
+        let vfs = SimVfs::new();
+        let mut first = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t = first.begin().unwrap();
+        first.put(t, b"k", b"v").unwrap();
+        first.commit(t).unwrap();
+        // The process dies without closing anything: keep the handle, then crash.
+        std::mem::forget(first);
+        vfs.crash(CrashMode::DropUnsynced);
+        let mut second = BTree::open(&vfs, PATH, 8).unwrap();
+        assert_eq!(
+            second.entries().unwrap(),
+            vec![(b"k".to_vec(), b"v".to_vec())]
+        );
+    }
+
+    #[test]
+    fn the_lease_is_taken_before_recovery_touches_the_files() {
+        // A refused open must not change the database, even one with work to recover.
+        let vfs = SimVfs::new();
+        let mut first = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t = first.begin().unwrap();
+        first.put(t, b"pending", b"v").unwrap();
+        std::mem::forget(first);
+        vfs.crash(CrashMode::DropUnsynced);
+        // A stale writer holds the lease, so the second open must not recover.
+        let holder = vfs.open(&format!("{PATH}-lock")).unwrap();
+        let mut holder = holder;
+        holder.lock(LockMode::Exclusive).unwrap();
+        assert!(matches!(BTree::open(&vfs, PATH, 8), Err(Error::Locked)));
+        holder.unlock().unwrap();
+        drop(holder);
+        let mut tree = BTree::open(&vfs, PATH, 8).unwrap();
+        assert!(tree.entries().unwrap().is_empty());
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn two_real_handles_on_one_lock_file_conflict_then_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.room");
+        let p = path.to_str().unwrap();
+        let vfs = crate::os::OsVfs;
+        let first = BTree::create(&vfs, p, PAGE, 8).unwrap();
+        assert!(matches!(BTree::open(&vfs, p, 8), Err(Error::Locked)));
+        drop(first);
+        assert!(BTree::open(&vfs, p, 8).is_ok());
     }
 }
