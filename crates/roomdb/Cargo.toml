@@ -1,0 +1,14 @@
+[package]
+name = "roomdb"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+roomdb-common = { version = "0.1.0", path = "../roomdb-common" }
+roomdb-storage = { version = "0.1.0", path = "../roomdb-storage" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+roomdb-sim = { path = "../roomdb-sim" }

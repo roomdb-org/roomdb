@@ -1,0 +1,410 @@
+//! Deterministic simulation of the OS boundary.
+//!
+//! [`SimVfs`] is an in-memory disk. It keeps every write made since the last
+//! `sync` apart from durable data, so [`SimVfs::crash`] can drop them, keep a
+//! seeded random subset, or leave them as they are. Everything it does is
+//! driven by explicit calls and seeds, so a failing run replays exactly.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, MutexGuard, atomic::AtomicU64, atomic::Ordering};
+
+use roomdb_common::{Clock, LockMode, Rng, SharedRegion, Vfs, VfsFile};
+
+/// How a crash treats writes made since the last sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashMode {
+    /// Every unsynced write is lost. The disk reverts to its last-synced state.
+    DropUnsynced,
+    /// Each unsynced write independently survives with probability 1/2, drawn
+    /// from a generator seeded with this value. Writes apply in issue order.
+    KeepRandom(u64),
+}
+
+#[derive(Debug, Clone)]
+enum Op {
+    Write { offset: u64, data: Vec<u8> },
+    SetLen(u64),
+}
+
+#[derive(Debug, Clone, Default)]
+struct FileState {
+    /// Contents as of the last successful sync.
+    durable: Vec<u8>,
+    /// Operations issued since the last sync, in order.
+    pending: Vec<Op>,
+    /// What reads see right now: `durable` with `pending` applied.
+    live: Vec<u8>,
+}
+
+impl FileState {
+    fn apply(data: &mut Vec<u8>, op: &Op) {
+        match op {
+            Op::Write {
+                offset,
+                data: bytes,
+            } => {
+                let end = *offset as usize + bytes.len();
+                if data.len() < end {
+                    data.resize(end, 0);
+                }
+                data[*offset as usize..end].copy_from_slice(bytes);
+            }
+            Op::SetLen(len) => data.resize(*len as usize, 0),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct DiskState {
+    files: BTreeMap<String, FileState>,
+    /// Names created since the last `sync_dir`. A crash removes them.
+    created_unsynced: BTreeSet<String>,
+    /// Files removed since the last `sync_dir`. A crash restores them.
+    removed_unsynced: BTreeMap<String, FileState>,
+}
+
+/// In-memory disk. Cloning shares the same disk.
+#[derive(Debug, Clone, Default)]
+pub struct SimVfs {
+    disk: Arc<Mutex<DiskState>>,
+}
+
+impl SimVfs {
+    /// Creates an empty disk.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, DiskState> {
+        self.disk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Simulates a power loss. Open handles are invalid afterwards; reopen by name.
+    pub fn crash(&self, mode: CrashMode) {
+        let mut disk = self.lock();
+        let created = std::mem::take(&mut disk.created_unsynced);
+        for name in created {
+            disk.files.remove(&name);
+        }
+        let removed = std::mem::take(&mut disk.removed_unsynced);
+        for (name, state) in removed {
+            disk.files.insert(name, state);
+        }
+
+        let mut rng = match mode {
+            CrashMode::DropUnsynced => None,
+            CrashMode::KeepRandom(seed) => Some(SplitMix64::new(seed)),
+        };
+        for state in disk.files.values_mut() {
+            let mut survived = state.durable.clone();
+            for op in std::mem::take(&mut state.pending) {
+                let keep = match rng.as_mut() {
+                    None => false,
+                    Some(r) => r.next_u64() & 1 == 1,
+                };
+                if keep {
+                    FileState::apply(&mut survived, &op);
+                }
+            }
+            state.durable = survived.clone();
+            state.live = survived;
+        }
+    }
+}
+
+/// Handle to one file on a [`SimVfs`].
+#[derive(Debug)]
+pub struct SimFile {
+    disk: Arc<Mutex<DiskState>>,
+    name: String,
+}
+
+impl SimFile {
+    fn with_state<T>(&self, f: impl FnOnce(&mut FileState) -> T) -> io::Result<T> {
+        let mut disk = self
+            .disk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match disk.files.get_mut(&self.name) {
+            Some(state) => Ok(f(state)),
+            None => Err(io::Error::new(io::ErrorKind::NotFound, "file was removed")),
+        }
+    }
+}
+
+impl Vfs for SimVfs {
+    type File = SimFile;
+
+    fn create(&self, path: &str) -> io::Result<SimFile> {
+        let mut disk = self.lock();
+        if disk.files.contains_key(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                path.to_owned(),
+            ));
+        }
+        disk.files.insert(path.to_owned(), FileState::default());
+        disk.created_unsynced.insert(path.to_owned());
+        Ok(SimFile {
+            disk: Arc::clone(&self.disk),
+            name: path.to_owned(),
+        })
+    }
+
+    fn open(&self, path: &str) -> io::Result<SimFile> {
+        let disk = self.lock();
+        if !disk.files.contains_key(path) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, path.to_owned()));
+        }
+        Ok(SimFile {
+            disk: Arc::clone(&self.disk),
+            name: path.to_owned(),
+        })
+    }
+
+    fn exists(&self, path: &str) -> io::Result<bool> {
+        Ok(self.lock().files.contains_key(path))
+    }
+
+    fn remove(&self, path: &str) -> io::Result<()> {
+        let mut disk = self.lock();
+        let state = disk
+            .files
+            .remove(path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.to_owned()))?;
+        if !disk.created_unsynced.remove(path) {
+            disk.removed_unsynced.insert(path.to_owned(), state);
+        }
+        Ok(())
+    }
+
+    fn sync_dir(&self, _dir: &str) -> io::Result<()> {
+        // The simulator has one flat namespace, so every directory is the same.
+        let mut disk = self.lock();
+        disk.created_unsynced.clear();
+        disk.removed_unsynced.clear();
+        Ok(())
+    }
+}
+
+impl VfsFile for SimFile {
+    fn size(&self) -> io::Result<u64> {
+        self.with_state(|s| s.live.len() as u64)
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.with_state(|s| {
+            let start = offset as usize;
+            let end = start.checked_add(buf.len()).filter(|&e| e <= s.live.len());
+            match end {
+                Some(end) => {
+                    buf.copy_from_slice(&s.live[start..end]);
+                    Ok(())
+                }
+                None => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "read past end",
+                )),
+            }
+        })?
+    }
+
+    fn write_at(&mut self, buf: &[u8], offset: u64) -> io::Result<()> {
+        self.with_state(|s| {
+            let op = Op::Write {
+                offset,
+                data: buf.to_vec(),
+            };
+            FileState::apply(&mut s.live, &op);
+            s.pending.push(op);
+        })
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.with_state(|s| {
+            let op = Op::SetLen(len);
+            FileState::apply(&mut s.live, &op);
+            s.pending.push(op);
+        })
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.with_state(|s| {
+            if !s.pending.is_empty() {
+                s.durable = s.live.clone();
+                s.pending.clear();
+            }
+        })
+    }
+
+    fn lock(&mut self, _mode: LockMode, _range: Range<u64>) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "byte-range locks arrive in M2",
+        ))
+    }
+
+    fn unlock(&mut self, _range: Range<u64>) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "byte-range locks arrive in M2",
+        ))
+    }
+
+    fn map_shared(&mut self, _len: usize) -> io::Result<Box<dyn SharedRegion>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "shared mappings arrive in M2",
+        ))
+    }
+}
+
+/// SplitMix64: a small, fast, seedable generator. Not for cryptography.
+#[derive(Debug, Clone)]
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    /// Creates a generator from a seed. The same seed gives the same sequence.
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+}
+
+impl Rng for SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// A clock that only moves when the test advances it.
+#[derive(Debug, Default)]
+pub struct SimClock {
+    now: AtomicU64,
+}
+
+impl SimClock {
+    /// Adds `nanos` to the simulated time.
+    pub fn advance(&self, nanos: u64) {
+        self.now.fetch_add(nanos, Ordering::SeqCst);
+    }
+}
+
+impl Clock for SimClock {
+    fn now_nanos(&self) -> u64 {
+        self.now.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_all(f: &SimFile) -> Vec<u8> {
+        let mut buf = vec![0u8; f.size().unwrap() as usize];
+        f.read_at(&mut buf, 0).unwrap();
+        buf
+    }
+
+    #[test]
+    fn unsynced_write_is_lost_on_crash() {
+        let vfs = SimVfs::new();
+        let mut f = vfs.create("a").unwrap();
+        vfs.sync_dir(".").unwrap();
+        f.write_at(b"hello", 0).unwrap();
+        vfs.crash(CrashMode::DropUnsynced);
+        let f = vfs.open("a").unwrap();
+        assert_eq!(read_all(&f), b"");
+    }
+
+    #[test]
+    fn synced_write_survives_crash() {
+        let vfs = SimVfs::new();
+        let mut f = vfs.create("a").unwrap();
+        vfs.sync_dir(".").unwrap();
+        f.write_at(b"hello", 0).unwrap();
+        f.sync().unwrap();
+        f.write_at(b"XX", 0).unwrap();
+        vfs.crash(CrashMode::DropUnsynced);
+        assert_eq!(read_all(&vfs.open("a").unwrap()), b"hello");
+    }
+
+    #[test]
+    fn created_file_needs_sync_dir_to_survive() {
+        let vfs = SimVfs::new();
+        let mut f = vfs.create("kept").unwrap();
+        f.write_at(b"x", 0).unwrap();
+        f.sync().unwrap();
+        vfs.crash(CrashMode::DropUnsynced);
+        assert!(!vfs.exists("kept").unwrap());
+
+        let mut f = vfs.create("kept").unwrap();
+        f.write_at(b"x", 0).unwrap();
+        f.sync().unwrap();
+        vfs.sync_dir(".").unwrap();
+        vfs.crash(CrashMode::DropUnsynced);
+        assert_eq!(read_all(&vfs.open("kept").unwrap()), b"x");
+    }
+
+    #[test]
+    fn removed_file_reappears_until_sync_dir() {
+        let vfs = SimVfs::new();
+        let mut f = vfs.create("gone").unwrap();
+        f.write_at(b"data", 0).unwrap();
+        f.sync().unwrap();
+        vfs.sync_dir(".").unwrap();
+        vfs.remove("gone").unwrap();
+        vfs.crash(CrashMode::DropUnsynced);
+        assert_eq!(read_all(&vfs.open("gone").unwrap()), b"data");
+
+        vfs.remove("gone").unwrap();
+        vfs.sync_dir(".").unwrap();
+        vfs.crash(CrashMode::DropUnsynced);
+        assert!(!vfs.exists("gone").unwrap());
+    }
+
+    #[test]
+    fn random_crash_keeps_a_subset_and_replays_from_seed() {
+        let run = |seed| {
+            let vfs = SimVfs::new();
+            let mut f = vfs.create("a").unwrap();
+            vfs.sync_dir(".").unwrap();
+            f.write_at(&[0u8; 64], 0).unwrap();
+            f.sync().unwrap();
+            for i in 0..64u64 {
+                f.write_at(&[1u8], i).unwrap();
+            }
+            vfs.crash(CrashMode::KeepRandom(seed));
+            read_all(&vfs.open("a").unwrap())
+        };
+        let first = run(7);
+        assert_eq!(first, run(7), "same seed must replay identically");
+        assert!(first.iter().all(|&b| b <= 1));
+        assert!(
+            first.contains(&1) && first.contains(&0),
+            "a subset should survive"
+        );
+        assert_ne!(first, run(8), "different seeds should differ");
+    }
+
+    #[test]
+    fn read_past_end_is_unexpected_eof() {
+        let vfs = SimVfs::new();
+        let mut f = vfs.create("a").unwrap();
+        f.write_at(b"ab", 0).unwrap();
+        let mut buf = [0u8; 4];
+        let err = f.read_at(&mut buf, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+}

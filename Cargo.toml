@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/roomdb-common",
+    "crates/roomdb-storage",
+    "crates/roomdb-sim",
+    "crates/roomdb",
+]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
