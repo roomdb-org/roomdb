@@ -22,6 +22,7 @@ use roomdb_common::{Error, Result, Vfs};
 use crate::engine::Engine;
 use crate::node::{Node, split_internal, split_leaf};
 use crate::pager::{PageId, check_page_size, corrupt};
+use crate::tuple::{self, TupleHeader};
 use crate::wal::{Lsn, Record, TxnId};
 
 /// An ordered key-value store on one database, with its log and control file beside it.
@@ -191,6 +192,25 @@ impl<V: Vfs> BTree<V> {
         Ok(true)
     }
 
+    /// The transaction that last wrote `key`, if the key is present. Reads the header only.
+    #[cfg(test)]
+    pub(crate) fn writer_of(&mut self, key: &[u8]) -> Result<Option<TxnId>> {
+        let mut id = self.eng.header().root;
+        loop {
+            match self.load(id)? {
+                Node::Leaf { keys, values } => {
+                    return match keys.binary_search_by(|k| k.as_slice().cmp(key)) {
+                        Ok(i) => Ok(Some(tuple::decode(&values[i])?.0.writer)),
+                        Err(_) => Ok(None),
+                    };
+                }
+                Node::Internal { seps, children } => {
+                    id = children[seps.partition_point(|s| s.as_slice() <= key)];
+                }
+            }
+        }
+    }
+
     /// Every entry, in key order. Intended for tests and tools; reads the whole tree
     /// without taking locks, so call it with no conflicting transaction open.
     pub fn entries(&mut self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -306,10 +326,10 @@ impl<V: Vfs> BTree<V> {
         loop {
             match self.load(id)? {
                 Node::Leaf { keys, values } => {
-                    return Ok(keys
-                        .binary_search_by(|k| k.as_slice().cmp(key))
-                        .ok()
-                        .map(|i| values[i].clone()));
+                    return match keys.binary_search_by(|k| k.as_slice().cmp(key)) {
+                        Ok(i) => Ok(Some(tuple::decode(&values[i])?.1.to_vec())),
+                        Err(_) => Ok(None),
+                    };
                 }
                 Node::Internal { seps, children } => {
                     id = children[seps.partition_point(|s| s.as_slice() <= key)];
@@ -320,7 +340,13 @@ impl<V: Vfs> BTree<V> {
 
     fn put_physical(&mut self, txn: TxnId, key: &[u8], value: &[u8]) -> Result<()> {
         let root = self.eng.header().root;
-        if let Some(split) = self.insert_at(txn, root, key, value)? {
+        let header = TupleHeader {
+            writer: txn,
+            tombstone: false,
+            undo: 0,
+        };
+        let stored = tuple::encode(header, value);
+        if let Some(split) = self.insert_at(txn, root, key, &stored)? {
             let new_root = self.eng.allocate(txn)?;
             let node = Node::Internal {
                 seps: vec![split.sep],
@@ -548,7 +574,11 @@ impl<V: Vfs> BTree<V> {
 
     fn collect(&mut self, id: PageId, out: &mut Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
         match self.load(id)? {
-            Node::Leaf { keys, values } => out.extend(keys.into_iter().zip(values)),
+            Node::Leaf { keys, values } => {
+                for (key, stored) in keys.into_iter().zip(values) {
+                    out.push((key, tuple::decode(&stored)?.1.to_vec()));
+                }
+            }
             Node::Internal { children, .. } => {
                 for child in children {
                     self.collect(child, out)?;
@@ -577,7 +607,10 @@ impl<V: Vfs> BTree<V> {
         let within =
             |k: &[u8]| lo.as_deref().is_none_or(|l| k >= l) && hi.as_deref().is_none_or(|h| k < h);
         match self.load(id)? {
-            Node::Leaf { keys, .. } => {
+            Node::Leaf { keys, values } => {
+                for stored in &values {
+                    tuple::decode(stored)?;
+                }
                 if keys.is_empty() && !is_root {
                     return Err(Error::Corrupt(format!(
                         "leaf {id} is empty but not the root"

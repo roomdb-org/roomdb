@@ -14,6 +14,7 @@ mod ctl;
 mod engine;
 mod node;
 mod pager;
+mod tuple;
 mod wal;
 
 #[cfg(test)]
