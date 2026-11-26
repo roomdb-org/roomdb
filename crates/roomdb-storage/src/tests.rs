@@ -689,3 +689,244 @@ fn regression_rollback_interrupted_by_a_torn_crash_keeps_the_free_list_sound() {
     tree.check().unwrap();
     assert!(tree.entries().unwrap().is_empty());
 }
+
+mod snapshot_oracle {
+    use super::*;
+
+    const WRITERS: usize = 2;
+    const READERS: usize = 2;
+
+    #[derive(Debug, Clone)]
+    enum SOp {
+        WBegin(usize),
+        WPut(usize, Vec<u8>, Vec<u8>),
+        WDelete(usize, Vec<u8>),
+        WCommit(usize),
+        WRollback(usize),
+        RBegin(usize),
+        RGet(usize, Vec<u8>),
+        RPut(usize, Vec<u8>, Vec<u8>),
+        RCommit(usize),
+        Checkpoint,
+        Crash(Pick),
+        Reopen,
+    }
+
+    fn skey() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(prop::sample::select(vec![b'a', b'b', b'c']), 1..=3)
+    }
+
+    fn sop() -> impl Strategy<Value = SOp> {
+        let w = 0..WRITERS;
+        let r = 0..READERS;
+        prop_oneof![
+            2 => w.clone().prop_map(SOp::WBegin),
+            6 => (w.clone(), skey(), prop::collection::vec(any::<u8>(), 0..=40))
+                .prop_map(|(i, k, v)| SOp::WPut(i, k, v)),
+            2 => (w.clone(), skey()).prop_map(|(i, k)| SOp::WDelete(i, k)),
+            3 => w.clone().prop_map(SOp::WCommit),
+            1 => w.prop_map(SOp::WRollback),
+            2 => r.clone().prop_map(SOp::RBegin),
+            4 => (r.clone(), skey()).prop_map(|(i, k)| SOp::RGet(i, k)),
+            1 => (r.clone(), skey(), Just(vec![1u8])).prop_map(|(i, k, v)| SOp::RPut(i, k, v)),
+            2 => r.prop_map(SOp::RCommit),
+            1 => Just(SOp::Checkpoint),
+            1 => pick().prop_map(SOp::Crash),
+            1 => Just(SOp::Reopen),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 300, ..ProptestConfig::default() })]
+
+        /// Model. Writers behave as in the interleaved model. A snapshot reader must
+        /// see the committed state as it was when it began, whatever happens after.
+        #[test]
+        fn snapshot_readers_see_exactly_the_state_committed_when_they_began(
+            ops in prop::collection::vec(sop(), 1..250),
+            cache in 2usize..=6,
+        ) {
+            let vfs = SimVfs::new();
+            let mut tree = Some(BTree::create(&vfs, PATH, PAGE, cache).unwrap());
+            let mut committed: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            let mut live = committed.clone();
+            let mut writers: Vec<Option<(TxnId, BTreeSet<Vec<u8>>)>> = (0..WRITERS).map(|_| None).collect();
+            let mut locks: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+            type Snapshot = BTreeMap<Vec<u8>, Vec<u8>>;
+            let mut readers: Vec<Option<(TxnId, Snapshot)>> = (0..READERS).map(|_| None).collect();
+
+            for op in ops {
+                match op {
+                    SOp::WBegin(w) => {
+                        if writers[w].is_none() {
+                            let id = tree.as_mut().unwrap().begin().unwrap();
+                            writers[w] = Some((id, BTreeSet::new()));
+                        }
+                    }
+                    SOp::WPut(w, k, v) => {
+                        let id = writers[w].as_ref().map_or(DEAD, |(id, _)| *id);
+                        let r = tree.as_mut().unwrap().put(id, &k, &v);
+                        if writers[w].is_none() {
+                            prop_assert!(matches!(r, Err(Error::NoTransaction)));
+                        } else if locks.get(&k).is_some_and(|&o| o != w) {
+                            prop_assert!(matches!(r, Err(Error::Conflict(_))));
+                        } else {
+                            r.unwrap();
+                            live.insert(k.clone(), v);
+                            locks.insert(k.clone(), w);
+                            writers[w].as_mut().unwrap().1.insert(k);
+                        }
+                    }
+                    SOp::WDelete(w, k) => {
+                        let id = writers[w].as_ref().map_or(DEAD, |(id, _)| *id);
+                        let r = tree.as_mut().unwrap().delete(id, &k);
+                        if writers[w].is_none() {
+                            prop_assert!(matches!(r, Err(Error::NoTransaction)));
+                        } else if locks.get(&k).is_some_and(|&o| o != w) {
+                            prop_assert!(matches!(r, Err(Error::Conflict(_))));
+                        } else {
+                            let present = live.remove(&k).is_some();
+                            prop_assert_eq!(r.unwrap(), present);
+                            locks.insert(k.clone(), w);
+                            writers[w].as_mut().unwrap().1.insert(k);
+                        }
+                    }
+                    SOp::WCommit(w) => {
+                        let id = writers[w].as_ref().map_or(DEAD, |(id, _)| *id);
+                        let r = tree.as_mut().unwrap().commit(id);
+                        if let Some((_, touched)) = writers[w].take() {
+                            r.unwrap();
+                            for k in touched {
+                                match live.get(&k) {
+                                    Some(v) => { committed.insert(k.clone(), v.clone()); }
+                                    None => { committed.remove(&k); }
+                                }
+                                locks.remove(&k);
+                            }
+                        } else {
+                            prop_assert!(matches!(r, Err(Error::NoTransaction)));
+                        }
+                    }
+                    SOp::WRollback(w) => {
+                        let id = writers[w].as_ref().map_or(DEAD, |(id, _)| *id);
+                        let r = tree.as_mut().unwrap().rollback(id);
+                        if let Some((_, touched)) = writers[w].take() {
+                            r.unwrap();
+                            for k in touched {
+                                match committed.get(&k) {
+                                    Some(v) => { live.insert(k.clone(), v.clone()); }
+                                    None => { live.remove(&k); }
+                                }
+                                locks.remove(&k);
+                            }
+                        } else {
+                            prop_assert!(matches!(r, Err(Error::NoTransaction)));
+                        }
+                    }
+                    SOp::RBegin(r) => {
+                        if readers[r].is_none() {
+                            let id = tree.as_mut().unwrap().begin_snapshot().unwrap();
+                            readers[r] = Some((id, committed.clone()));
+                        }
+                    }
+                    SOp::RGet(r, k) => {
+                        let id = readers[r].as_ref().map_or(DEAD, |(id, _)| *id);
+                        let res = tree.as_mut().unwrap().get(id, &k);
+                        match &readers[r] {
+                            // Readers never conflict: they take no locks.
+                            Some((_, snap)) => prop_assert_eq!(res.unwrap(), snap.get(&k).cloned()),
+                            None => prop_assert!(matches!(res, Err(Error::NoTransaction))),
+                        }
+                    }
+                    SOp::RPut(r, k, v) => {
+                        let id = readers[r].as_ref().map_or(DEAD, |(id, _)| *id);
+                        let res = tree.as_mut().unwrap().put(id, &k, &v);
+                        if readers[r].is_some() {
+                            prop_assert!(matches!(res, Err(Error::ReadOnlyTransaction)));
+                        } else {
+                            prop_assert!(matches!(res, Err(Error::NoTransaction)));
+                        }
+                    }
+                    SOp::RCommit(r) => {
+                        let id = readers[r].as_ref().map_or(DEAD, |(id, _)| *id);
+                        let res = tree.as_mut().unwrap().commit(id);
+                        if readers[r].take().is_some() {
+                            res.unwrap();
+                        } else {
+                            prop_assert!(matches!(res, Err(Error::NoTransaction)));
+                        }
+                    }
+                    SOp::Checkpoint => {
+                        tree.as_mut().unwrap().checkpoint().unwrap();
+                    }
+                    SOp::Crash(p) => {
+                        tree.take();
+                        vfs.crash(p.mode());
+                        tree = Some(BTree::open(&vfs, PATH, cache).unwrap());
+                        live = committed.clone();
+                        writers = (0..WRITERS).map(|_| None).collect();
+                        readers = (0..READERS).map(|_| None).collect();
+                        locks.clear();
+                        let t = tree.as_mut().unwrap();
+                        t.check().unwrap();
+                        prop_assert_eq!(t.entries().unwrap(), model_entries(&committed));
+                    }
+                    SOp::Reopen => {
+                        tree.take();
+                        tree = Some(BTree::open(&vfs, PATH, cache).unwrap());
+                        live = committed.clone();
+                        writers = (0..WRITERS).map(|_| None).collect();
+                        readers = (0..READERS).map(|_| None).collect();
+                        locks.clear();
+                        let t = tree.as_mut().unwrap();
+                        t.check().unwrap();
+                        prop_assert_eq!(t.entries().unwrap(), model_entries(&committed));
+                    }
+                }
+            }
+            let t = tree.as_mut().unwrap();
+            t.check().unwrap();
+            prop_assert_eq!(t.entries().unwrap(), model_entries(&live));
+        }
+    }
+
+    #[test]
+    fn a_snapshot_keeps_its_view_while_a_writer_commits_over_it() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 4).unwrap();
+        let w = tree.begin().unwrap();
+        tree.put(w, b"k", b"old").unwrap();
+        tree.commit(w).unwrap();
+
+        let reader = tree.begin_snapshot().unwrap();
+        let w2 = tree.begin().unwrap();
+        tree.put(w2, b"k", b"new").unwrap();
+        // The reader is not blocked by the writer's lock, and sees the old value.
+        assert_eq!(tree.get(reader, b"k").unwrap(), Some(b"old".to_vec()));
+        tree.commit(w2).unwrap();
+        assert_eq!(tree.get(reader, b"k").unwrap(), Some(b"old".to_vec()));
+        tree.commit(reader).unwrap();
+
+        let later = tree.begin_snapshot().unwrap();
+        assert_eq!(tree.get(later, b"k").unwrap(), Some(b"new".to_vec()));
+        tree.commit(later).unwrap();
+    }
+
+    #[test]
+    fn uncommitted_writes_are_invisible_to_snapshots_and_survive_a_crash_correctly() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 4).unwrap();
+        let w = tree.begin().unwrap();
+        tree.put(w, b"k", b"draft").unwrap();
+        let reader = tree.begin_snapshot().unwrap();
+        assert_eq!(tree.get(reader, b"k").unwrap(), None);
+        tree.checkpoint().unwrap();
+        drop(tree);
+        vfs.crash(CrashMode::Torn(3));
+        let mut tree = BTree::open(&vfs, PATH, 4).unwrap();
+        tree.check().unwrap();
+        assert!(tree.entries().unwrap().is_empty());
+        let r = tree.begin_snapshot().unwrap();
+        assert_eq!(tree.get(r, b"k").unwrap(), None);
+    }
+}

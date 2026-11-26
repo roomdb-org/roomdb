@@ -41,6 +41,10 @@ pub enum Error {
     #[error("a transaction is already active")]
     TransactionActive,
 
+    /// A write was attempted in a read-only snapshot transaction.
+    #[error("transaction is read-only")]
+    ReadOnlyTransaction,
+
     /// Another open transaction holds a lock this operation needs. Retry after it ends.
     #[error("conflict: {0}")]
     Conflict(String),

@@ -36,6 +36,8 @@ pub struct BTree<V: Vfs> {
     locks: BTreeMap<Vec<u8>, TxnId>,
     /// The keys each open transaction holds, for release at its end.
     held: BTreeMap<TxnId, Vec<Vec<u8>>>,
+    /// Snapshot transactions. They read without locks and cannot write.
+    read_only: BTreeSet<TxnId>,
 }
 
 impl<V: Vfs> fmt::Debug for BTree<V> {
@@ -81,6 +83,7 @@ impl<V: Vfs> BTree<V> {
             eng: Engine::create(data, wal, ctl, size, cache_pages)?,
             locks: BTreeMap::new(),
             held: BTreeMap::new(),
+            read_only: BTreeSet::new(),
         })
     }
 
@@ -95,6 +98,7 @@ impl<V: Vfs> BTree<V> {
             eng: Engine::open(data, wal, ctl, cache_pages)?,
             locks: BTreeMap::new(),
             held: BTreeMap::new(),
+            read_only: BTreeSet::new(),
         };
         let mut losers = tree.eng.open_txns();
         losers.sort_by_key(|&(_, last)| std::cmp::Reverse(last));
@@ -110,9 +114,18 @@ impl<V: Vfs> BTree<V> {
         self.eng.begin()
     }
 
+    /// Starts a read-only snapshot transaction. Its reads see exactly the data
+    /// committed before it began, and never wait for or conflict with writers.
+    pub fn begin_snapshot(&mut self) -> Result<TxnId> {
+        let txn = self.eng.begin()?;
+        self.read_only.insert(txn);
+        Ok(txn)
+    }
+
     /// Commits a transaction. Returns once its changes are durable.
     pub fn commit(&mut self, txn: TxnId) -> Result<()> {
         self.eng.commit(txn)?;
+        self.read_only.remove(&txn);
         self.release(txn);
         Ok(())
     }
@@ -123,6 +136,7 @@ impl<V: Vfs> BTree<V> {
         self.undo_chain(txn, last, 0)?;
         self.eng.abort(txn)?;
         self.eng.reload_header()?;
+        self.read_only.remove(&txn);
         self.release(txn);
         Ok(())
     }
@@ -149,12 +163,41 @@ impl<V: Vfs> BTree<V> {
 
     /// Returns the value stored under `key`, if any. Locks the key for `txn`.
     pub fn get(&mut self, txn: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if self.read_only.contains(&txn) {
+            return self.snapshot_get(txn, key);
+        }
         self.lock(txn, key)?;
         self.get_raw(key)
     }
 
+    /// The value of `key` as of the snapshot `reader` began with. Walks the versions
+    /// from newest to oldest and returns the first one that is visible to it.
+    fn snapshot_get(&mut self, reader: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.eng.last_of(reader)?;
+        let Some(mut stored) = self.stored_of(key)? else {
+            return Ok(None);
+        };
+        loop {
+            let (header, payload) = tuple::decode(&stored)?;
+            if self.eng.visible_to(reader, header.writer) {
+                return Ok(if header.tombstone {
+                    None
+                } else {
+                    Some(payload.to_vec())
+                });
+            }
+            if header.undo == 0 {
+                return Ok(None);
+            }
+            stored = self.eng.read_undo(header.undo)?;
+        }
+    }
+
     /// Inserts `key`, or replaces its value. Locks the key for `txn`.
     pub fn put(&mut self, txn: TxnId, key: &[u8], value: &[u8]) -> Result<()> {
+        if self.read_only.contains(&txn) {
+            return Err(Error::ReadOnlyTransaction);
+        }
         if key.len() > self.max_key_len() {
             return Err(Error::KeyTooLarge {
                 len: key.len(),
@@ -182,6 +225,9 @@ impl<V: Vfs> BTree<V> {
     /// The entry stays as a tombstone version, so the old value remains reachable
     /// through the undo area.
     pub fn delete(&mut self, txn: TxnId, key: &[u8]) -> Result<bool> {
+        if self.read_only.contains(&txn) {
+            return Err(Error::ReadOnlyTransaction);
+        }
         self.lock(txn, key)?;
         let old = self.stored_of(key)?;
         match &old {

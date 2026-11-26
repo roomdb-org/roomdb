@@ -59,6 +59,8 @@ pub(crate) struct Engine<F: VfsFile> {
     header: Header,
     /// Open transactions, each with its most recent record.
     txns: BTreeMap<TxnId, Lsn>,
+    /// Committed transactions and the LSN of their commit record. Rebuilt from the whole log on open.
+    commits: BTreeMap<TxnId, Lsn>,
     /// Pages whose full image is in the log since the last checkpoint.
     full_image_logged: BTreeSet<PageId>,
 }
@@ -89,6 +91,7 @@ impl<F: VfsFile> Engine<F> {
             ctl,
             header,
             txns: BTreeMap::new(),
+            commits: BTreeMap::new(),
             full_image_logged: BTreeSet::new(),
         };
         engine.pager.install(0, encode_header(&header), true)?;
@@ -123,6 +126,7 @@ impl<F: VfsFile> Engine<F> {
                 undo_used: 0,
             },
             txns: BTreeMap::new(),
+            commits: BTreeMap::new(),
             full_image_logged: BTreeSet::new(),
         };
         engine.recover(records, checkpoint)?;
@@ -131,6 +135,13 @@ impl<F: VfsFile> Engine<F> {
 
     pub(crate) fn header(&self) -> Header {
         self.header
+    }
+
+    /// Whether `writer`'s changes are part of a snapshot taken by `reader`. A
+    /// snapshot is the reader's begin position, so a version is visible when its
+    /// writer committed before that point (or is the reader itself).
+    pub(crate) fn visible_to(&self, reader: TxnId, writer: TxnId) -> bool {
+        writer == reader || self.commits.get(&writer).is_some_and(|&c| c < reader)
     }
 
     /// Reads a page, checking its checksum.
@@ -159,9 +170,10 @@ impl<F: VfsFile> Engine<F> {
     /// Commits a transaction. Returns once its records are durable in the log.
     pub(crate) fn commit(&mut self, txn: TxnId) -> Result<()> {
         let last = self.last_of(txn)?;
-        self.wal.append(&Record::Commit { txn, prev: last })?;
+        let commit_lsn = self.wal.append(&Record::Commit { txn, prev: last })?;
         self.wal.flush()?;
         self.txns.remove(&txn);
+        self.commits.insert(txn, commit_lsn);
         self.pager.set_durable(self.wal.durable());
         self.pager.trim()
     }
@@ -444,6 +456,12 @@ impl<F: VfsFile> Engine<F> {
             checkpoint
         };
         let records: BTreeMap<Lsn, Record> = records.into_iter().collect();
+        // Commit status comes from the whole log, not just the part redo replays.
+        for (&lsn, record) in &records {
+            if let Record::Commit { txn, .. } = record {
+                self.commits.insert(*txn, lsn);
+            }
+        }
 
         // Analysis: transactions open at the end of the log.
         let mut open: BTreeMap<TxnId, Lsn> = BTreeMap::new();
