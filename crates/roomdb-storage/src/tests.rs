@@ -8,7 +8,7 @@ use roomdb_common::{Error, Rng};
 use roomdb_sim::{CrashMode, SimVfs, SplitMix64};
 
 use crate::tuple::TupleHeader;
-use crate::{BTree, PurgeStats, TxnId};
+use crate::{BTree, TxnId};
 
 const PATH: &str = "db";
 const PAGE: u32 = 4096;
@@ -997,8 +997,18 @@ mod purge {
         let mut tree = BTree::open(&vfs, PATH, 8).unwrap();
         tree.check().unwrap();
         assert_eq!(chain_len(&mut tree, b"hot"), 1);
-        // Purging again finds nothing more to do.
-        assert_eq!(tree.purge().unwrap(), PurgeStats::default());
+        // Purging again finds no versions to reclaim. Reopening rebuilt the commit
+        // table from the whole log, so this purge forgets those entries.
+        let again = tree.purge().unwrap();
+        assert_eq!(
+            (
+                again.versions_cut,
+                again.keys_removed,
+                again.undo_pages_freed
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(tree.commit_table_len(), 0);
     }
 
     #[test]
@@ -1073,6 +1083,70 @@ mod purge {
             tree.entries().unwrap(),
             vec![(b"k".to_vec(), b"c".to_vec())]
         );
+        tree.check().unwrap();
+    }
+}
+
+mod commit_table {
+    use super::*;
+
+    #[test]
+    fn purge_forgets_commits_that_no_version_refers_to() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        for i in 0..200u32 {
+            let t = tree.begin().unwrap();
+            tree.put(t, &i.to_be_bytes(), b"v").unwrap();
+            tree.commit(t).unwrap();
+        }
+        assert!(tree.commit_table_len() >= 200);
+        let stats = tree.purge().unwrap();
+        assert!(stats.commits_forgotten >= 200);
+        assert_eq!(
+            tree.commit_table_len(),
+            0,
+            "every value is frozen, so no writer is needed"
+        );
+        assert_eq!(tree.entries().unwrap().len(), 200);
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn writers_of_keys_still_locked_stay_in_the_table() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t = tree.begin().unwrap();
+        tree.put(t, b"k", b"committed").unwrap();
+        tree.commit(t).unwrap();
+        let writer = tree.begin().unwrap();
+        tree.put(writer, b"k", b"draft").unwrap();
+        tree.purge().unwrap();
+        // The locked key keeps its chain, so the committed writer it refers to must stay known.
+        assert_eq!(tree.commit_table_len(), 1);
+        tree.rollback(writer).unwrap();
+        assert_eq!(
+            tree.entries().unwrap(),
+            vec![(b"k".to_vec(), b"committed".to_vec())]
+        );
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn reopening_rebuilds_commits_and_purge_trims_them_again() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        for i in 0..50u32 {
+            let t = tree.begin().unwrap();
+            tree.put(t, &i.to_be_bytes(), b"v").unwrap();
+            tree.commit(t).unwrap();
+        }
+        tree.purge().unwrap();
+        drop(tree);
+        let mut tree = BTree::open(&vfs, PATH, 8).unwrap();
+        assert!(tree.commit_table_len() > 0, "rebuilt from the log");
+        tree.purge().unwrap();
+        assert_eq!(tree.commit_table_len(), 0);
+        assert_eq!(tree.entries().unwrap().len(), 50);
         tree.check().unwrap();
     }
 }

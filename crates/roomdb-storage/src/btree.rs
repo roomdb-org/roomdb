@@ -23,7 +23,7 @@ use std::fmt;
 
 use roomdb_common::{Error, Result, Vfs};
 
-use crate::engine::{Engine, undo_page_of};
+use crate::engine::{Engine, FROZEN, undo_page_of};
 use crate::node::{Node, split_internal, split_leaf};
 use crate::pager::{PageId, check_page_size, corrupt};
 use crate::tuple::{self, TupleHeader};
@@ -70,6 +70,8 @@ pub struct PurgeStats {
     pub keys_removed: usize,
     /// Undo pages that held no reachable record.
     pub undo_pages_freed: usize,
+    /// Commit-status entries that no reachable version refers to any more.
+    pub commits_forgotten: usize,
 }
 
 /// Where a version is stored: in its leaf entry, or in the undo area.
@@ -130,6 +132,12 @@ impl<V: Vfs> BTree<V> {
     /// Starts a transaction and returns its id.
     pub fn begin(&mut self) -> Result<TxnId> {
         self.eng.begin()
+    }
+
+    /// Number of commit-status entries held. Tests check that purge keeps the table small.
+    #[cfg(test)]
+    pub(crate) fn commit_table_len(&self) -> usize {
+        self.eng.commit_table_len()
     }
 
     /// Starts a read-only snapshot transaction. Its reads see exactly the data
@@ -381,10 +389,14 @@ impl<V: Vfs> BTree<V> {
                         Loc::Entry => return Err(corrupt("head version named as an older one")),
                     },
                 };
-                if versions[i].1.undo != want {
-                    let (loc, header, payload) = versions[i].clone();
+                // A version everyone can see is frozen, so its writer need not be remembered.
+                let (loc, header, payload) = versions[i].clone();
+                let freeze =
+                    header.writer != FROZEN && self.eng.committed_before(header.writer, horizon);
+                if header.undo != want || freeze {
                     let relinked = TupleHeader {
                         undo: want,
+                        writer: if freeze { FROZEN } else { header.writer },
                         ..header
                     };
                     self.write_at(txn, &key, loc, &tuple::encode(relinked, &payload))?;
@@ -394,10 +406,12 @@ impl<V: Vfs> BTree<V> {
 
         // Undo pages that still hold a reachable record must stay; the rest go.
         let mut reachable_pages = BTreeSet::new();
+        let mut referenced = BTreeSet::new();
         for (_, stored) in self.raw_entries()? {
-            for (_, header, _) in self.version_locations(&stored)? {
-                if header.undo != 0 {
-                    reachable_pages.insert(undo_page_of(header.undo));
+            for (loc, header, _) in self.version_locations(&stored)? {
+                referenced.insert(header.writer);
+                if let Loc::Undo(ptr) = loc {
+                    reachable_pages.insert(undo_page_of(ptr));
                 }
             }
         }
@@ -423,6 +437,10 @@ impl<V: Vfs> BTree<V> {
         }
 
         self.eng.commit(txn)?;
+        // The purge transaction's own entry is forgotten here too, since nothing refers to it.
+        let before = self.eng.commit_table_len();
+        self.eng.forget_commits(&referenced);
+        stats.commits_forgotten = before - self.eng.commit_table_len();
         Ok(stats)
     }
 

@@ -31,6 +31,10 @@ const MAGIC: &[u8; 8] = b"ROOMDB01";
 const FORMAT_VERSION: u32 = 1;
 const CHECKSUM_CRC32C: u8 = 1;
 const TYPE_HEADER: u8 = 0xF0;
+/// Writer id of a version committed before every open and future snapshot. Purge
+/// writes it in place of the real writer, so the commit table can forget that writer.
+/// Transaction ids are log positions, which are never zero.
+pub(crate) const FROZEN: TxnId = 0;
 /// Page type of an undo page, which holds superseded tuple versions.
 const TYPE_UNDO: u8 = 4;
 /// Bytes at the start of an undo page before its records: type, then the previous undo page.
@@ -146,7 +150,17 @@ impl<F: VfsFile> Engine<F> {
 
     /// Whether `writer` committed at a log position before `lsn`.
     pub(crate) fn committed_before(&self, writer: TxnId, lsn: Lsn) -> bool {
-        self.commits.get(&writer).is_some_and(|&c| c < lsn)
+        writer == FROZEN || self.commits.get(&writer).is_some_and(|&c| c < lsn)
+    }
+
+    /// Drops commit-status entries that no reachable version refers to any more.
+    pub(crate) fn forget_commits(&mut self, referenced: &BTreeSet<TxnId>) {
+        self.commits.retain(|writer, _| referenced.contains(writer));
+    }
+
+    /// Number of commit-status entries held.
+    pub(crate) fn commit_table_len(&self) -> usize {
+        self.commits.len()
     }
 
     /// The log position the next record will take. Used as the purge horizon when no snapshot is open.
