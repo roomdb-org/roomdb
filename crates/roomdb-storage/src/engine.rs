@@ -31,6 +31,12 @@ const MAGIC: &[u8; 8] = b"ROOMDB01";
 const FORMAT_VERSION: u32 = 1;
 const CHECKSUM_CRC32C: u8 = 1;
 const TYPE_HEADER: u8 = 0xF0;
+/// Page type of an undo page, which holds superseded tuple versions.
+const TYPE_UNDO: u8 = 4;
+/// Bytes at the start of an undo page before its records: type, then the previous undo page.
+const UNDO_HEADER_LEN: usize = 24;
+/// Undo pointers are `page * UNDO_PTR_SCALE + offset`. Offsets are below the page size, which is at most 64 KiB.
+const UNDO_PTR_SCALE: u64 = 1 << 16;
 
 /// The file header, held in page 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +45,10 @@ pub(crate) struct Header {
     pub(crate) root: PageId,
     pub(crate) page_count: u64,
     pub(crate) free_head: PageId,
+    /// Undo page that receives the next superseded version. Zero before the first.
+    pub(crate) undo_tail: PageId,
+    /// Bytes used in the tail undo page, after its header.
+    pub(crate) undo_used: u32,
 }
 
 #[derive(Debug)]
@@ -69,6 +79,8 @@ impl<F: VfsFile> Engine<F> {
             root: 1,
             page_count: 2,
             free_head: 0,
+            undo_tail: 0,
+            undo_used: 0,
         };
         let durable = wal.durable();
         let mut engine = Self {
@@ -107,6 +119,8 @@ impl<F: VfsFile> Engine<F> {
                 root: 1,
                 page_count: 2,
                 free_head: 0,
+                undo_tail: 0,
+                undo_used: 0,
             },
             txns: BTreeMap::new(),
             full_image_logged: BTreeSet::new(),
@@ -263,7 +277,13 @@ impl<F: VfsFile> Engine<F> {
         let start = offset as usize;
         image[start..start + before.len()].copy_from_slice(before);
         set_lsn(&mut image, lsn);
-        self.pager.install(page, image, true)
+        self.pager.install(page, image, true)?;
+        if page == 0 {
+            // The in-memory header must follow the restored page, or later
+            // allocations would use the undone free-list head.
+            self.reload_header()?;
+        }
+        Ok(())
     }
 
     /// Returns a page id for new contents, reusing a freed page if one exists.
@@ -326,6 +346,76 @@ impl<F: VfsFile> Engine<F> {
             id = u64_at(&image, PAGE_HEADER_LEN);
         }
         Ok(ids)
+    }
+
+    /// Stores a superseded tuple version in the undo area and returns its pointer.
+    /// Records are appended to the tail undo page; a new page is allocated when the
+    /// tail is full. Every page change is logged like any other.
+    pub(crate) fn append_undo(&mut self, txn: TxnId, bytes: &[u8]) -> Result<u64> {
+        self.last_of(txn)?;
+        let page_size = self.header.page_size;
+        let need = 4 + bytes.len();
+        if need > page_size - UNDO_HEADER_LEN {
+            return Err(corrupt("superseded version does not fit an undo page"));
+        }
+        let used = self.header.undo_used as usize;
+        if self.header.undo_tail == 0 || UNDO_HEADER_LEN + used + need > page_size {
+            let id = self.allocate(txn)?;
+            let mut image = vec![0u8; page_size];
+            image[0] = TYPE_UNDO;
+            image[16..24].copy_from_slice(&self.header.undo_tail.to_le_bytes());
+            self.write(txn, id, image)?;
+            self.header.undo_tail = id;
+            self.header.undo_used = 0;
+            self.write_header(txn)?;
+        }
+        let page = self.header.undo_tail;
+        let at = UNDO_HEADER_LEN + self.header.undo_used as usize;
+        let mut image = self.pager.read(page)?;
+        image[at..at + 4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        image[at + 4..at + need].copy_from_slice(bytes);
+        self.write(txn, page, image)?;
+        self.header.undo_used += need as u32;
+        self.write_header(txn)?;
+        Ok(page * UNDO_PTR_SCALE + at as u64)
+    }
+
+    /// Every undo page, tail first, following the chain. Consistency checks use it.
+    pub(crate) fn undo_pages(&mut self) -> Result<Vec<PageId>> {
+        let mut ids = Vec::new();
+        let mut id = self.header.undo_tail;
+        while id != 0 {
+            if ids.len() as u64 > self.header.page_count {
+                return Err(corrupt("undo chain is longer than the file"));
+            }
+            let image = self.pager.read(id)?;
+            if image[0] != TYPE_UNDO {
+                return Err(corrupt(format!(
+                    "undo chain contains page {id} of another type"
+                )));
+            }
+            ids.push(id);
+            id = u64_at(&image, 16);
+        }
+        Ok(ids)
+    }
+
+    /// Reads back the superseded version at an undo pointer.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn read_undo(&mut self, ptr: u64) -> Result<Vec<u8>> {
+        let page = ptr / UNDO_PTR_SCALE;
+        let at = (ptr % UNDO_PTR_SCALE) as usize;
+        let image = self.pager.read(page)?;
+        if image[0] != TYPE_UNDO || at < UNDO_HEADER_LEN || at + 4 > image.len() {
+            return Err(corrupt(format!(
+                "undo pointer {ptr} does not name a record"
+            )));
+        }
+        let len = u32_at(&image, at) as usize;
+        if at + 4 + len > image.len() {
+            return Err(corrupt(format!("undo record at {ptr} runs past its page")));
+        }
+        Ok(image[at + 4..at + 4 + len].to_vec())
     }
 
     fn write_header(&mut self, txn: TxnId) -> Result<()> {
@@ -453,6 +543,8 @@ fn encode_header(header: &Header) -> Vec<u8> {
     image[40..48].copy_from_slice(&header.root.to_le_bytes());
     image[48..56].copy_from_slice(&header.page_count.to_le_bytes());
     image[56..64].copy_from_slice(&header.free_head.to_le_bytes());
+    image[64..72].copy_from_slice(&header.undo_tail.to_le_bytes());
+    image[72..76].copy_from_slice(&header.undo_used.to_le_bytes());
     image
 }
 
@@ -472,9 +564,16 @@ fn decode_header(image: &[u8]) -> Result<Header> {
         root: u64_at(image, 40),
         page_count: u64_at(image, 48),
         free_head: u64_at(image, 56),
+        undo_tail: u64_at(image, 64),
+        undo_used: u32_at(image, 72),
     };
     if header.page_count < 2 || header.root == 0 || header.root >= header.page_count {
         return Err(corrupt("header describes an impossible tree"));
+    }
+    if header.undo_tail >= header.page_count {
+        return Err(corrupt(
+            "header names an undo page past the end of the file",
+        ));
     }
     Ok(header)
 }

@@ -7,6 +7,7 @@ use proptest::prelude::*;
 use roomdb_common::{Error, Rng};
 use roomdb_sim::{CrashMode, SimVfs, SplitMix64};
 
+use crate::tuple::TupleHeader;
 use crate::{BTree, TxnId};
 
 const PATH: &str = "db";
@@ -569,4 +570,122 @@ mod tuple_headers {
         tree.check().unwrap();
         assert_eq!(tree.entries().unwrap().len(), 60);
     }
+}
+
+mod version_store {
+    use super::*;
+
+    fn payloads(chain: &[(TupleHeader, Vec<u8>)]) -> Vec<(TxnId, bool, Vec<u8>)> {
+        chain
+            .iter()
+            .map(|(h, p)| (h.writer, h.tombstone, p.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn updates_and_deletes_keep_older_versions_reachable() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t1 = tree.begin().unwrap();
+        tree.put(t1, b"k", b"v1").unwrap();
+        tree.commit(t1).unwrap();
+        let t2 = tree.begin().unwrap();
+        tree.put(t2, b"k", b"v2").unwrap();
+        tree.commit(t2).unwrap();
+        let t3 = tree.begin().unwrap();
+        assert!(tree.delete(t3, b"k").unwrap());
+        tree.commit(t3).unwrap();
+
+        // A tombstone is the newest version; the key reads as absent.
+        assert_eq!(tree.entries().unwrap(), vec![]);
+        let chain = tree.version_chain(b"k").unwrap();
+        assert_eq!(
+            payloads(&chain),
+            vec![
+                (t3, true, vec![]),
+                (t2, false, b"v2".to_vec()),
+                (t1, false, b"v1".to_vec()),
+            ]
+        );
+        assert_eq!(
+            chain.last().unwrap().0.undo,
+            0,
+            "oldest version ends the chain"
+        );
+    }
+
+    #[test]
+    fn rolling_back_a_delete_restores_the_exact_version() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t1 = tree.begin().unwrap();
+        tree.put(t1, b"k", b"v1").unwrap();
+        tree.commit(t1).unwrap();
+        let before = tree.version_chain(b"k").unwrap();
+
+        let t2 = tree.begin().unwrap();
+        assert!(tree.delete(t2, b"k").unwrap());
+        tree.rollback(t2).unwrap();
+
+        assert_eq!(tree.version_chain(b"k").unwrap(), before);
+        assert_eq!(
+            tree.entries().unwrap(),
+            vec![(b"k".to_vec(), b"v1".to_vec())]
+        );
+    }
+
+    #[test]
+    fn deleting_twice_or_an_absent_key_writes_nothing() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t = tree.begin().unwrap();
+        assert!(!tree.delete(t, b"never").unwrap());
+        tree.put(t, b"k", b"v").unwrap();
+        assert!(tree.delete(t, b"k").unwrap());
+        assert!(!tree.delete(t, b"k").unwrap());
+        tree.commit(t).unwrap();
+        assert_eq!(tree.version_chain(b"k").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn long_histories_span_many_undo_pages_and_survive_a_crash() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        for round in 0..200u32 {
+            let t = tree.begin().unwrap();
+            tree.put(t, b"hot", &vec![(round % 251) as u8; 900])
+                .unwrap();
+            tree.commit(t).unwrap();
+        }
+        let chain = tree.version_chain(b"hot").unwrap();
+        assert_eq!(chain.len(), 200, "every update kept its predecessor");
+        assert_eq!(chain[0].1, vec![199u8; 900]);
+        assert_eq!(chain[199].1, vec![0u8; 900]);
+        tree.check().unwrap();
+
+        drop(tree);
+        vfs.crash(CrashMode::Torn(11));
+        let mut tree = BTree::open(&vfs, PATH, 8).unwrap();
+        tree.check().unwrap();
+        assert_eq!(tree.version_chain(b"hot").unwrap().len(), 200);
+    }
+}
+
+#[test]
+fn regression_rollback_interrupted_by_a_torn_crash_keeps_the_free_list_sound() {
+    // Found by the interleaved model. The rollback's header change was torn off the
+    // log, so recovery undid it and then re-ran the inverse, which must see the
+    // restored header rather than its own stale copy.
+    let vfs = SimVfs::new();
+    let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+    let a = tree.begin().unwrap();
+    let b = tree.begin().unwrap();
+    tree.put(b, &[b'a'; 12], &vec![7u8; 925]).unwrap();
+    tree.commit(a).unwrap();
+    tree.rollback(b).unwrap();
+    drop(tree);
+    vfs.crash(CrashMode::Torn(4664057492497843698));
+    let mut tree = BTree::open(&vfs, PATH, 8).unwrap();
+    tree.check().unwrap();
+    assert!(tree.entries().unwrap().is_empty());
 }

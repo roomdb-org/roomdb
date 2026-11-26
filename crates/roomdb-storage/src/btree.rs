@@ -1,18 +1,22 @@
-//! The B+tree: ordered key/value storage with transactions, key locks and logical undo.
+//! The B+tree: ordered key/value storage with versions, transactions, key locks
+//! and logical undo.
+//!
+//! Each key's entry holds its newest version: a tuple header (writer, tombstone,
+//! undo pointer) followed by the payload. Older versions are kept in the undo area
+//! and reached through the undo pointers. A delete writes a tombstone version rather
+//! than removing the entry, so the key's history stays readable.
 //!
 //! Concurrency (M3, first step): each key is locked exclusively by the transaction
-//! that touches it, from first access until commit or rollback. A conflicting
-//! access fails at once with [`Error::Conflict`]; nothing blocks, so there is no
-//! waiting and no deadlock. Transactions that never touch the same key therefore
-//! run in any interleaving and see a serializable result. MVCC snapshots replace
-//! this later.
+//! that touches it, from first access until commit or rollback. A conflicting access
+//! fails at once with [`Error::Conflict`]; nothing blocks, so there is no waiting and
+//! no deadlock.
 //!
-//! Undo is logical: a key operation is undone by running its inverse by key, so a
-//! rollback never restores raw bytes that another transaction may share.
+//! Undo is logical: a key operation is undone by restoring the stored version that
+//! it replaced (or removing the key if there was none), so a rollback never restores
+//! raw bytes that another transaction may share.
 //!
 //! Limits: keys up to `page_size / 8` bytes and values up to `page_size / 4` bytes,
-//! both stored inline. Overflow pages are not implemented. Deletes merge nothing
-//! except empty pages, which return to the free list.
+//! both stored inline. Overflow pages are not implemented.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -48,7 +52,7 @@ struct Split {
     right: PageId,
 }
 
-/// Outcome of a delete below some node.
+/// Outcome of a physical removal below some node.
 struct Removal {
     found: bool,
     /// The node freed its own page because it became empty.
@@ -164,9 +168,9 @@ impl<V: Vfs> BTree<V> {
             });
         }
         self.lock(txn, key)?;
-        let old = self.get_raw(key)?;
+        let old = self.stored_of(key)?;
         let start = self.eng.last_of(txn)?;
-        if let Err(e) = self.put_physical(txn, key, value) {
+        if let Err(e) = self.write_version(txn, key, value, false, &old) {
             self.undo_to(txn, start)?;
             return Err(e);
         }
@@ -174,45 +178,28 @@ impl<V: Vfs> BTree<V> {
     }
 
     /// Removes `key`. Returns whether it was present. Locks the key for `txn`.
+    ///
+    /// The entry stays as a tombstone version, so the old value remains reachable
+    /// through the undo area.
     pub fn delete(&mut self, txn: TxnId, key: &[u8]) -> Result<bool> {
         self.lock(txn, key)?;
-        let Some(old) = self.get_raw(key)? else {
-            return Ok(false);
-        };
-        let start = self.eng.last_of(txn)?;
-        match self.remove_physical(txn, key) {
-            Ok(true) => {}
-            Ok(false) => return Err(corrupt("key vanished during delete")),
-            Err(e) => {
-                self.undo_to(txn, start)?;
-                return Err(e);
-            }
+        let old = self.stored_of(key)?;
+        match &old {
+            None => return Ok(false),
+            Some(stored) if tuple::decode(stored)?.0.tombstone => return Ok(false),
+            Some(_) => {}
         }
-        self.eng.log_op(txn, key, Some(old), start)?;
+        let start = self.eng.last_of(txn)?;
+        if let Err(e) = self.write_version(txn, key, &[], true, &old) {
+            self.undo_to(txn, start)?;
+            return Err(e);
+        }
+        self.eng.log_op(txn, key, old, start)?;
         Ok(true)
     }
 
-    /// The transaction that last wrote `key`, if the key is present. Reads the header only.
-    #[cfg(test)]
-    pub(crate) fn writer_of(&mut self, key: &[u8]) -> Result<Option<TxnId>> {
-        let mut id = self.eng.header().root;
-        loop {
-            match self.load(id)? {
-                Node::Leaf { keys, values } => {
-                    return match keys.binary_search_by(|k| k.as_slice().cmp(key)) {
-                        Ok(i) => Ok(Some(tuple::decode(&values[i])?.0.writer)),
-                        Err(_) => Ok(None),
-                    };
-                }
-                Node::Internal { seps, children } => {
-                    id = children[seps.partition_point(|s| s.as_slice() <= key)];
-                }
-            }
-        }
-    }
-
-    /// Every entry, in key order. Intended for tests and tools; reads the whole tree
-    /// without taking locks, so call it with no conflicting transaction open.
+    /// Every live entry, in key order. Intended for tests and tools; reads the whole
+    /// tree without taking locks, so call it with no conflicting transaction open.
     pub fn entries(&mut self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut out = Vec::new();
         let root = self.eng.header().root;
@@ -221,7 +208,7 @@ impl<V: Vfs> BTree<V> {
     }
 
     /// Verifies structure: key order, separator bounds, uniform leaf depth, non-empty
-    /// nodes, and that every page is either reachable or on the free list.
+    /// nodes, valid tuple headers, and that every page is reachable or on the free list.
     pub fn check(&mut self) -> Result<()> {
         let root = self.eng.header().root;
         let mut seen = BTreeSet::new();
@@ -235,6 +222,11 @@ impl<V: Vfs> BTree<V> {
                 )));
             }
         }
+        for id in self.eng.undo_pages()? {
+            if !seen.insert(id) {
+                return Err(Error::Corrupt(format!("undo page {id} is also in use")));
+            }
+        }
         let count = self.eng.header().page_count;
         if seen.len() as u64 != count {
             return Err(Error::Corrupt(format!(
@@ -243,6 +235,33 @@ impl<V: Vfs> BTree<V> {
             )));
         }
         Ok(())
+    }
+
+    /// The transaction that last wrote `key`, including a tombstone. Reads the header only.
+    #[cfg(test)]
+    pub(crate) fn writer_of(&mut self, key: &[u8]) -> Result<Option<TxnId>> {
+        Ok(match self.stored_of(key)? {
+            Some(stored) => Some(tuple::decode(&stored)?.0.writer),
+            None => None,
+        })
+    }
+
+    /// Every version of `key`, newest first, following undo pointers. Tests use it to
+    /// check the version store.
+    #[cfg(test)]
+    pub(crate) fn version_chain(&mut self, key: &[u8]) -> Result<Vec<(TupleHeader, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let Some(mut stored) = self.stored_of(key)? else {
+            return Ok(out);
+        };
+        loop {
+            let (header, payload) = tuple::decode(&stored)?;
+            out.push((header, payload.to_vec()));
+            if header.undo == 0 {
+                return Ok(out);
+            }
+            stored = self.eng.read_undo(header.undo)?;
+        }
     }
 
     /// Takes the key's lock for `txn`, or fails if another open transaction holds it.
@@ -313,23 +332,48 @@ impl<V: Vfs> BTree<V> {
         Ok(())
     }
 
-    /// Runs the inverse of a key operation: restore the old value, or remove the key.
+    /// Runs the inverse of a key operation. `old` is the stored version the operation
+    /// replaced, restored exactly; `None` means the key had no entry, so it is removed.
     fn apply_inverse(&mut self, txn: TxnId, key: &[u8], old: Option<Vec<u8>>) -> Result<()> {
         match old {
-            Some(value) => self.put_physical(txn, key, &value),
+            Some(stored) => self.put_stored(txn, key, &stored),
             None => self.remove_physical(txn, key).map(|_| ()),
         }
     }
 
-    fn get_raw(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// Writes a new version of `key`. The superseded version, if any, goes to the undo
+    /// area first, and the new header points at it.
+    fn write_version(
+        &mut self,
+        txn: TxnId,
+        key: &[u8],
+        payload: &[u8],
+        tombstone: bool,
+        old: &Option<Vec<u8>>,
+    ) -> Result<()> {
+        let undo = match old {
+            Some(stored) => self.eng.append_undo(txn, stored)?,
+            None => 0,
+        };
+        let header = TupleHeader {
+            writer: txn,
+            tombstone,
+            undo,
+        };
+        let stored = tuple::encode(header, payload);
+        self.put_stored(txn, key, &stored)
+    }
+
+    /// The stored entry (header and payload) for `key`, if the tree has one.
+    fn stored_of(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut id = self.eng.header().root;
         loop {
             match self.load(id)? {
                 Node::Leaf { keys, values } => {
-                    return match keys.binary_search_by(|k| k.as_slice().cmp(key)) {
-                        Ok(i) => Ok(Some(tuple::decode(&values[i])?.1.to_vec())),
-                        Err(_) => Ok(None),
-                    };
+                    return Ok(keys
+                        .binary_search_by(|k| k.as_slice().cmp(key))
+                        .ok()
+                        .map(|i| values[i].clone()));
                 }
                 Node::Internal { seps, children } => {
                     id = children[seps.partition_point(|s| s.as_slice() <= key)];
@@ -338,15 +382,25 @@ impl<V: Vfs> BTree<V> {
         }
     }
 
-    fn put_physical(&mut self, txn: TxnId, key: &[u8], value: &[u8]) -> Result<()> {
+    /// The live value for `key`: `None` if the key is absent or its newest version is a tombstone.
+    fn get_raw(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self.stored_of(key)? {
+            None => Ok(None),
+            Some(stored) => {
+                let (header, payload) = tuple::decode(&stored)?;
+                Ok(if header.tombstone {
+                    None
+                } else {
+                    Some(payload.to_vec())
+                })
+            }
+        }
+    }
+
+    /// Inserts already-encoded stored bytes for `key`, replacing any existing entry.
+    fn put_stored(&mut self, txn: TxnId, key: &[u8], stored: &[u8]) -> Result<()> {
         let root = self.eng.header().root;
-        let header = TupleHeader {
-            writer: txn,
-            tombstone: false,
-            undo: 0,
-        };
-        let stored = tuple::encode(header, value);
-        if let Some(split) = self.insert_at(txn, root, key, &stored)? {
+        if let Some(split) = self.insert_at(txn, root, key, stored)? {
             let new_root = self.eng.allocate(txn)?;
             let node = Node::Internal {
                 seps: vec![split.sep],
@@ -359,6 +413,8 @@ impl<V: Vfs> BTree<V> {
         Ok(())
     }
 
+    /// Removes the entry for `key` from the tree, freeing pages that empty out.
+    /// Used only to undo an insert, and to finish the tree after that.
     fn remove_physical(&mut self, txn: TxnId, key: &[u8]) -> Result<bool> {
         let root = self.eng.header().root;
         let removal = self.delete_at(txn, root, key)?;
@@ -576,7 +632,10 @@ impl<V: Vfs> BTree<V> {
         match self.load(id)? {
             Node::Leaf { keys, values } => {
                 for (key, stored) in keys.into_iter().zip(values) {
-                    out.push((key, tuple::decode(&stored)?.1.to_vec()));
+                    let (header, payload) = tuple::decode(&stored)?;
+                    if !header.tombstone {
+                        out.push((key, payload.to_vec()));
+                    }
                 }
             }
             Node::Internal { children, .. } => {
