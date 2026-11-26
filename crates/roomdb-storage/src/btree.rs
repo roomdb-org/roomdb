@@ -1,20 +1,23 @@
-//! The B+tree: ordered key/value storage on top of the pager.
+//! The B+tree: ordered key/value storage on top of the storage engine.
 //!
-//! Limits (M1): keys up to `page_size / 8` bytes and values up to `page_size / 4`
-//! bytes, both stored inline. Overflow pages for larger values are not implemented.
-//! Deletes merge nothing except empty pages, which are returned to the free list.
+//! Limits: keys up to `page_size / 8` bytes and values up to `page_size / 4` bytes,
+//! both stored inline. Overflow pages are not implemented. Deletes merge nothing
+//! except empty pages, which return to the free list.
+//!
+//! Writes need an open transaction (see [`BTree::begin`]). Reads do not.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
 use roomdb_common::{Error, Result, Vfs};
 
+use crate::engine::Engine;
 use crate::node::{Node, split_internal, split_leaf};
-use crate::pager::{PageId, Pager, check_page_size};
+use crate::pager::{PageId, check_page_size};
 
-/// An ordered key-value store on one file.
+/// An ordered key-value store on one database, with its log and control file beside it.
 pub struct BTree<V: Vfs> {
-    pager: Pager<V::File>,
+    eng: Engine<V::File>,
 }
 
 impl<V: Vfs> fmt::Debug for BTree<V> {
@@ -38,28 +41,63 @@ struct Removal {
     empty: bool,
 }
 
+/// The data file's name is `path`; its log and control file are `path-wal` and `path-ctl`.
+fn companion_names(path: &str) -> [String; 3] {
+    [
+        path.to_owned(),
+        format!("{path}-wal"),
+        format!("{path}-ctl"),
+    ]
+}
+
 impl<V: Vfs> BTree<V> {
-    /// Creates a new database file. Fails if the file already exists.
+    /// Creates a new database. Fails if any of its files already exists.
     pub fn create(vfs: &V, path: &str, page_size: u32, cache_pages: usize) -> Result<Self> {
         let size = check_page_size(page_size)?;
-        let file = vfs.create(path)?;
+        let [data, wal, ctl] = companion_names(path);
+        let data = vfs.create(&data)?;
+        let wal = vfs.create(&wal)?;
+        let ctl = vfs.create(&ctl)?;
         vfs.sync_dir(parent_dir(path))?;
         Ok(Self {
-            pager: Pager::format(file, size, cache_pages)?,
+            eng: Engine::create(data, wal, ctl, size, cache_pages)?,
         })
     }
 
-    /// Opens an existing database file. The page size comes from the file.
+    /// Opens an existing database and recovers it if needed. The page size comes from the file.
     pub fn open(vfs: &V, path: &str, cache_pages: usize) -> Result<Self> {
-        let file = vfs.open(path)?;
+        let [data, wal, ctl] = companion_names(path);
+        let data = vfs.open(&data)?;
+        let wal = vfs.open(&wal)?;
+        let ctl = vfs.open(&ctl)?;
         Ok(Self {
-            pager: Pager::open(file, cache_pages)?,
+            eng: Engine::open(data, wal, ctl, cache_pages)?,
         })
+    }
+
+    /// Starts a write transaction. Only one may be open at a time.
+    pub fn begin(&mut self) -> Result<()> {
+        self.eng.begin()
+    }
+
+    /// Commits the open transaction. Returns once its changes are durable.
+    pub fn commit(&mut self) -> Result<()> {
+        self.eng.commit()
+    }
+
+    /// Undoes the open transaction's changes.
+    pub fn rollback(&mut self) -> Result<()> {
+        self.eng.rollback()
+    }
+
+    /// Writes a checkpoint, which bounds how much log recovery must replay.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        self.eng.checkpoint()
     }
 
     /// Page size in bytes, as recorded at creation.
     pub fn page_size(&self) -> usize {
-        self.pager.header().page_size
+        self.eng.header().page_size
     }
 
     /// Largest accepted key, in bytes.
@@ -74,7 +112,7 @@ impl<V: Vfs> BTree<V> {
 
     /// Returns the value stored under `key`, if any.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut id = self.pager.header().root;
+        let mut id = self.eng.header().root;
         loop {
             match self.load(id)? {
                 Node::Leaf { keys, values } => {
@@ -90,7 +128,7 @@ impl<V: Vfs> BTree<V> {
         }
     }
 
-    /// Inserts `key`, or replaces its value if it already exists.
+    /// Inserts `key`, or replaces its value if it already exists. Needs a transaction.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         if key.len() > self.max_key_len() {
             return Err(Error::KeyTooLarge {
@@ -104,52 +142,44 @@ impl<V: Vfs> BTree<V> {
                 max: self.max_value_len(),
             });
         }
-        let root = self.pager.header().root;
+        let root = self.eng.header().root;
         if let Some(split) = self.insert_at(root, key, value)? {
-            let new_root = self.pager.allocate()?;
+            let new_root = self.eng.allocate()?;
             let node = Node::Internal {
                 seps: vec![split.sep],
                 children: vec![root, split.right],
             };
-            self.pager.write(new_root, node.encode(self.page_size()))?;
-            self.pager.set_root(new_root);
+            self.eng.write(new_root, node.encode(self.page_size()))?;
+            self.eng.set_root(new_root)?;
         }
         Ok(())
     }
 
-    /// Removes `key`. Returns whether it was present.
+    /// Removes `key`. Returns whether it was present. Needs a transaction if it is present.
     pub fn delete(&mut self, key: &[u8]) -> Result<bool> {
-        let root = self.pager.header().root;
+        let root = self.eng.header().root;
         let removal = self.delete_at(root, key)?;
         if !removal.found {
             return Ok(false);
         }
         if removal.empty {
-            // The root freed itself; the tree must still have a root, so start a fresh empty leaf.
-            let id = self.pager.allocate()?;
-            self.pager.write(
-                id,
-                Node::Leaf {
-                    keys: Vec::new(),
-                    values: Vec::new(),
-                }
-                .encode(self.page_size()),
-            )?;
-            self.pager.set_root(id);
+            // The root freed itself. The tree still needs a root, so start a fresh empty leaf.
+            let id = self.eng.allocate()?;
+            let leaf = Node::Leaf {
+                keys: Vec::new(),
+                values: Vec::new(),
+            };
+            self.eng.write(id, leaf.encode(self.page_size()))?;
+            self.eng.set_root(id)?;
         }
         self.collapse_root()?;
         Ok(true)
     }
 
-    /// Makes all changes durable. Changes after the last sync may be lost in a crash.
-    pub fn sync(&mut self) -> Result<()> {
-        self.pager.sync()
-    }
-
     /// Every entry, in key order. Intended for tests and tools; reads the whole tree.
     pub fn entries(&mut self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut out = Vec::new();
-        let root = self.pager.header().root;
+        let root = self.eng.header().root;
         self.collect(root, &mut out)?;
         Ok(out)
     }
@@ -157,19 +187,19 @@ impl<V: Vfs> BTree<V> {
     /// Verifies structure: key order, separator bounds, uniform leaf depth, non-empty
     /// nodes, and that every page is either reachable or on the free list.
     pub fn check(&mut self) -> Result<()> {
-        let root = self.pager.header().root;
+        let root = self.eng.header().root;
         let mut seen = BTreeSet::new();
         seen.insert(0);
         let mut leaf_depth = None;
         self.check_node(root, None, None, 0, true, &mut seen, &mut leaf_depth)?;
-        for id in self.pager.free_list()? {
+        for id in self.eng.free_list()? {
             if !seen.insert(id) {
                 return Err(Error::Corrupt(format!(
                     "page {id} is both reachable and free"
                 )));
             }
         }
-        let count = self.pager.header().page_count;
+        let count = self.eng.header().page_count;
         if seen.len() as u64 != count {
             return Err(Error::Corrupt(format!(
                 "{} of {count} pages are neither reachable nor free",
@@ -180,7 +210,7 @@ impl<V: Vfs> BTree<V> {
     }
 
     fn load(&mut self, id: PageId) -> Result<Node> {
-        Node::decode(&self.pager.read(id)?)
+        Node::decode(&self.eng.read(id)?)
     }
 
     fn insert_at(&mut self, id: PageId, key: &[u8], value: &[u8]) -> Result<Option<Split>> {
@@ -221,7 +251,7 @@ impl<V: Vfs> BTree<V> {
     ) -> Result<Option<Split>> {
         let page_size = self.page_size();
         if Node::leaf_len(&keys, &values) <= page_size {
-            self.pager
+            self.eng
                 .write(id, Node::Leaf { keys, values }.encode(page_size))?;
             return Ok(None);
         }
@@ -234,10 +264,10 @@ impl<V: Vfs> BTree<V> {
         let right_keys = keys.split_off(at);
         let right_values = values.split_off(at);
         let sep = right_keys[0].clone();
-        let right = self.pager.allocate()?;
-        self.pager
+        let right = self.eng.allocate()?;
+        self.eng
             .write(id, Node::Leaf { keys, values }.encode(page_size))?;
-        self.pager.write(
+        self.eng.write(
             right,
             Node::Leaf {
                 keys: right_keys,
@@ -256,7 +286,7 @@ impl<V: Vfs> BTree<V> {
     ) -> Result<Option<Split>> {
         let page_size = self.page_size();
         if Node::internal_len(&seps) <= page_size {
-            self.pager
+            self.eng
                 .write(id, Node::Internal { seps, children }.encode(page_size))?;
             return Ok(None);
         }
@@ -265,10 +295,10 @@ impl<V: Vfs> BTree<V> {
         let mut right_seps = seps.split_off(m);
         let promoted = right_seps.remove(0);
         let right_children = children.split_off(m + 1);
-        let right = self.pager.allocate()?;
-        self.pager
+        let right = self.eng.allocate()?;
+        self.eng
             .write(id, Node::Internal { seps, children }.encode(page_size))?;
-        self.pager.write(
+        self.eng.write(
             right,
             Node::Internal {
                 seps: right_seps,
@@ -297,14 +327,14 @@ impl<V: Vfs> BTree<V> {
                 keys.remove(i);
                 values.remove(i);
                 if keys.is_empty() {
-                    self.pager.free(id)?;
+                    self.eng.free(id)?;
                     return Ok(Removal {
                         found: true,
                         empty: true,
                     });
                 }
                 let page_size = self.page_size();
-                self.pager
+                self.eng
                     .write(id, Node::Leaf { keys, values }.encode(page_size))?;
                 Ok(Removal {
                     found: true,
@@ -331,14 +361,14 @@ impl<V: Vfs> BTree<V> {
                     seps.remove(idx - 1);
                 }
                 if children.is_empty() {
-                    self.pager.free(id)?;
+                    self.eng.free(id)?;
                     return Ok(Removal {
                         found: true,
                         empty: true,
                     });
                 }
                 let page_size = self.page_size();
-                self.pager
+                self.eng
                     .write(id, Node::Internal { seps, children }.encode(page_size))?;
                 Ok(Removal {
                     found: true,
@@ -351,11 +381,11 @@ impl<V: Vfs> BTree<V> {
     /// Replaces an internal root that has a single child with that child.
     fn collapse_root(&mut self) -> Result<()> {
         loop {
-            let root = self.pager.header().root;
+            let root = self.eng.header().root;
             match self.load(root)? {
                 Node::Internal { children, .. } if children.len() == 1 => {
-                    self.pager.free(root)?;
-                    self.pager.set_root(children[0]);
+                    self.eng.free(root)?;
+                    self.eng.set_root(children[0])?;
                 }
                 _ => return Ok(()),
             }

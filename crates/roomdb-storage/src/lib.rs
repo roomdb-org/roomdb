@@ -1,4 +1,5 @@
-//! RoomDB storage: pages, a page cache, a B+tree and the production OS backend.
+//! RoomDB storage: pages, a page cache, a write-ahead log, crash recovery, a
+//! B+tree and the production OS backend.
 //!
 //! The tree is generic over [`roomdb_common::Vfs`], so the same code runs on real
 //! files ([`os::OsVfs`]) and on the deterministic simulator in `roomdb-sim`.
@@ -9,8 +10,11 @@ pub mod btree;
 pub mod keyenc;
 pub mod os;
 
+mod ctl;
+mod engine;
 mod node;
 mod pager;
+mod wal;
 
 #[cfg(test)]
 mod tests;

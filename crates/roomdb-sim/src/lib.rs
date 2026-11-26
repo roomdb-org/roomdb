@@ -22,12 +22,32 @@ pub enum CrashMode {
     /// Each unsynced write independently survives with probability 1/2, drawn
     /// from a generator seeded with this value. Writes apply in issue order.
     KeepRandom(u64),
+    /// Each unsynced write is dropped, applied in full, or applied only as a
+    /// random prefix of its bytes (a torn write). Drawn from the seed.
+    Torn(u64),
 }
 
 #[derive(Debug, Clone)]
 enum Op {
     Write { offset: u64, data: Vec<u8> },
     SetLen(u64),
+}
+
+impl Op {
+    /// The first `n` bytes of this operation, with `n` drawn from `rng`.
+    /// Length changes are not torn: they apply whole or not at all.
+    fn torn_prefix(&self, rng: &mut SplitMix64) -> Op {
+        match self {
+            Op::Write { offset, data } => {
+                let n = (rng.next_u64() % (data.len() as u64 + 1)) as usize;
+                Op::Write {
+                    offset: *offset,
+                    data: data[..n].to_vec(),
+                }
+            }
+            Op::SetLen(len) => Op::SetLen(*len),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -47,6 +67,9 @@ impl FileState {
                 offset,
                 data: bytes,
             } => {
+                if bytes.is_empty() {
+                    return;
+                }
                 let end = *offset as usize + bytes.len();
                 if data.len() < end {
                     data.resize(end, 0);
@@ -97,19 +120,26 @@ impl SimVfs {
             disk.files.insert(name, state);
         }
 
-        let mut rng = match mode {
+        let seed = match mode {
             CrashMode::DropUnsynced => None,
-            CrashMode::KeepRandom(seed) => Some(SplitMix64::new(seed)),
+            CrashMode::KeepRandom(seed) | CrashMode::Torn(seed) => Some(seed),
         };
+        let mut rng = seed.map(SplitMix64::new);
         for state in disk.files.values_mut() {
             let mut survived = state.durable.clone();
             for op in std::mem::take(&mut state.pending) {
-                let keep = match rng.as_mut() {
-                    None => false,
-                    Some(r) => r.next_u64() & 1 == 1,
-                };
-                if keep {
-                    FileState::apply(&mut survived, &op);
+                match (mode, rng.as_mut()) {
+                    (CrashMode::KeepRandom(_), Some(r)) => {
+                        if r.next_u64() & 1 == 1 {
+                            FileState::apply(&mut survived, &op);
+                        }
+                    }
+                    (CrashMode::Torn(_), Some(r)) => match r.next_u64() % 3 {
+                        0 => {}
+                        1 => FileState::apply(&mut survived, &op),
+                        _ => FileState::apply(&mut survived, &op.torn_prefix(r)),
+                    },
+                    _ => {}
                 }
             }
             state.durable = survived.clone();
@@ -235,10 +265,14 @@ impl VfsFile for SimFile {
     }
 
     fn sync(&mut self) -> io::Result<()> {
+        // Applying only the pending operations keeps sync proportional to the
+        // data written, not to the file size.
         self.with_state(|s| {
-            if !s.pending.is_empty() {
-                s.durable = s.live.clone();
-                s.pending.clear();
+            let FileState {
+                durable, pending, ..
+            } = s;
+            for op in pending.drain(..) {
+                FileState::apply(durable, &op);
             }
         })
     }
@@ -396,6 +430,34 @@ mod tests {
             "a subset should survive"
         );
         assert_ne!(first, run(8), "different seeds should differ");
+    }
+
+    #[test]
+    fn torn_crash_leaves_some_prefix_of_each_unsynced_write() {
+        let old = b"XXXX";
+        let new = b"abcdef";
+        for seed in 0..200 {
+            let vfs = SimVfs::new();
+            let mut f = vfs.create("a").unwrap();
+            vfs.sync_dir(".").unwrap();
+            f.write_at(old, 0).unwrap();
+            f.sync().unwrap();
+            f.write_at(new, 0).unwrap();
+            vfs.crash(CrashMode::Torn(seed));
+            let result = read_all(&vfs.open("a").unwrap());
+            // The result must equal the old bytes with some prefix of `new` applied.
+            let explained = (0..=new.len()).any(|n| {
+                let mut expected = old.to_vec();
+                if n > 0 {
+                    if expected.len() < n {
+                        expected.resize(n, 0);
+                    }
+                    expected[..n].copy_from_slice(&new[..n]);
+                }
+                expected == result
+            });
+            assert!(explained, "seed {seed} produced {result:?}");
+        }
     }
 
     #[test]

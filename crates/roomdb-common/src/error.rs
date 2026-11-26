@@ -33,6 +33,14 @@ pub enum Error {
     #[error("unsupported page size {0}; must be a power of two from 4096 to 65536")]
     BadPageSize(u32),
 
+    /// A write was attempted outside a transaction.
+    #[error("no transaction is active")]
+    NoTransaction,
+
+    /// A transaction was started while another is still open.
+    #[error("a transaction is already active")]
+    TransactionActive,
+
     /// The operation is not implemented yet for this backend.
     #[error("not supported yet: {0}")]
     Unsupported(&'static str),
