@@ -649,3 +649,48 @@ mod os_backend {
         assert_eq!(writer.purge_horizon().unwrap(), 200);
     }
 }
+
+#[test]
+fn data_written_above_the_safe_lsn_refuses_a_pin_until_the_safe_lsn_moves() {
+    let vfs = SimVfs::new();
+    let w = attach(&vfs).unwrap();
+    let r = attach_reader(&vfs).unwrap();
+    w.set_stable(100);
+    w.set_safe(100);
+    // A checkpoint has flushed pages up to log position 200 while the safe LSN is still 100.
+    w.note_data_written(200);
+    assert!(matches!(r.pin_safe(None, r.now()), Err(Error::Conflict(_))));
+    // A refused pin publishes nothing.
+    assert_eq!(read_word(&r), NONE);
+    // The writer's next quiescent point publishes a safe LSN at or above the data written.
+    w.set_stable(200);
+    w.set_safe(200);
+    assert_eq!(r.pin_safe(None, r.now()).unwrap(), 200);
+}
+
+#[test]
+fn data_written_never_moves_down() {
+    let vfs = SimVfs::new();
+    let w = attach(&vfs).unwrap();
+    let r = attach_reader(&vfs).unwrap();
+    w.set_stable(150);
+    w.set_safe(150);
+    w.note_data_written(200);
+    w.note_data_written(100);
+    assert!(matches!(r.pin_safe(None, r.now()), Err(Error::Conflict(_))));
+}
+
+#[test]
+fn data_written_survives_a_writer_restart() {
+    let vfs = SimVfs::new();
+    let w = attach(&vfs).unwrap();
+    w.note_data_written(200);
+    drop(w);
+    // A new writer attaches to the same region. Its safe LSN is still below the data written
+    // by the old one, which is the case a reader holding an old safe LSN can reach.
+    let w = attach(&vfs).unwrap();
+    let r = attach_reader(&vfs).unwrap();
+    w.set_stable(100);
+    w.set_safe(100);
+    assert!(matches!(r.pin_safe(None, r.now()), Err(Error::Conflict(_))));
+}

@@ -324,6 +324,7 @@ impl<V: Vfs> BTree<V> {
         let wal_b = vfs.create(&wal_b)?;
         let ctl = vfs.create(&ctl)?;
         let coord = Coord::attach(vfs, path, max_transaction_age_nanos)?;
+        coord.clear_data_written();
         vfs.sync_dir(parent_dir(path))?;
         let eng = Engine::create(data, [wal_a, wal_b], ctl, size, cache_pages, limits)?;
         // No transaction is open yet, so the safe LSN is the stable LSN.
@@ -852,6 +853,10 @@ impl<V: Vfs> BTree<V> {
         if self.coord.read_horizon()? < at {
             return Ok(());
         }
+        // The data file may receive pages up to `at` from here on. Readers that pin below it
+        // are refused from now until the safe LSN moves past it. The flush writes only pages
+        // below `at`, because it runs before the checkpoint record is appended.
+        self.coord.note_data_written(at);
         self.eng.checkpoint()
     }
 

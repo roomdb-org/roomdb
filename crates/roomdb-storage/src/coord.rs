@@ -11,6 +11,12 @@
 //!   so a snapshot never sees a transaction that is still running. The dependency tracker in
 //!   `ssi` cannot see reads made in other processes, so this is what keeps them serializable.
 //!   The lease holder zeroes it on attach and publishes it with each stable LSN.
+//! - the **data-written word**: the highest log position the lease holder has let the data
+//!   file receive. A checkpoint raises it to the log end after its gate passes and before it
+//!   flushes a page. Every page in the data file is below it, so a pin above it is refused.
+//!   It is zeroed when the region is first initialized and by `create`, never lowered by a
+//!   checkpoint, and kept across a writer restart, so a reader holding a safe LSN from before
+//!   the restart is still refused.
 //! - two **horizons**, written only by the lease holder. The purge horizon is the
 //!   lowest snapshot that purge must keep versions for. The read horizon is the lowest
 //!   snapshot a reader in another process holds, so a checkpoint can overwrite the data
@@ -29,6 +35,23 @@
 //! the horizons. The lease holder stores a horizon and then rescans the slots. Whichever
 //! comes second sees the other, so a snapshot is never below a horizon that was computed
 //! without it.
+//!
+//! Why no accepted pin at S sits beside a page above S. Let C be a checkpoint that flushes such
+//! a page, so its log position `at` is above S. Write `h` for C's last horizon store, `s` for its
+//! final scan of the read words, `d` for its data-written store and `f` for its flush. Program
+//! order gives `h < s < d < f`, and no later checkpoint's store falls before `f`. Let a reader
+//! pinning S store its read word at `r1`, load the horizons at `r2` and load the data-written
+//! word at `r3`, with `r1 < r2 < r3`.
+//!
+//! If the reader's word still held S at `s`, the scan would lower C's horizon below `at`, and
+//! C would refuse. So either the sweep expired the reader's word before `s`, or `r1 > s`.
+//! Take `r1 > s` first. If `r3 > d`, the reader loads `at` and refuses. If `r3 < d`, then
+//! `r2 < f`, and `r2` reads the value of `h`, which is at least `at`, so it refuses.
+//!
+//! That leaves the expiry case. A pin accepted in it was expired before `s`, so before `f`.
+//! Its word then stays `EXPIRED` until the reader stores again, and each read is followed by a
+//! check of the word. A page written at `f` can be read only after `f`, so that check sees the
+//! expiry, and the read fails with `SnapshotTooOld` rather than returning a page above S.
 
 use std::io;
 use std::sync::atomic::Ordering::SeqCst;
@@ -49,8 +72,10 @@ const MAGIC_AT: usize = 0;
 const STABLE_AT: usize = 8;
 const PURGE_HORIZON_AT: usize = 16;
 const READ_HORIZON_AT: usize = 24;
-/// The safe LSN. Zero means no safe snapshot exists. Offset 32 is the header's free gap.
+/// The safe LSN. Zero means no safe snapshot exists.
 const SAFE_AT: usize = 32;
+/// The data-written word. Offsets 48 and 56 are free.
+const DATA_WRITTEN_AT: usize = 40;
 const SLOT_BASE: usize = 64;
 /// Offsets within a slot: the purge snapshot, the read snapshot, and the monotonic time
 /// at which the read snapshot was pinned.
@@ -60,6 +85,45 @@ const STARTED_WORD: usize = 16;
 
 fn slot_word(index: usize, which: usize) -> usize {
     SLOT_BASE + 32 * index + which
+}
+
+/// Points in `pin_safe` where a test can run code. Each one fires at most once per arming.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinPoint {
+    /// After the safe LSN is loaded, before this process publishes its pin.
+    AfterSafeLoad,
+    /// After the read word is stored, before the horizons and the data-written word are loaded.
+    AfterReadStore,
+}
+
+#[cfg(test)]
+type PinHook = (PinPoint, Box<dyn FnOnce()>);
+
+#[cfg(test)]
+thread_local! {
+    static PIN_HOOK: std::cell::RefCell<Option<PinHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Arms `hook` to run once at `point` during the next `pin_safe` on this thread.
+#[cfg(test)]
+pub(crate) fn set_pin_hook(point: PinPoint, hook: Box<dyn FnOnce()>) {
+    PIN_HOOK.with(|slot| *slot.borrow_mut() = Some((point, hook)));
+}
+
+#[cfg(test)]
+fn run_pin_hook(point: PinPoint) {
+    let hook = PIN_HOOK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|(p, _)| *p == point) {
+            slot.take().map(|(_, hook)| hook)
+        } else {
+            None
+        }
+    });
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// This process's attachment to a database's coordination state.
@@ -110,6 +174,7 @@ impl<V: Vfs> Coord<V> {
                 }
             }
             region.atomic_u64(STABLE_AT).store(0, SeqCst);
+            region.atomic_u64(DATA_WRITTEN_AT).store(0, SeqCst);
             region.atomic_u64(MAGIC_AT).store(MAGIC, SeqCst);
         }
         // The stable LSN can move backwards after a recovery cuts a torn tail, so no
@@ -179,6 +244,22 @@ impl<V: Vfs> Coord<V> {
         self.region.atomic_u64(SAFE_AT).store(lsn, SeqCst);
     }
 
+    /// Raises the data-written word to `lsn`. Called by the lease holder before a checkpoint
+    /// flushes any page, with the log end that `publish_stable` returned. That log end was synced
+    /// first, and every page the flush writes is below it, since the flush runs before the
+    /// checkpoint record is appended. The word never goes down, so a later attach cannot lower it.
+    pub(crate) fn note_data_written(&self, lsn: u64) {
+        self.region
+            .atomic_u64(DATA_WRITTEN_AT)
+            .fetch_max(lsn, SeqCst);
+    }
+
+    /// Sets the data-written word to zero. Used only by `create`, which starts a database that
+    /// has no data file anyone can read, even if an old coordination file is still present.
+    pub(crate) fn clear_data_written(&self) {
+        self.region.atomic_u64(DATA_WRITTEN_AT).store(0, SeqCst);
+    }
+
     /// Publishes the LSN of this process's oldest in-process snapshot, so purge keeps
     /// what it reads. Checkpoints ignore it: they never affect in-process readers.
     pub(crate) fn publish_snapshot(&self, lsn: u64) {
@@ -209,6 +290,8 @@ impl<V: Vfs> Coord<V> {
                 Ok(safe)
             };
         }
+        #[cfg(test)]
+        run_pin_hook(PinPoint::AfterSafeLoad);
         self.region
             .atomic_u64(slot_word(self.slot, STARTED_WORD))
             .store(started, SeqCst);
@@ -218,9 +301,14 @@ impl<V: Vfs> Coord<V> {
         self.region
             .atomic_u64(slot_word(self.slot, READ_WORD))
             .store(safe, SeqCst);
+        #[cfg(test)]
+        run_pin_hook(PinPoint::AfterReadStore);
+        // The data-written word is loaded last, after both horizons, as the module doc's
+        // ordering argument needs.
         let purge = self.region.atomic_u64(PURGE_HORIZON_AT).load(SeqCst);
         let read = self.region.atomic_u64(READ_HORIZON_AT).load(SeqCst);
-        if purge <= safe && read <= safe {
+        let written = self.region.atomic_u64(DATA_WRITTEN_AT).load(SeqCst);
+        if purge <= safe && read <= safe && written <= safe {
             return Ok(safe);
         }
         self.clear_snapshot();
@@ -260,6 +348,14 @@ impl<V: Vfs> Coord<V> {
             .atomic_u64(slot_word(self.slot, READ_WORD))
             .load(SeqCst)
             == snapshot
+    }
+
+    /// This process's read word, for tests that check a refused pin published nothing.
+    #[cfg(test)]
+    pub(crate) fn read_word_for_test(&self) -> u64 {
+        self.region
+            .atomic_u64(slot_word(self.slot, READ_WORD))
+            .load(SeqCst)
     }
 
     /// Current monotonic time, from the same clock every process uses.

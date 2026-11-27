@@ -4470,3 +4470,109 @@ mod torn_pages {
         }
     }
 }
+
+/// A pin race in one process. The reader loads the safe LSN S. A writer checkpoint then flushes a
+/// page newer than S before the reader publishes its pin. With a second checkpoint, that one runs
+/// after the pin's read-word store and lowers the read horizon to S. A pin accepted in that
+/// schedule would read the newer page and fail with Corrupt.
+mod pin_race {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use roomdb_common::Error;
+    use roomdb_sim::SimVfs;
+
+    use super::{PAGE, PATH};
+    use crate::coord::{PinPoint, set_pin_hook};
+    use crate::{BTree, TxnId};
+
+    const CACHE: usize = 16;
+    /// One hour in nanoseconds, so no pin expires during the schedule.
+    const LIMIT: u64 = 3_600_000_000_000;
+    /// The read word of a slot that holds no snapshot (`NONE` in `coord.rs`).
+    const NO_SNAPSHOT: u64 = u64::MAX;
+
+    /// Creates a database with `k = old`, checkpoints it, and opens a reader on it.
+    fn setup() -> (SimVfs, BTree<SimVfs>, BTree<SimVfs>) {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create_with_max_transaction_age(&vfs, PATH, PAGE, CACHE, LIMIT).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"k", b"old").unwrap();
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+        let r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+        (vfs, w, r)
+    }
+
+    /// Runs the schedule and returns the pin's outcome, whether each hook ran, and the reader.
+    /// The first hook commits `k = new` and checkpoints while the reader's pin is unpublished.
+    /// With `second_checkpoint`, the second hook checkpoints after the reader's read-word store.
+    fn run(second_checkpoint: bool) -> (Result<TxnId, Error>, bool, bool, BTree<SimVfs>) {
+        let (_vfs, w, mut r) = setup();
+        let writer = Rc::new(RefCell::new(w));
+        let first_ran = Rc::new(Cell::new(false));
+        let second_ran = Rc::new(Cell::new(false));
+        {
+            let writer = Rc::clone(&writer);
+            let first_ran = Rc::clone(&first_ran);
+            let second_ran = Rc::clone(&second_ran);
+            set_pin_hook(
+                PinPoint::AfterSafeLoad,
+                Box::new(move || {
+                    {
+                        let mut w = writer.borrow_mut();
+                        let t = w.begin().unwrap();
+                        w.put(t, b"k", b"new").unwrap();
+                        w.commit(t).unwrap();
+                        w.checkpoint().unwrap();
+                    }
+                    first_ran.set(true);
+                    if second_checkpoint {
+                        let writer = Rc::clone(&writer);
+                        set_pin_hook(
+                            PinPoint::AfterReadStore,
+                            Box::new(move || {
+                                writer.borrow_mut().checkpoint().unwrap();
+                                second_ran.set(true);
+                            }),
+                        );
+                    }
+                }),
+            );
+        }
+        let pin = r.begin_snapshot();
+        (pin, first_ran.get(), second_ran.get(), r)
+    }
+
+    /// The schedule with the second checkpoint. The pin is refused, publishes nothing, and a
+    /// retry after the writer's commit pins the new safe LSN and reads the new value.
+    #[test]
+    fn a_pin_the_data_file_has_passed_is_refused() {
+        let (pin, first, second, mut r) = run(true);
+        assert!(first && second, "a hook did not run");
+        assert!(
+            matches!(pin, Err(Error::Conflict(_))),
+            "got {pin:?}, expected Conflict"
+        );
+        assert_eq!(
+            r.coord.read_word_for_test(),
+            NO_SNAPSHOT,
+            "a refused pin must publish nothing"
+        );
+        let txn = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(txn, b"k").unwrap(), Some(b"new".to_vec()));
+    }
+
+    /// Control: with no second checkpoint, the read horizon keeps the first checkpoint's log
+    /// position, which is above S, so the horizon refuses the pin as it did before the fix.
+    #[test]
+    fn without_a_second_checkpoint_the_pin_is_refused() {
+        let (pin, first, second, _r) = run(false);
+        assert!(first, "the first hook did not run");
+        assert!(!second, "the second hook ran without being armed");
+        assert!(
+            matches!(pin, Err(Error::Conflict(_))),
+            "got {pin:?}, expected Conflict"
+        );
+    }
+}

@@ -123,9 +123,20 @@ So a reader in another process takes a snapshot only at a safe LSN, where every 
 before it has ended.
 
 **First pin.** `pin_safe` reads the safe LSN S. Zero means refuse. Otherwise it stores S into
-the started, purge and read words, then checks both horizons are at or below S. If one is
-above S, it clears the words and refuses. The refusal is `Error::Conflict`, and the caller
-retries.
+the started, purge and read words, then loads both horizons and the data-written word, in
+that order. If any of them is above S, it clears the words and refuses. The refusal is
+`Error::Conflict`, and the caller retries.
+
+**Data-written word.** Header offset 40 of the coordination region holds the highest log
+position the writer has let the data file receive. A checkpoint raises it to its log end after
+its reader gate passes, and before it flushes any page. Each flushed page is below that log end,
+because the flush runs before the checkpoint record is appended. The word never goes down. It is
+zeroed only when the region is first initialized, so a writer restart keeps it. Without this word
+a pin can pass when a second checkpoint lowers the read horizon to S after a first checkpoint has
+already written pages above S. The ordering argument is in the module doc of `coord.rs`.
+Tests: `data_written_*` in `coord_tests.rs`, and the `pin_race` module in `btree_tests.rs`.
+Not tested: `BTree::create` over a coordination file that survived an earlier database, where the
+word is reset to zero. No test covers that path.
 
 **Several snapshots.** A read-only handle keeps a table of its open snapshots, keyed by LSN.
 Each LSN has a holder count and the header as of that LSN. Two snapshots at one LSN share an
