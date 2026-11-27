@@ -153,9 +153,12 @@ runs with no transaction open in the process (the trim is logged, then the file 
   (M4 phase 2). The parser (`roomdb-sql`) and the binder and catalog model are built.
   A bound statement is valid only for the catalog it was bound against.
 - The v2 wire protocol and the C API.
-- `get` returns a whole value. Only `get_chunks` (on `BTree`, `Transaction` and `Snapshot`) streams a value, and `Database` and `ReadOnly` have no streaming read. A chain belongs to one stored version: purge frees the chains
-  of versions it cuts, a rolled-back put frees the chain it wrote, and `check` counts every
-  chain page as reachable or free.
+- Streaming is built on `BTree`, `Transaction`, `Snapshot`, `Database` and `ReadOnly` through
+  `get_chunks`. The closure must not call back into the same database, which would deadlock on
+  the lock it runs under. That rule is documented, not tested. A chain that ends early returns a
+  shorter value without error, a known format limit (`a_truncated_chain_is_returned_short_as_a_known_limit`).
+  A chain belongs to one stored version: purge frees the chains of versions it cuts, a rolled-back
+  put frees the chain it wrote, and `check` counts every chain page as reachable or free.
 - Continuous integration has never run. `.github/workflows/ci.yml` exists but is unverified until
   it runs on GitHub.
 - Automated testing on Linux. The code compiles for Linux, but only macOS has been exercised.
@@ -178,8 +181,10 @@ now calls `Engine::sync_log` first.
 **Tested only in part:**
 
 - Multi-process behaviour is tested with real processes (`crates/roomdb/tests/multiprocess.rs`),
-  but power loss is covered only by the simulator, and the bank test does not detect a broken
-  safe-LSN gate. The power-loss harness (`btree_tests.rs`, `power`) runs about 60 overflow-sized
+  but power loss is covered only by the simulator. The bank test does not detect an unconditional
+  safe-LSN store; the sequence test and the reader-gate test do. The bank test's attempt cap is
+  10,000,000, and with the expiry test in the same binary the cap is reached in some full runs,
+  so those runs cover less of the writer. A wall-clock deadline is not yet in place. The power-loss harness (`btree_tests.rs`, `power`) runs about 60 overflow-sized
   writes per crash mode across 40 seeds. Before recovery a read-only process either refuses to
   open (shared memory cleared) or may take a snapshot at the safe LSN the crash left. Those
   snapshots (43 in the mixed sweep) read the committed state, and none is taken while a
