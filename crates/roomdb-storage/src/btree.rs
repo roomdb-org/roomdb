@@ -948,7 +948,12 @@ impl<V: Vfs> BTree<V> {
         hi: Bound<&[u8]>,
     ) -> Result<RangeCursor<'_, V>> {
         self.check_scan(txn)?;
-        // phantoms: record the range with the SSI tracker once it exists
+        // A serializable scan records its range before its first read, so a later write inside
+        // the range (a phantom) creates the same dependency a point read would. Read-only handles
+        // track nothing. Other levels record no range.
+        if !self.is_read_only() && self.isolation_of(txn) == Isolation::Serializable {
+            self.ssi.read_range(txn, lo, hi);
+        }
         Ok(RangeCursor::new(
             self,
             txn,

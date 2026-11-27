@@ -13,11 +13,10 @@
 //! commit keeps histories serializable. The rule here is more conservative than the theory:
 //! any pivot is refused, which can abort transactions that would have been safe.
 //!
-//! A serializable transaction can also scan a key range, recorded with [`Ssi::read_range`]. A
-//! write to a key inside a concurrent transaction's range creates the same edge as a point read,
-//! so a key inserted into a range another transaction already scanned (a phantom) is a dependency
-//! too. Nothing records scans yet, so phantoms stay untracked until a range cursor calls
-//! `read_range`.
+//! A serializable transaction can also scan a key range, recorded with [`Ssi::read_range`] before
+//! the scan's first read. A write to a key inside a concurrent transaction's range creates the
+//! same edge as a point read, so a key inserted into a range another transaction already scanned
+//! (a phantom) is a dependency too. Snapshot and read-committed scans record no range.
 //!
 //! Only transactions in this process are tracked. Readers in other processes have no entries,
 //! and their reads cannot create edges; that is a known gap for read-only transactions.
@@ -93,8 +92,6 @@ impl Ssi {
     /// Records that `txn` scanned the keys between `lo` and `hi`. Untracked transactions are
     /// ignored. A caller records the scan before it reads, so a write that lands in the range
     /// after this call creates an edge. Only serializable scans call this.
-    // Nothing calls this outside tests until the range cursor lands.
-    #[allow(dead_code)]
     pub(crate) fn read_range(&mut self, txn: TxnId, lo: Bound<&[u8]>, hi: Bound<&[u8]>) {
         if self.tracked.contains_key(&txn) {
             self.ranges

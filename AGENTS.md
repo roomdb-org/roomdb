@@ -154,8 +154,11 @@ that transaction's visibility.
 - Serializability across isolation levels. A serializable transaction is serializable only
   against other serializable transactions: write skew with a snapshot or read-committed
   transaction is allowed.
-- Range reads. The tree has only key reads until M4 phase 2. Phantoms are not tracked, so a
-  range read has no protection against phantoms.
+- Range reads are built: `BTree::range` returns a cursor, and a serializable scan records its
+  range in the SSI tracker before its first read, so a phantom inserted into a scanned range is
+  refused like a point-read dependency. Snapshot and read-committed scans record no range, and
+  reads from other processes are untracked. A scan holds the tree, so only one cursor is open per
+  tree.
 - Freeing free pages in the middle of the data file. Only the run of free pages at the end of
   the file is returned, and a live page above a free page blocks the rest.
 - A reader's snapshot has no cross-process write-skew protection beyond the safe-snapshot gate.

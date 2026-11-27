@@ -5071,6 +5071,86 @@ mod range_scan {
         }
     }
 
+    /// A serializable scan of [b, d) finds nothing. Another serializable transaction reads x, and the
+    /// scanner then writes x, so the reader must serialize before the scanner. The reader then inserts
+    /// b, a phantom in the scanned range, so the scanner must serialize before it. That is a cycle, and
+    /// the reader is refused as a pivot.
+    #[test]
+    fn a_phantom_inserted_into_a_scanned_range_is_refused() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t = tree.begin().unwrap();
+        tree.put(t, b"x", b"1").unwrap();
+        tree.commit(t).unwrap();
+
+        let scanner = tree.begin_with(Isolation::Serializable).unwrap();
+        let reader = tree.begin_with(Isolation::Serializable).unwrap();
+        let found: Vec<_> = tree
+            .range(scanner, Bound::Included(b"b"), Bound::Excluded(b"d"))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(found.is_empty());
+        assert_eq!(tree.get(reader, b"x").unwrap(), Some(b"1".to_vec()));
+        tree.put(scanner, b"x", b"0").unwrap();
+        assert!(
+            matches!(tree.put(reader, b"b", b"2"), Err(Error::Conflict(_))),
+            "a phantom inserted into a scanned range was not refused"
+        );
+        tree.rollback(reader).unwrap();
+        tree.commit(scanner).unwrap();
+    }
+
+    /// The same shape, with the reader's write outside the scanned range. That is no phantom, so the
+    /// reader commits.
+    #[test]
+    fn a_write_outside_the_scanned_range_is_not_a_phantom() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t = tree.begin().unwrap();
+        tree.put(t, b"x", b"1").unwrap();
+        tree.commit(t).unwrap();
+
+        let scanner = tree.begin_with(Isolation::Serializable).unwrap();
+        let reader = tree.begin_with(Isolation::Serializable).unwrap();
+        let found: Vec<_> = tree
+            .range(scanner, Bound::Included(b"b"), Bound::Excluded(b"d"))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(found.is_empty());
+        assert_eq!(tree.get(reader, b"x").unwrap(), Some(b"1".to_vec()));
+        tree.put(scanner, b"x", b"0").unwrap();
+        tree.put(reader, b"e", b"2").unwrap();
+        tree.commit(reader).unwrap();
+        tree.commit(scanner).unwrap();
+    }
+
+    /// A snapshot scan records no range, so the same insert into its range is allowed. Snapshot
+    /// isolation does not protect against phantoms.
+    #[test]
+    fn a_snapshot_scan_records_no_range() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t = tree.begin().unwrap();
+        tree.put(t, b"x", b"1").unwrap();
+        tree.commit(t).unwrap();
+
+        let scanner = tree.begin_with(Isolation::Snapshot).unwrap();
+        let reader = tree.begin_with(Isolation::Serializable).unwrap();
+        let found: Vec<_> = tree
+            .range(scanner, Bound::Included(b"b"), Bound::Excluded(b"d"))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(found.is_empty());
+        assert_eq!(tree.get(reader, b"x").unwrap(), Some(b"1".to_vec()));
+        tree.put(scanner, b"x", b"0").unwrap();
+        tree.put(reader, b"b", b"2").unwrap();
+        tree.commit(reader).unwrap();
+        tree.commit(scanner).unwrap();
+    }
+
     #[test]
     fn range_on_an_unknown_transaction_fails() {
         let vfs = SimVfs::new();
