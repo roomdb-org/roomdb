@@ -54,12 +54,25 @@ impl SimVfs {
     }
 
     /// Simulates a power loss. Open handles are invalid afterwards; reopen by name.
+    /// Shared memory reads back as zeros, so the next mapping starts fresh.
     pub fn crash(&self, mode: CrashMode) {
+        self.crash_inner(mode, false);
+    }
+
+    /// Simulates a power loss in which shared memory keeps the values it held at the crash, as
+    /// the coordination file does when the OS has written it back. A process that reads it
+    /// before the writer recovers sees the last published safe LSN and stable LSN.
+    pub fn crash_keeping_shm(&self, mode: CrashMode) {
+        self.crash_inner(mode, true);
+    }
+
+    fn crash_inner(&self, mode: CrashMode, keep_shm: bool) {
         let mut disk = self.lock();
-        // Every process dies in a crash, so every lock is gone. Shared memory is not
-        // durable: after a crash it reads back as zeros, so the next mapping starts fresh.
+        // Every process dies in a crash, so every lock is gone.
         disk.locks.clear();
-        disk.shm.clear();
+        if !keep_shm {
+            disk.shm.clear();
+        }
         // The process that armed an injected fault is gone too.
         disk.fail_budget = None;
         let created = std::mem::take(&mut disk.created_unsynced);

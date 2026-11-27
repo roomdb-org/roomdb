@@ -111,6 +111,11 @@ Attach zeroes it, so a writer that exits with a transaction open leaves zero unt
 open publishes a value. A read-write transaction is one begun with `BTree::begin`. Snapshots
 taken on the writer's own handle do not count.
 
+**Durability of the stable LSN.** Before the writer publishes a stable LSN, it makes the log
+durable (`Engine::sync_log`). Rollbacks append records without a sync, so without this step a
+reader could take a snapshot past the durable log after a power loss, when the coordination
+region survives the crash. Tests: `power_loss_*` in `btree_tests.rs` with the shared memory kept.
+
 **Why.** The dependency tracker in `ssi` sees only transactions in the writer's process. Take
 Fekete's schedule: T2 reads x and writes y and stays open, T3 writes x and commits, and a reader
 then snapshots. The reader sees T3's x and the old y. No serial order of T2 and T3 gives that.

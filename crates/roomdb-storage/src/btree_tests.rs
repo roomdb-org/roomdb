@@ -2931,8 +2931,10 @@ pub(crate) mod power {
     //!   commit returned `Ok` are visible, and nothing else is.
     //! - Structure: `BTree::check` passes on the reopened writer.
     //! - Reader safety: a snapshot read that succeeds returns the committed state at the snapshot's
-    //!   point. A snapshot begins only while no writer transaction is open. A read-only handle that
-    //!   is opened on the crashed files, before recovery, takes no snapshot.
+    //!   point. A snapshot begins only while no writer transaction is open. A read-only handle opened
+    //!   on the crashed files, before recovery, either refuses to open, when the crash cleared shared
+    //!   memory, or takes a snapshot only at the safe LSN the crash left, and that snapshot must read
+    //!   the committed state. No such snapshot is taken while a writer transaction was open at the crash.
     //! - Liveness: after recovery a writer transaction commits, and each reader takes a snapshot.
     //!   At the end of each seed a checkpoint lets a fresh snapshot begin.
     //!
@@ -3131,6 +3133,9 @@ pub(crate) mod power {
             "power loss with a writer transaction open",
             "power loss with a reader snapshot open",
             "pre-recovery reader refused at open",
+            "pre-recovery reader refused",
+            "pre-recovery reader snapshot read",
+            "power loss with shared memory kept",
             "recovery",
             "commit ok",
             "writer put",
@@ -3139,6 +3144,7 @@ pub(crate) mod power {
             "reader snapshot refused: writer transaction open",
             "reader snapshot read",
             "writer snapshot read",
+            "writer put of an overflow value",
         ] {
             assert!(c.get(what) > 0, "the run never reached: {what}");
         }

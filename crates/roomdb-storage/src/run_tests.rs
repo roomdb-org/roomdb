@@ -107,10 +107,12 @@ impl Run {
 
     pub(crate) fn value(&mut self) -> Vec<u8> {
         self.seq += 1;
-        let len = if self.below(8) == 0 {
-            300 + self.below(701) as usize
-        } else {
-            self.below(60) as usize
+        // Most values are small. Some are a few hundred bytes, which stay in the leaf. Some are
+        // above the inline limit (page/4), so they are stored in overflow chains.
+        let len = match self.below(16) {
+            0 => 1100 + self.below(6000) as usize,
+            1 | 2 => 300 + self.below(701) as usize,
+            _ => self.below(60) as usize,
         };
         let mut v = self.seq.to_be_bytes().to_vec();
         let n = len.max(v.len());
@@ -282,9 +284,13 @@ impl Run {
         let r = self.w().put(id, &k, &v);
         match r {
             Ok(()) if !blocked => {
+                let v_len = v.len();
                 self.live.insert(k.clone(), v);
                 self.locks.insert(k.clone(), s);
                 self.slots[s].touched.insert(k);
+                if v_len > PAGE as usize / 4 {
+                    self.counts.bump("writer put of an overflow value");
+                }
                 self.counts.bump("writer put");
             }
             Err(Error::Conflict(_)) if blocked => {
@@ -521,6 +527,7 @@ impl Run {
         if self.readers.iter().any(|(_, snaps)| !snaps.is_empty()) {
             self.counts.bump("power loss with a reader snapshot open");
         }
+        let open_at_crash = self.writer_open();
         // The processes die with their handles. Dropping them writes nothing to the disk.
         self.writer = None;
         self.writer_snaps.clear();
@@ -531,34 +538,50 @@ impl Run {
             *slot = Slot::default();
         }
         let mode = self.family.mode(&mut self.rng);
-        self.vfs.crash(mode);
-        self.probe_before_recovery();
+        // Half the crashes leave shared memory as it was: a read-only process started before
+        // recovery then sees the safe LSN the writer last published.
+        let keep_shm = self.below(2) == 0;
+        if keep_shm {
+            self.counts.bump("power loss with shared memory kept");
+            self.vfs.crash_keeping_shm(mode);
+        } else {
+            self.vfs.crash(mode);
+        }
+        self.probe_before_recovery(open_at_crash, keep_shm);
         self.recover();
     }
 
-    /// A read-only handle on the crashed files, before the writer recovers. Shared memory is
-    /// zero after a crash, so no safe point exists: the handle either refuses to open, because
-    /// the coordination region is uninitialized, or it opens and must refuse a snapshot.
-    pub(crate) fn probe_before_recovery(&mut self) {
+    /// A read-only handle on the crashed files, before the writer recovers. Whether it opens depends
+    /// on the shared memory the crash left. If that memory was cleared, the handle refuses to open.
+    /// If it was kept, the handle opens and may take a snapshot, but only at the safe LSN the writer
+    /// last published. A read-write transaction open at the crash published none, so the snapshot
+    /// is refused then. Any snapshot that succeeds must read the committed state.
+    pub(crate) fn probe_before_recovery(&mut self, open_at_crash: bool, keep_shm: bool) {
         let r = BTree::open_read_only(&self.vfs, PATH, CACHE);
         let mut tree = match r {
             Ok(tree) => tree,
-            Err(Error::Corrupt(msg)) if msg.contains("not initialized") => {
+            Err(Error::Corrupt(msg)) if msg.contains("not initialized") && !keep_shm => {
                 self.counts.bump("pre-recovery reader refused at open");
                 return;
             }
             Err(e) => self.fail(format!("reader open before recovery: unexpected {e:?}")),
         };
         match tree.begin_snapshot() {
-            Err(Error::Conflict(_)) => self.counts.bump("pre-recovery reader refused"),
+            Err(Error::Conflict(_)) => {
+                self.counts.bump("pre-recovery reader refused");
+            }
             Ok(id) => {
+                self.check(
+                    !open_at_crash,
+                    "a reader took a snapshot before recovery while a writer transaction was open",
+                );
                 let snap = Snap {
                     id,
                     state: self.committed.clone(),
                 };
                 let verdict = snapshot_mismatch(&mut tree, &snap);
                 must_read(self, verdict, "pre-recovery snapshot");
-                self.fail("a reader took a snapshot before recovery, at an unsafe point");
+                self.counts.bump("pre-recovery reader snapshot read");
             }
             Err(e) => self.fail(format!("pre-recovery snapshot: unexpected {e:?}")),
         }

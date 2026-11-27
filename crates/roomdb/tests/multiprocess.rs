@@ -294,6 +294,54 @@ fn snapshot_keeps_its_values_across_another_process_commit_and_checkpoint() {
     }
 }
 
+/// Two read-write transactions in two processes cannot overlap, because only the lease holder may
+/// write. The other way for a second process to see an open transaction is a snapshot, so this
+/// test checks that a reader in another process is refused while a transaction is open, both
+/// while the writer lives and after it dies, and that it is served once a writer reopens.
+#[test]
+fn reader_in_another_process_gets_no_snapshot_while_a_transaction_is_open() {
+    let dir = TempDir::new().expect("temporary directory");
+    let path = db_file(&dir);
+    let db = Database::create(&OsVfs, &path, Options::default()).unwrap();
+    for i in 0..KEYS {
+        db.put(&account(i), &balance_bytes(OPENING)).unwrap();
+    }
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let mut writer = Worker::start("child_open_transaction", "open-transaction", &path, 0);
+    writer.await_ready();
+    let reader = Database::open_read_only(&OsVfs, &path, Options::default())
+        .expect("a reader opens beside a writer");
+    assert!(
+        matches!(reader.snapshot(), Err(Error::Conflict(_))),
+        "a reader took a snapshot while another process had a transaction open"
+    );
+    writer.kill();
+
+    // The writer died with its transaction open, so its safe point is still withdrawn.
+    let reader = Database::open_read_only(&OsVfs, &path, Options::default())
+        .expect("a reader opens after the writer dies");
+    assert!(
+        matches!(reader.snapshot(), Err(Error::Conflict(_))),
+        "a reader took a snapshot before any writer reopened the database"
+    );
+
+    let db = Database::open(&OsVfs, &path, Options::default()).unwrap();
+    drop(db);
+    let reader = Database::open_read_only(&OsVfs, &path, Options::default()).unwrap();
+    let snapshot = reader
+        .snapshot()
+        .expect("a snapshot once a writer has reopened");
+    for i in 0..KEYS {
+        assert_eq!(
+            snapshot.get(&account(i)).unwrap(),
+            Some(balance_bytes(OPENING)),
+            "account {i} in the snapshot"
+        );
+    }
+}
+
 /// Child: the bank writer. Moves money between accounts, one transaction per transfer, so the
 /// total is constant after every commit.
 #[test]

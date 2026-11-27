@@ -59,8 +59,9 @@ Mechanisms the code relies on:
 - Locks are whole-file `flock`. The lease is `path-lock`, and each slot has its own file. The
   kernel frees a lock when its process dies.
 - The coordination region holds the stable LSN, the safe LSN, two horizons, and per-slot snapshot
-  words, all as atomics. A read-only handle in another process takes its snapshots only at the
-  safe LSN, which is zero while any read-write transaction is open. See
+  words, all as atomics. The stable LSN is published only after the log is durable. A read-only
+  handle in another process takes its snapshots only at the safe LSN, which is zero while any
+  read-write transaction is open. See
   `docs/reader-age-limit.md`, "Safe snapshots".
 - The data file changes only at checkpoints (no steal). A checkpoint writes nothing while a
   reader in another process is older than it.
@@ -143,8 +144,6 @@ runs with no transaction open in the process (the trim is logged, then the file 
 - Serializability across isolation levels. A serializable transaction is serializable only
   against other serializable transactions: write skew with a snapshot or read-committed
   transaction is allowed.
-- Serializability across processes for write skew. The safe-snapshot gate is tested for readers,
-  but no test shows write skew refused across two processes.
 - Range reads. The tree has only key reads until M4 phase 2. Phantoms are not tracked, so a
   range read has no protection against phantoms.
 - Freeing free pages in the middle of the data file. Only the run of free pages at the end of
@@ -153,8 +152,7 @@ runs with no transaction open in the process (the trim is logged, then the file 
 - SQL binding, planning and execution (M4 phases 2 and 3). The parser is built (`roomdb-sql`).
   Range iteration is part of phase 2.
 - The v2 wire protocol and the C API.
-- Overflow chains are tested but not yet exercised by the power-loss harness, and a value is
-  read whole, with no streaming. A chain belongs to one stored version: purge frees the chains
+- A value is read whole, with no streaming. A chain belongs to one stored version: purge frees the chains
   of versions it cuts, a rolled-back put frees the chain it wrote, and `check` counts every
   chain page as reachable or free.
 - Continuous integration has never run. `.github/workflows/ci.yml` exists but is unverified until
@@ -164,13 +162,30 @@ runs with no transaction open in the process (the trim is logged, then the file 
 
 Read-only snapshots in other processes are refused with `Error::Conflict` while any read-write
 transaction is open, so a long writer transaction starves them by design. A writer that exits
-with a transaction open keeps the safe LSN at zero until the next open.
+with a transaction open keeps the safe LSN at zero until the next open
+(`reader_in_another_process_gets_no_snapshot_while_a_transaction_is_open`). Write skew across
+processes cannot happen: only the lease holder runs read-write transactions, and a second
+read-write process is refused with `Locked`. A reader in another process cannot be the
+read side of a skew, because it gets no snapshot while a transaction is open.
+
+Power loss with shared memory kept (`crash_keeping_shm` in `roomdb-sim`, used by half the
+power-loss crashes) exposed a bug, now fixed. A rollback appends its records without a sync, and
+the stable LSN was published at the log end, so after a power loss a read-only process could
+take a snapshot past the durable log and fail with a checksum or past-end error. `publish_stable`
+now calls `Engine::sync_log` first.
 
 **Tested only in part:**
 
 - Multi-process behaviour is tested with real processes (`crates/roomdb/tests/multiprocess.rs`),
   but power loss is covered only by the simulator, and the bank test does not detect a broken
-  safe-LSN gate.
+  safe-LSN gate. The power-loss harness (`btree_tests.rs`, `power`) runs about 60 overflow-sized
+  writes per crash mode across 40 seeds. Before recovery a read-only process either refuses to
+  open (shared memory cleared) or may take a snapshot at the safe LSN the crash left. Those
+  snapshots (43 in the mixed sweep) read the committed state, and none is taken while a
+  transaction was open at the crash. Mutation checks on that sweep: removing the `sync_log` call
+  before publishing fails four of the five power tests; the cross-process test
+  `reader_in_another_process_gets_no_snapshot_while_a_transaction_is_open` fails when the writer
+  stops withdrawing the safe LSN at open.
 - The coordination region's memory-ordering argument is reasoned, not exercised.
 - The reader's expiry check is tested before and after the read through a test hook, not under
   a real race.
@@ -192,7 +207,10 @@ with a transaction open keeps the safe LSN at zero until the next open.
   The proptests in `workload_tests.rs` run 3000 seeds per level with `PROPTEST_CASES=3000`, and
   all pass. The checker found a pruning bug in `ssi.rs`, now fixed and covered by
   `a_committed_pivot_is_found_after_an_unrelated_commit`. Mutation checks: disabling pivot refusal
-  and disabling the first-committer check each fail the proptests. Not checked: the snapshot
-  visibility rule, by mutation; histories across processes.
+  and disabling the first-committer check each fail the proptests. Snapshot visibility
+  (`Engine::visible_to`) is checked by mutation: making a snapshot see every commit fails 28 storage
+  tests, and dropping the reader's own writes fails 9. An off-by-one (`c <= lsn` in
+  `committed_before`) survives every test, and it looks equivalent: a commit cannot sit at a
+  reader's begin position. Histories across processes are not checked.
 - Undo: a write can leave undo one page over the threshold while it holds keys whose chains
   cannot be purged.

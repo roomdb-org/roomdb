@@ -580,6 +580,16 @@ impl<F: VfsFile> Engine<F> {
         self.pager.trim()
     }
 
+    /// Makes every appended record durable, if any is not yet. A rollback appends without
+    /// syncing, so the stable LSN must wait for this before it is published.
+    pub(crate) fn sync_log(&mut self) -> Result<()> {
+        if self.wal.durable() < self.wal.end() {
+            self.wal.flush()?;
+            self.pager.set_durable(self.wal.durable());
+        }
+        Ok(())
+    }
+
     /// Writes a checkpoint: flushes dirty pages, then records where recovery may start.
     /// Open transactions are recorded too, so recovery can undo them if they never commit.
     pub(crate) fn checkpoint(&mut self) -> Result<()> {

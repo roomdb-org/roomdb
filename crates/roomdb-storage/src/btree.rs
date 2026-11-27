@@ -672,19 +672,24 @@ impl<V: Vfs> BTree<V> {
         Ok(())
     }
 
-    /// Publishes the stable LSN and the safe LSN. The safe LSN is `at` only when no read-write
+    /// Publishes the stable LSN and the safe LSN, and returns the stable LSN. The log is made
+    /// durable first, so a process that starts after a power loss never reads past the durable
+    /// log at an LSN published here. The safe LSN is the stable LSN only when no read-write
     /// transaction is open, and zero otherwise. The stable LSN is set first, so a reader that
     /// sees a safe LSN also sees a stable LSN at least as new.
-    fn publish_stable(&self, at: Lsn) {
+    fn publish_stable(&mut self) -> Result<Lsn> {
+        self.eng.sync_log()?;
+        let at = self.eng.log_end();
         self.coord.set_stable(at);
         self.coord
             .set_safe(if self.writers.is_empty() { at } else { 0 });
+        Ok(at)
     }
 
     /// Called when a transaction ends: the log is at an operation boundary, so readers
     /// may take their snapshot here, and the oldest live snapshot is republished.
     fn end_operation(&mut self) -> Result<()> {
-        self.publish_stable(self.eng.log_end());
+        self.publish_stable()?;
         self.publish_snapshots();
         self.maybe_purge(true)?;
         self.maybe_checkpoint()
@@ -810,8 +815,7 @@ impl<V: Vfs> BTree<V> {
         }
         // Between operations, so the log end is a consistent point for readers. Published
         // before the horizon check, so a held-back checkpoint still publishes the safe LSN.
-        let at = self.eng.log_end();
-        self.publish_stable(at);
+        let at = self.publish_stable()?;
         if self.coord.read_horizon()? < at {
             return Ok(());
         }
