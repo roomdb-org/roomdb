@@ -70,6 +70,8 @@ fn sql_state(error: &SqlError) -> &'static str {
         SqlError::TableExists { .. } | SqlError::IndexExists { .. } => "42P07",
         SqlError::TypeMismatch { .. } => "42804",
         SqlError::InvalidLimit { .. } => "2201W",
+        SqlError::InvalidOffset { .. } => "2201X",
+        SqlError::NotGrouped { .. } => "42803",
         SqlError::InvalidDefinition { .. } => "42P16",
     }
 }
@@ -110,6 +112,7 @@ fn eval_state(error: &EvalError) -> &'static str {
     match error {
         EvalError::IntegerOverflow { .. } | EvalError::RealNotFinite { .. } => "22003",
         EvalError::DivisionByZero => "22012",
+        EvalError::InvalidCast { .. } => "22018",
         EvalError::TypeMismatch { .. } => "42804",
         EvalError::Unsupported { .. } => "0A000",
         EvalError::MissingColumn { .. } => "XX000",
