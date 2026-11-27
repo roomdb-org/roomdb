@@ -3659,6 +3659,40 @@ pub(crate) mod power {
                 "no pre-recovery snapshot was read, so the reader rule was never tested"
             );
         }
+
+        /// A log copy made by `copy_tail_to_inactive` must be durable when the call returns. The control
+        /// file names the copy only after that, so if a crash dropped the copy's unsynced bytes there, the
+        /// checkpoint would name a log with no records in it. The crash comes right after the copy, drops
+        /// every unsynced write, and uses no seed, so it does not depend on the crash-mode sweep.
+        #[test]
+        pub(crate) fn a_log_copy_is_durable_when_its_call_returns() {
+            use crate::wal::{Record, Wal};
+            use roomdb_common::Vfs;
+
+            let vfs = SimVfs::new();
+            let files = [vfs.create("log-a").unwrap(), vfs.create("log-b").unwrap()];
+            vfs.sync_dir(".").unwrap();
+            let mut wal = Wal::create(files).unwrap();
+            let lsns: Vec<u64> = (1..=4u64)
+                .map(|txn| wal.append(&Record::Begin { txn }).unwrap())
+                .collect();
+            wal.flush().unwrap();
+            // The copy starts at the third record, so it holds the last two.
+            let target = wal.copy_tail_to_inactive(lsns[2]).unwrap();
+            drop(wal);
+            vfs.crash(CrashMode::DropUnsynced);
+
+            let files = [vfs.open("log-a").unwrap(), vfs.open("log-b").unwrap()];
+            let (_, records) = Wal::open(files, target).unwrap();
+            assert_eq!(
+                records,
+                vec![
+                    (lsns[2], Record::Begin { txn: 3 }),
+                    (lsns[3], Record::Begin { txn: 4 }),
+                ],
+                "the crash dropped the copy's records, so a control file naming it would name an empty log"
+            );
+        }
     }
 }
 
@@ -4236,6 +4270,129 @@ mod overflow_values {
                 prop_assert_eq!(entries, want);
                 prop_assert!(tree.check().is_ok(), "check failed after step {n}: {:?}", tree.check());
             }
+        }
+    }
+}
+
+/// Torn data-file pages seen through a read-only handle, before the writer recovers. A page the
+/// checksum rejects is rebuilt from the first logged full image of it in the snapshot's window. With
+/// no such image, the read fails with the corruption error.
+mod torn_pages {
+    use super::*;
+
+    /// The root of a one-leaf tree is page 1, after the header on page 0.
+    const ROOT: u64 = 1;
+    const CACHE: usize = 8;
+
+    fn key(i: u32) -> Vec<u8> {
+        format!("key{i:03}").into_bytes()
+    }
+
+    fn small_value(i: u32) -> Vec<u8> {
+        format!("value {i}").into_bytes()
+    }
+
+    fn commit_put(w: &mut BTree<SimVfs>, i: u32) {
+        let t = w.begin().unwrap();
+        w.put(t, &key(i), &small_value(i)).unwrap();
+        w.commit(t).unwrap();
+    }
+
+    /// Creates a one-leaf tree with keys `0..5`, checkpoints, then commits key `5`. The first change
+    /// after the checkpoint logs the leaf's full image, so the window after the checkpoint holds one.
+    fn seed(vfs: &SimVfs) -> BTree<SimVfs> {
+        let mut w = BTree::create(vfs, PATH, PAGE, CACHE).unwrap();
+        for i in 0..5 {
+            commit_put(&mut w, i);
+        }
+        w.checkpoint().unwrap();
+        commit_put(&mut w, 5);
+        w
+    }
+
+    /// Flips one byte inside page `id` of the data file, and makes the damage durable. The checksum
+    /// no longer matches, which is what a torn write looks like to a reader.
+    fn tear_page(vfs: &SimVfs, id: u64) {
+        let mut f = vfs.open(PATH).unwrap();
+        let at = id * u64::from(PAGE) + 100;
+        let mut b = [0u8; 1];
+        f.read_at(&mut b, at).unwrap();
+        f.write_at(&[b[0] ^ 0xFF], at).unwrap();
+        f.sync().unwrap();
+    }
+
+    /// The writer's process dies, and the disk keeps only what was synced. Shared memory survives,
+    /// so a read-only handle that starts now sees the safe LSN the writer last published.
+    fn crash_before_recovery(vfs: &SimVfs, w: BTree<SimVfs>) {
+        drop(w);
+        vfs.crash_keeping_shm(CrashMode::DropUnsynced);
+    }
+
+    /// Positive control. The leaf's image is in the window, so the torn copy is rebuilt from it and
+    /// every key reads its committed value.
+    #[test]
+    pub(crate) fn a_torn_page_is_rebuilt_from_its_logged_image_in_the_window() {
+        let vfs = SimVfs::new();
+        let w = seed(&vfs);
+        tear_page(&vfs, ROOT);
+        crash_before_recovery(&vfs, w);
+
+        let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        for i in 0..=5 {
+            assert_eq!(
+                r.get(s, &key(i)).unwrap(),
+                Some(small_value(i)),
+                "key {i} through the snapshot"
+            );
+        }
+        r.commit(s).unwrap();
+    }
+
+    /// The leaf's image was logged before the checkpoint, and that checkpoint cut it out of the log.
+    /// The checkpoint also wrote the leaf, so the copy is intact until it is torn. Its window holds
+    /// no image, so a snapshot read must fail with the corruption error.
+    #[test]
+    pub(crate) fn a_torn_page_with_no_logged_image_in_the_window_is_a_corruption_error() {
+        let vfs = SimVfs::new();
+        let mut w = seed(&vfs);
+        w.checkpoint().unwrap();
+        tear_page(&vfs, ROOT);
+        crash_before_recovery(&vfs, w);
+
+        let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        let want = format!(
+            "page {ROOT} is damaged and the log has no full image of it before the snapshot"
+        );
+        match r.get(s, &key(0)) {
+            Err(Error::Corrupt(msg)) => {
+                assert!(msg.contains(&want), "wrong corruption message: {msg}")
+            }
+            other => panic!("expected the corruption error \"{want}\", got {other:?}"),
+        }
+        drop(r);
+
+        // The writer's recovery opens: redo has no record of page 1 after the checkpoint, so it never
+        // touches the page. A read of the page then fails on its checksum. The writer cannot rebuild it,
+        // because the log holds no image.
+        let mut w = BTree::open(&vfs, PATH, CACHE).expect("the writer's recovery opens");
+        match w.check() {
+            Err(Error::Corrupt(msg)) => assert!(
+                msg.contains(&format!("page {ROOT}: checksum mismatch")),
+                "writer check: {msg}"
+            ),
+            other => {
+                panic!("writer check: expected a checksum error on page {ROOT}, got {other:?}")
+            }
+        }
+        let t = w.begin().unwrap();
+        match w.get(t, &key(0)) {
+            Err(Error::Corrupt(msg)) => assert!(
+                msg.contains(&format!("page {ROOT}: checksum mismatch")),
+                "writer get: {msg}"
+            ),
+            other => panic!("writer get: expected a checksum error on page {ROOT}, got {other:?}"),
         }
     }
 }
