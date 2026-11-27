@@ -4052,3 +4052,616 @@ mod weak_levels_oracle {
         }
     }
 }
+
+/// Serializable, snapshot and read-committed transactions together, on one small key set.
+///
+/// Expectations, by level:
+/// - A write to a key another open transaction holds is refused with `Conflict`, at every level.
+///   Reads take no locks.
+/// - Serializable and snapshot reads see the committed state from when the transaction began,
+///   plus its own writes. Read committed sees the newest committed state, plus its own writes.
+/// - A serializable or snapshot write to a key whose committed value changed after the
+///   transaction began is refused (first committer), and dooms it. A read-committed write is never
+///   refused that way.
+/// - The dependency tracker refuses serializable transactions only. The model does not predict
+///   those refusals. It accepts one only from a serializable transaction that was open at the same
+///   time as another serializable one (`peer`). Every dependency the tracker records has a
+///   serializable reader as its source, and its two ends overlapped, so a pivot needs such a peer.
+///   Any other tracker refusal is a failure. A serializable transaction with no serializable peer
+///   (for example one writing skew against a snapshot transaction) must therefore commit.
+mod mixed_levels_oracle {
+    use super::*;
+    use crate::Isolation;
+
+    const SLOTS: usize = 3;
+    type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+    /// The tracker's refusal text, the only fact taken from the implementation.
+    const CYCLE: &str = "dependency cycle";
+    /// The first-committer refusal text, which the model predicts exactly.
+    const CHANGED: &str = "changed after it began";
+
+    #[derive(Debug, Clone)]
+    enum MOp {
+        Begin(usize, Isolation),
+        Put(usize, Vec<u8>, Vec<u8>),
+        Delete(usize, Vec<u8>),
+        Get(usize, Vec<u8>),
+        Commit(usize),
+        Rollback(usize),
+        Purge,
+        Checkpoint,
+        Crash(Pick),
+        Reopen,
+        Check,
+    }
+
+    /// Short keys over two letters, so transactions collide often.
+    fn mkey() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(prop::sample::select(vec![b'a', b'b']), 1..=2)
+    }
+
+    /// Every key `mkey` can produce.
+    fn mkeys() -> Vec<Vec<u8>> {
+        ["a", "b", "aa", "ab", "ba", "bb"]
+            .iter()
+            .map(|k| k.as_bytes().to_vec())
+            .collect()
+    }
+
+    fn mlevel() -> impl Strategy<Value = Isolation> {
+        prop_oneof![
+            2 => Just(Isolation::Serializable),
+            1 => Just(Isolation::Snapshot),
+            1 => Just(Isolation::ReadCommitted),
+        ]
+    }
+
+    fn mop() -> impl Strategy<Value = MOp> {
+        let s = 0..SLOTS;
+        prop_oneof![
+            4 => (s.clone(), mlevel()).prop_map(|(s, l)| MOp::Begin(s, l)),
+            3 => s.clone().prop_map(MOp::Commit),
+            1 => s.clone().prop_map(MOp::Rollback),
+            8 => (s.clone(), mkey(), value()).prop_map(|(s, k, v)| MOp::Put(s, k, v)),
+            3 => (s.clone(), mkey()).prop_map(|(s, k)| MOp::Delete(s, k)),
+            4 => (s, mkey()).prop_map(|(s, k)| MOp::Get(s, k)),
+            1 => Just(MOp::Purge),
+            1 => Just(MOp::Checkpoint),
+            1 => pick().prop_map(MOp::Crash),
+            1 => Just(MOp::Reopen),
+            1 => Just(MOp::Check),
+        ]
+    }
+
+    /// One open transaction. `touched` is every key it holds the lock on, and `wrote` is the subset
+    /// it changed, which its commit makes committed. `snapshot` is the committed state when it
+    /// began. `doomed` means a first-committer refusal, which the model predicts. `peer` means
+    /// another serializable transaction was open at the same time (see the module comment).
+    #[derive(Debug, Default)]
+    struct MSlot {
+        id: Option<TxnId>,
+        level: Isolation,
+        begin_seq: u64,
+        snapshot: Map,
+        touched: BTreeSet<Vec<u8>>,
+        wrote: BTreeSet<Vec<u8>>,
+        doomed: bool,
+        peer: bool,
+    }
+
+    /// What the transaction in `slot` must see for `key`: its own write if it has one, otherwise
+    /// the snapshot for a serializable or snapshot transaction, or the newest commit for read
+    /// committed.
+    fn view(slot: &MSlot, committed: &Map, live: &Map, key: &[u8]) -> Option<Vec<u8>> {
+        if slot.touched.contains(key) {
+            live.get(key).cloned()
+        } else if slot.level == Isolation::ReadCommitted {
+            committed.get(key).cloned()
+        } else {
+            slot.snapshot.get(key).cloned()
+        }
+    }
+
+    /// Whether a write to `key` must be refused as first committer: the transaction is not read
+    /// committed, it does not already hold the key, and a commit changed the key after it began.
+    /// Only meaningful for a write the lock check has let through.
+    fn first_committer_refuses(
+        slot: &MSlot,
+        changed_at: &BTreeMap<Vec<u8>, u64>,
+        key: &[u8],
+    ) -> bool {
+        slot.level != Isolation::ReadCommitted
+            && !slot.touched.contains(key)
+            && changed_at.get(key).is_some_and(|&seq| seq > slot.begin_seq)
+    }
+
+    /// Ends a transaction the tree has rolled back or refused: its keys revert to their committed
+    /// values, and its locks go.
+    fn end_slot(
+        slot: &mut MSlot,
+        committed: &Map,
+        live: &mut Map,
+        locks: &mut BTreeMap<Vec<u8>, usize>,
+    ) {
+        for k in std::mem::take(&mut slot.touched) {
+            match committed.get(&k) {
+                Some(v) => {
+                    live.insert(k.clone(), v.clone());
+                }
+                None => {
+                    live.remove(&k);
+                }
+            }
+            locks.remove(&k);
+        }
+        *slot = MSlot::default();
+    }
+
+    /// Whether a tracker refusal text is the dependency-cycle one.
+    fn is_cycle(msg: &str) -> bool {
+        msg.contains(CYCLE)
+    }
+
+    /// Accepts a tracker refusal of `slot`, or fails. Only a serializable transaction can be
+    /// refused, and only one with a serializable peer.
+    fn accept_cycle(slot: &MSlot) -> Result<(), TestCaseError> {
+        prop_assert_eq!(slot.level, Isolation::Serializable);
+        prop_assert!(
+            slot.peer,
+            "the tracker refused a transaction with no serializable transaction open alongside it"
+        );
+        Ok(())
+    }
+
+    /// Runs `ops` against the tree and the model. Returns how many tracker refusals happened. The
+    /// model accepts each one and rolls the transaction back on both sides, but does not predict it.
+    fn run(ops: &[MOp], cache: usize) -> Result<usize, TestCaseError> {
+        let vfs = SimVfs::new();
+        let mut tree = Some(BTree::create(&vfs, PATH, PAGE, cache).unwrap());
+        let mut committed: Map = BTreeMap::new();
+        let mut live: Map = BTreeMap::new();
+        // The commit sequence that last changed each key's committed value.
+        let mut changed_at: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        let mut seq: u64 = 0;
+        let mut slots: Vec<MSlot> = (0..SLOTS).map(|_| MSlot::default()).collect();
+        let mut locks: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        let mut refusals = 0usize;
+
+        for op in ops.iter().cloned() {
+            match op {
+                MOp::Begin(s, level) => {
+                    if slots[s].id.is_none() {
+                        let id = tree.as_mut().unwrap().begin_with(level).unwrap();
+                        let peers: Vec<usize> = if level == Isolation::Serializable {
+                            (0..SLOTS)
+                                .filter(|&o| {
+                                    o != s
+                                        && slots[o].id.is_some()
+                                        && slots[o].level == Isolation::Serializable
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        for &o in &peers {
+                            slots[o].peer = true;
+                        }
+                        slots[s] = MSlot {
+                            id: Some(id),
+                            level,
+                            begin_seq: seq,
+                            snapshot: committed.clone(),
+                            peer: !peers.is_empty(),
+                            ..MSlot::default()
+                        };
+                    }
+                }
+                MOp::Put(s, k, v) => {
+                    let Some(id) = slots[s].id else {
+                        prop_assert!(matches!(
+                            tree.as_mut().unwrap().put(DEAD, &k, &v),
+                            Err(Error::NoTransaction)
+                        ));
+                        continue;
+                    };
+                    let doomed = slots[s].doomed;
+                    let blocked = locks.get(&k).is_some_and(|&o| o != s);
+                    let refused =
+                        !doomed && !blocked && first_committer_refuses(&slots[s], &changed_at, &k);
+                    match tree.as_mut().unwrap().put(id, &k, &v) {
+                        Err(Error::Conflict(msg)) if is_cycle(&msg) => {
+                            // The tracker refuses before the lock when the transaction is already
+                            // doomed, and after it otherwise, so the key is held only if it was
+                            // not blocked by another transaction.
+                            if !blocked {
+                                slots[s].touched.insert(k);
+                            }
+                            accept_cycle(&slots[s])?;
+                            tree.as_mut().unwrap().rollback(id).unwrap();
+                            end_slot(&mut slots[s], &committed, &mut live, &mut locks);
+                            refusals += 1;
+                        }
+                        Err(Error::Conflict(_)) if doomed || blocked => {}
+                        Err(Error::Conflict(msg)) if refused => {
+                            prop_assert!(
+                                msg.contains(CHANGED),
+                                "first-committer refusal said: {msg}"
+                            );
+                            locks.insert(k.clone(), s);
+                            slots[s].touched.insert(k);
+                            slots[s].doomed = true;
+                        }
+                        Ok(()) if !doomed && !blocked && !refused => {
+                            live.insert(k.clone(), v);
+                            locks.insert(k.clone(), s);
+                            slots[s].touched.insert(k.clone());
+                            slots[s].wrote.insert(k);
+                        }
+                        other => {
+                            prop_assert!(
+                                false,
+                                "put: {other:?} (doomed {doomed}, blocked {blocked}, refused {refused})"
+                            );
+                        }
+                    }
+                }
+                MOp::Delete(s, k) => {
+                    let Some(id) = slots[s].id else {
+                        prop_assert!(matches!(
+                            tree.as_mut().unwrap().delete(DEAD, &k),
+                            Err(Error::NoTransaction)
+                        ));
+                        continue;
+                    };
+                    let doomed = slots[s].doomed;
+                    let blocked = locks.get(&k).is_some_and(|&o| o != s);
+                    let refused =
+                        !doomed && !blocked && first_committer_refuses(&slots[s], &changed_at, &k);
+                    match tree.as_mut().unwrap().delete(id, &k) {
+                        Err(Error::Conflict(msg)) if is_cycle(&msg) => {
+                            if !blocked {
+                                slots[s].touched.insert(k);
+                            }
+                            accept_cycle(&slots[s])?;
+                            tree.as_mut().unwrap().rollback(id).unwrap();
+                            end_slot(&mut slots[s], &committed, &mut live, &mut locks);
+                            refusals += 1;
+                        }
+                        Err(Error::Conflict(_)) if doomed || blocked => {}
+                        Err(Error::Conflict(msg)) if refused => {
+                            prop_assert!(
+                                msg.contains(CHANGED),
+                                "first-committer refusal said: {msg}"
+                            );
+                            locks.insert(k.clone(), s);
+                            slots[s].touched.insert(k);
+                            slots[s].doomed = true;
+                        }
+                        Ok(present) if !doomed && !blocked && !refused => {
+                            let expected = view(&slots[s], &committed, &live, &k).is_some();
+                            prop_assert_eq!(present, expected);
+                            if present {
+                                live.remove(&k);
+                                slots[s].wrote.insert(k.clone());
+                            }
+                            locks.insert(k.clone(), s);
+                            slots[s].touched.insert(k);
+                        }
+                        other => {
+                            prop_assert!(
+                                false,
+                                "delete: {other:?} (doomed {doomed}, blocked {blocked}, refused {refused})"
+                            );
+                        }
+                    }
+                }
+                MOp::Get(s, k) => {
+                    let Some(id) = slots[s].id else {
+                        prop_assert!(matches!(
+                            tree.as_mut().unwrap().get(DEAD, &k),
+                            Err(Error::NoTransaction)
+                        ));
+                        continue;
+                    };
+                    let doomed = slots[s].doomed;
+                    match (doomed, tree.as_mut().unwrap().get(id, &k)) {
+                        (true, Err(Error::Conflict(_))) => {}
+                        (false, Ok(got)) => {
+                            prop_assert_eq!(got, view(&slots[s], &committed, &live, &k));
+                        }
+                        (false, Err(Error::Conflict(msg))) if is_cycle(&msg) => {
+                            accept_cycle(&slots[s])?;
+                            tree.as_mut().unwrap().rollback(id).unwrap();
+                            end_slot(&mut slots[s], &committed, &mut live, &mut locks);
+                            refusals += 1;
+                        }
+                        (doomed, other) => {
+                            prop_assert!(false, "get: {other:?} (doomed {doomed})");
+                        }
+                    }
+                }
+                MOp::Commit(s) => {
+                    let Some(id) = slots[s].id else {
+                        prop_assert!(matches!(
+                            tree.as_mut().unwrap().commit(DEAD),
+                            Err(Error::NoTransaction)
+                        ));
+                        continue;
+                    };
+                    let doomed = slots[s].doomed;
+                    match (doomed, tree.as_mut().unwrap().commit(id)) {
+                        (false, Ok(())) => {
+                            seq += 1;
+                            for k in std::mem::take(&mut slots[s].wrote) {
+                                changed_at.insert(k, seq);
+                            }
+                            for k in std::mem::take(&mut slots[s].touched) {
+                                match live.get(&k) {
+                                    Some(v) => {
+                                        committed.insert(k.clone(), v.clone());
+                                    }
+                                    None => {
+                                        committed.remove(&k);
+                                    }
+                                }
+                                locks.remove(&k);
+                            }
+                            slots[s] = MSlot::default();
+                        }
+                        // A doomed transaction cannot commit, and the tree has rolled it back.
+                        (true, Err(Error::Conflict(_))) => {
+                            end_slot(&mut slots[s], &committed, &mut live, &mut locks);
+                        }
+                        // The tree rolls the transaction back itself when it refuses a commit.
+                        (false, Err(Error::Conflict(msg))) if is_cycle(&msg) => {
+                            accept_cycle(&slots[s])?;
+                            end_slot(&mut slots[s], &committed, &mut live, &mut locks);
+                            refusals += 1;
+                        }
+                        (doomed, other) => {
+                            prop_assert!(false, "commit: {other:?} (doomed {doomed})");
+                        }
+                    }
+                }
+                MOp::Rollback(s) => {
+                    let Some(id) = slots[s].id else {
+                        prop_assert!(matches!(
+                            tree.as_mut().unwrap().rollback(DEAD),
+                            Err(Error::NoTransaction)
+                        ));
+                        continue;
+                    };
+                    tree.as_mut().unwrap().rollback(id).unwrap();
+                    end_slot(&mut slots[s], &committed, &mut live, &mut locks);
+                }
+                MOp::Checkpoint => {
+                    tree.as_mut().unwrap().checkpoint().unwrap();
+                }
+                MOp::Purge => {
+                    // Purge must not change what any open transaction sees, for any key.
+                    let t = tree.as_mut().unwrap();
+                    t.purge().unwrap();
+                    t.check().unwrap();
+                    prop_assert_eq!(t.entries().unwrap(), model_entries(&live));
+                    for slot in slots.iter_mut() {
+                        let Some(id) = slot.id.filter(|_| !slot.doomed) else {
+                            continue;
+                        };
+                        for key in mkeys() {
+                            match tree.as_mut().unwrap().get(id, &key) {
+                                Ok(got) => {
+                                    prop_assert_eq!(got, view(slot, &committed, &live, &key));
+                                }
+                                // The sweep's reads are dependencies too, so the tracker may refuse
+                                // the reader here.
+                                Err(Error::Conflict(msg)) if is_cycle(&msg) => {
+                                    accept_cycle(slot)?;
+                                    tree.as_mut().unwrap().rollback(id).unwrap();
+                                    end_slot(slot, &committed, &mut live, &mut locks);
+                                    refusals += 1;
+                                    break;
+                                }
+                                Err(e) => {
+                                    prop_assert!(false, "sweep get failed: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
+                MOp::Crash(p) => {
+                    tree.take();
+                    vfs.crash(p.mode());
+                    tree = Some(BTree::open(&vfs, PATH, cache).unwrap());
+                    live = committed.clone();
+                    slots = (0..SLOTS).map(|_| MSlot::default()).collect();
+                    locks.clear();
+                    let t = tree.as_mut().unwrap();
+                    t.check().unwrap();
+                    prop_assert_eq!(t.entries().unwrap(), model_entries(&committed));
+                }
+                MOp::Reopen => {
+                    // A clean close with transactions open: recovery must roll them back.
+                    tree.take();
+                    tree = Some(BTree::open(&vfs, PATH, cache).unwrap());
+                    live = committed.clone();
+                    slots = (0..SLOTS).map(|_| MSlot::default()).collect();
+                    locks.clear();
+                    let t = tree.as_mut().unwrap();
+                    t.check().unwrap();
+                    prop_assert_eq!(t.entries().unwrap(), model_entries(&committed));
+                }
+                MOp::Check => {
+                    let t = tree.as_mut().unwrap();
+                    t.check().unwrap();
+                    prop_assert_eq!(t.entries().unwrap(), model_entries(&live));
+                }
+            }
+        }
+        let t = tree.as_mut().unwrap();
+        t.check().unwrap();
+        prop_assert_eq!(t.entries().unwrap(), model_entries(&live));
+        Ok(refusals)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+
+        /// Model. See the module comment for the expectations at each level.
+        #[test]
+        fn serializable_snapshot_and_read_committed_transactions_match_the_model(
+            ops in prop::collection::vec(mop(), 1..300),
+            cache in 2usize..=6,
+        ) {
+            run(&ops, cache)?;
+        }
+    }
+
+    fn put(s: usize, k: &str, v: &str) -> MOp {
+        MOp::Put(s, k.as_bytes().to_vec(), v.as_bytes().to_vec())
+    }
+
+    fn get(s: usize, k: &str) -> MOp {
+        MOp::Get(s, k.as_bytes().to_vec())
+    }
+
+    /// Commits `a = v0` from a setup transaction, so later transactions begin on it.
+    fn seed_a() -> Vec<MOp> {
+        vec![
+            MOp::Begin(0, Isolation::Snapshot),
+            put(0, "a", "v0"),
+            MOp::Commit(0),
+        ]
+    }
+
+    #[test]
+    fn serializable_reader_keeps_its_snapshot_beside_a_snapshot_writer() {
+        let mut ops = seed_a();
+        ops.extend([
+            MOp::Begin(1, Isolation::Serializable),
+            get(1, "a"),
+            MOp::Begin(2, Isolation::Snapshot),
+            put(2, "a", "v1"),
+            MOp::Commit(2),
+            get(1, "a"),
+            put(1, "b", "x"),
+            MOp::Commit(1),
+            MOp::Check,
+        ]);
+        assert_eq!(run(&ops, 4).unwrap(), 0);
+    }
+
+    /// A reader's write to a key that a snapshot writer committed over is refused by first committer,
+    /// at both snapshot-based levels. Every later call on the reader then fails until it ends.
+    #[test]
+    fn first_committer_refuses_the_reader_of_a_snapshot_writer() {
+        for reader in [Isolation::Serializable, Isolation::Snapshot] {
+            let mut ops = seed_a();
+            ops.extend([
+                MOp::Begin(1, reader),
+                get(1, "a"),
+                MOp::Begin(2, Isolation::Snapshot),
+                put(2, "a", "v1"),
+                MOp::Commit(2),
+                get(1, "a"),
+                put(1, "a", "z"),
+                get(1, "a"),
+                MOp::Commit(1),
+                MOp::Check,
+            ]);
+            assert_eq!(run(&ops, 4).unwrap(), 0, "{reader:?}");
+        }
+    }
+
+    /// A read-committed writer commits over a serializable transaction's read. The reader keeps
+    /// its snapshot and commits, because the read-committed write adds no dependency. A later write
+    /// by the reader to that key is refused as first committer.
+    #[test]
+    fn read_committed_writer_over_a_serializable_read_commits_and_later_writes_are_refused() {
+        let mut base = seed_a();
+        base.extend([
+            MOp::Begin(1, Isolation::Serializable),
+            get(1, "a"),
+            MOp::Begin(2, Isolation::ReadCommitted),
+            put(2, "a", "v1"),
+            MOp::Commit(2),
+            get(1, "a"),
+        ]);
+
+        let mut commits = base.clone();
+        commits.extend([MOp::Commit(1), MOp::Check]);
+        assert_eq!(run(&commits, 4).unwrap(), 0);
+
+        let mut refused = base;
+        refused.extend([put(1, "a", "z"), MOp::Commit(1), MOp::Check]);
+        assert_eq!(run(&refused, 4).unwrap(), 0);
+    }
+
+    /// Each level sees the newest commit or its snapshot, as its rule says. Only read committed is
+    /// free of the first-committer rule, so its later write to the changed key succeeds.
+    #[test]
+    fn read_committed_sees_the_newest_commit_and_the_others_do_not() {
+        for level in [
+            Isolation::Serializable,
+            Isolation::Snapshot,
+            Isolation::ReadCommitted,
+        ] {
+            let mut ops = seed_a();
+            ops.extend([
+                MOp::Begin(1, level),
+                get(1, "a"),
+                MOp::Begin(2, Isolation::Snapshot),
+                put(2, "a", "v1"),
+                MOp::Commit(2),
+                get(1, "a"),
+                put(1, "a", "z"),
+                MOp::Commit(1),
+                MOp::Check,
+            ]);
+            assert_eq!(run(&ops, 4).unwrap(), 0, "{level:?}");
+        }
+    }
+
+    /// Serializable write skew against a snapshot transaction. The snapshot side records no
+    /// dependency and no serializable peer exists, so no pivot forms and both commit.
+    #[test]
+    fn serializable_write_skew_against_a_snapshot_transaction_commits_on_both_sides() {
+        let ops = [
+            MOp::Begin(0, Isolation::Snapshot),
+            put(0, "a", "a0"),
+            put(0, "b", "b0"),
+            MOp::Commit(0),
+            MOp::Begin(1, Isolation::Serializable),
+            MOp::Begin(2, Isolation::Snapshot),
+            get(1, "a"),
+            get(2, "b"),
+            put(1, "b", "b1"),
+            put(2, "a", "a1"),
+            MOp::Commit(1),
+            MOp::Commit(2),
+            MOp::Check,
+        ];
+        assert_eq!(run(&ops, 4).unwrap(), 0);
+    }
+
+    /// Serializable write skew between two serializable transactions. The tracker refuses one of
+    /// them, which the model accepts. This pins that the accepted refusal path runs at all.
+    #[test]
+    fn serializable_write_skew_is_refused_once_and_the_model_accepts_it() {
+        let ops = [
+            MOp::Begin(0, Isolation::Snapshot),
+            put(0, "a", "a0"),
+            put(0, "b", "b0"),
+            MOp::Commit(0),
+            MOp::Begin(1, Isolation::Serializable),
+            MOp::Begin(2, Isolation::Serializable),
+            get(1, "a"),
+            get(2, "b"),
+            put(1, "b", "b1"),
+            put(2, "a", "a1"),
+            MOp::Commit(1),
+            MOp::Commit(2),
+            MOp::Check,
+        ];
+        assert_eq!(run(&ops, 4).unwrap(), 1);
+    }
+}

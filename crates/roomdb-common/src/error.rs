@@ -37,10 +37,6 @@ pub enum Error {
     #[error("no transaction is active")]
     NoTransaction,
 
-    /// A transaction was started while another is still open.
-    #[error("a transaction is already active")]
-    TransactionActive,
-
     /// A write was attempted in a read-only snapshot transaction.
     #[error("transaction is read-only")]
     ReadOnlyTransaction,

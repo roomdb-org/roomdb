@@ -460,7 +460,9 @@ impl<V: Vfs> BTree<V> {
     }
 
     /// Starts a read-only snapshot transaction. Its reads see exactly the data
-    /// committed before it began, and never wait for or conflict with writers.
+    /// committed before it began. They take no locks and record no serializable
+    /// dependencies, so they never wait for or conflict with writers, and they cannot be
+    /// refused at commit. The snapshot still expires when it outlives the age limit.
     ///
     /// On a read-only handle the snapshot is taken at the safe LSN, which exists only while no
     /// read-write transaction is open in any process. Otherwise this fails with

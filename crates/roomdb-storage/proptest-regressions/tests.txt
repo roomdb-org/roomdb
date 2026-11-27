@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8d5288491a86cf663fd348967494fb84a5d71f0dad068c95cb0cb4a42f438fd6 # shrinks to ops = [WBegin(1), WPut(1, [97, 99], []), WBegin(0), WCommit(1), WPut(0, [97, 99], [])], cache = 2
+cc c57949db9d09707c6b5fd98e0a81ccc01314442ee8b7e72e108a5f855760d14a # shrinks to ops = [Begin(0), Begin(1), Get(1, [98]), Put(0, [98], [])], cache = 2

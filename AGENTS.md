@@ -160,6 +160,8 @@ with a transaction open keeps the safe LSN at zero until the next open.
   distinguish it.
 - The proptest models cover serializable transactions (the interleaved and snapshot oracles),
   and snapshot and read-committed transactions (`weak_levels_oracle`, which has no serializable
-  transactions in it). A mixed model with serializable transactions is not built.
+  transactions in it). `mixed_levels_oracle` runs all three levels on the same keys. It does not
+  predict dependency-cycle refusals, so it cannot catch a serializable transaction that records no
+  read dependencies. The targeted test `write_skew_is_refused_when_serializable` does.
 - Undo: a write can leave undo one page over the threshold while it holds keys whose chains
   cannot be purged.

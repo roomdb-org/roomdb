@@ -284,7 +284,10 @@ impl<F: VfsFile> Engine<F> {
     /// starts over on the new log and reseeds the commit table from its checkpoint.
     fn refresh_log(&mut self) -> Result<()> {
         let state = self.ctl.current()?;
-        if state.active == self.wal.active() {
+        // The file index alone can repeat: two copies between a reader's snapshots bring the
+        // log back to the same file, with a new base. Each copy moves the base strictly
+        // forward, so a changed base always means the log moved.
+        if state.active == self.wal.active() && self.wal.base_of(state.active)? == self.wal.base() {
             return Ok(());
         }
         self.wal.switch_reader(state.active)?;

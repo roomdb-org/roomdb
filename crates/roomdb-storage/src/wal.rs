@@ -439,6 +439,11 @@ impl<F: VfsFile> Wal<F> {
         Ok(())
     }
 
+    /// The base LSN recorded in the header of log file `index`.
+    pub(crate) fn base_of(&self, index: usize) -> Result<Lsn> {
+        read_base(&self.files[index])
+    }
+
     /// Index of the file records are read from and appended to.
     pub(crate) fn active(&self) -> usize {
         self.active
