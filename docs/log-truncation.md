@@ -31,9 +31,17 @@ the new one and reseeds its commit table from the checkpoint it names.
 
 ## Cost
 
-Each checkpoint copies the tail. The tail is short unless a transaction has been open for
-a long time, because that transaction holds the cut back. The transaction age limit
-bounds that. The checkpoint record also grows with the number of commits still referenced.
+A checkpoint copies the tail only when the span it would cut away is at least as long as
+the tail. Over a run, copies then never exceed the bytes written.
+
+A transaction open from the start pins the cut at its first record. Checkpoints then have
+nothing to cut and copy nothing, and the cost shows up as log growth instead. The
+transaction age limit bounds how long that can last, and the log is cut when it ends.
+
+The checkpoint record carries the commit table. When the table passes 4096 entries, the
+checkpoint purges first, which freezes old versions and lets the table forget their
+writers. Purge can be held back by readers in other processes, so the table can stay
+large while one of them is pinned. The age limit bounds that as well.
 
 ## Tests
 
@@ -43,5 +51,15 @@ bounds that. The checkpoint record also grows with the number of commits still r
 - Mutations: dropping commit seeding for readers fails the reader test; ignoring open
   transactions in the cut fails the open-transaction test.
 
-Not tested directly: a crash between the copy and the control-file write. The model
-tests crash at random points, which covers the case in practice, but not that exact one.
+Also tested:
+
+- A crash between the copy and the control-file write, with torn writes, loses nothing.
+- A failed checkpoint, without a crash, is retried by the next one.
+- Copies stay within the bytes written, over 300 rounds with a transaction held open.
+- A long-open transaction stops copies and the log grows; the cut moves when it ends.
+- The commit table stays bounded: 6000 commits leave it under the limit.
+
+Mutation checks: removing the copy's sync fails the crash test. Removing the commit-table
+purge fails the bound test. The copy-cost rule is not distinguished by any test: the
+workloads tried copy no more than the bytes written with or without it. It is kept as a
+guard, not as a measured gain.

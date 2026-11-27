@@ -329,6 +329,18 @@ pub(crate) struct Wal<F: VfsFile> {
     durable: Lsn,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes copied by log truncations so far, on this thread. Tests check copy cost.
+    static COPIED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes copied by log truncations so far, on this thread.
+#[cfg(test)]
+pub(crate) fn copied_bytes() -> u64 {
+    COPIED_BYTES.with(|c| c.get())
+}
+
 /// Writes a log header naming `base` as the first LSN, and makes it durable.
 fn write_header<F: VfsFile>(file: &mut F, base: Lsn) -> Result<()> {
     let mut header = vec![0u8; HEADER_LEN as usize];
@@ -565,6 +577,8 @@ impl<F: VfsFile> Wal<F> {
         // and must not parse as records.
         dst.set_len(dest)?;
         dst.sync()?;
+        #[cfg(test)]
+        COPIED_BYTES.with(|c| c.set(c.get() + dest - HEADER_LEN));
         Ok(target)
     }
 

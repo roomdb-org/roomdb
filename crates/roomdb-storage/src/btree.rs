@@ -48,6 +48,8 @@ pub struct BTree<V: Vfs> {
     started: BTreeMap<TxnId, u64>,
     /// Writer transactions the age limit has rolled back. Their owners learn so on their next call.
     expired: BTreeSet<TxnId>,
+    /// Whether a checkpoint is running, so the purge it may start does not start another.
+    checkpointing: bool,
     /// This process's attachment to the coordination file shared by all processes.
     coord: Coord<V>,
 }
@@ -106,6 +108,10 @@ fn companion_names(path: &str) -> [String; 5] {
     ]
 }
 
+/// Commit-status entries above which a checkpoint purges first, so the checkpoint record
+/// stays small.
+const COMMIT_TABLE_LIMIT: usize = 4096;
+
 /// How long a reader may hold a snapshot before the writer expires it, unless the
 /// database was created with another limit: ten minutes, in nanoseconds.
 pub const DEFAULT_MAX_TRANSACTION_AGE_NANOS: u64 = 10 * 60 * 1_000_000_000;
@@ -163,6 +169,7 @@ impl<V: Vfs> BTree<V> {
             read_only: BTreeSet::new(),
             started: BTreeMap::new(),
             expired: BTreeSet::new(),
+            checkpointing: false,
             coord,
         })
     }
@@ -188,6 +195,7 @@ impl<V: Vfs> BTree<V> {
             read_only: BTreeSet::new(),
             started: BTreeMap::new(),
             expired: BTreeSet::new(),
+            checkpointing: false,
             coord,
         };
         let mut losers = tree.eng.open_txns();
@@ -217,6 +225,7 @@ impl<V: Vfs> BTree<V> {
             read_only: BTreeSet::new(),
             started: BTreeMap::new(),
             expired: BTreeSet::new(),
+            checkpointing: false,
             coord,
         })
     }
@@ -249,10 +258,21 @@ impl<V: Vfs> BTree<V> {
         Ok(txn)
     }
 
-    /// Number of commit-status entries held. Tests check that purge keeps the table small.
-    #[cfg(test)]
+    /// Number of commit-status entries held. Checkpoints purge once it passes a limit.
     pub(crate) fn commit_table_len(&self) -> usize {
         self.eng.commit_table_len()
+    }
+
+    /// Tests make the next checkpoint fail after it copies the log.
+    #[cfg(test)]
+    pub(crate) fn fail_next_checkpoint_after_copy(&mut self) {
+        Engine::<V::File>::fail_next_checkpoint_after_copy();
+    }
+
+    /// Log position the next record takes. Tests compare it with the bytes copied.
+    #[cfg(test)]
+    pub(crate) fn log_end(&self) -> u64 {
+        self.eng.log_end()
     }
 
     /// Starts a read-only snapshot transaction. Its reads see exactly the data
@@ -401,6 +421,23 @@ impl<V: Vfs> BTree<V> {
     /// is open the checkpoint writes nothing and returns `Ok`. The next call tries again.
     pub fn checkpoint(&mut self) -> Result<()> {
         self.writable()?;
+        // Purge ends with a commit, which may ask for a checkpoint. That one is skipped:
+        // this one is already running.
+        if self.checkpointing {
+            return Ok(());
+        }
+        self.checkpointing = true;
+        let result = self.checkpoint_now();
+        self.checkpointing = false;
+        result
+    }
+
+    fn checkpoint_now(&mut self) -> Result<()> {
+        // Every checkpoint record carries the commit table. Purge freezes the versions of
+        // old commits, which lets the table forget them, so run it once the table is large.
+        if self.commit_table_len() > COMMIT_TABLE_LIMIT {
+            self.purge()?;
+        }
         // Between operations, so the log end is a consistent point for readers.
         let at = self.eng.log_end();
         self.coord.set_stable(at);

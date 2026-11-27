@@ -1702,4 +1702,151 @@ mod log_truncation {
         assert_eq!(r.get(s, b"after").unwrap(), Some(b"2".to_vec()));
         r.commit(s).unwrap();
     }
+
+    /// A checkpoint that fails after copying the log, before naming the copy, loses nothing:
+    /// the old log is still the active one, whatever the crash does to the copy.
+    #[test]
+    fn crash_between_the_log_copy_and_the_control_write_loses_nothing() {
+        for seed in 0..25u64 {
+            let vfs = SimVfs::new();
+            let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+            for round in 0..3u32 {
+                let t = w.begin().unwrap();
+                for i in 0..20u32 {
+                    w.put(t, &(round * 20 + i).to_be_bytes(), &[round as u8; 40])
+                        .unwrap();
+                }
+                w.commit(t).unwrap();
+            }
+            w.checkpoint().unwrap();
+            let t = w.begin().unwrap();
+            w.put(t, b"late", b"x").unwrap();
+            w.commit(t).unwrap();
+            let expected = w.entries().unwrap();
+
+            w.fail_next_checkpoint_after_copy();
+            assert!(w.checkpoint().is_err(), "the copy did not happen");
+            drop(w);
+            vfs.crash(CrashMode::Torn(seed));
+
+            let mut w = BTree::open(&vfs, "db", CACHE).unwrap();
+            w.check().unwrap();
+            assert_eq!(w.entries().unwrap(), expected, "seed {seed}");
+            w.checkpoint().unwrap();
+        }
+    }
+
+    /// The same failure without a crash: the writer carries on, and the next checkpoint
+    /// copies the log again and names the copy.
+    #[test]
+    fn failed_checkpoint_is_retried_by_the_next_one() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"a", b"1").unwrap();
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"b", b"2").unwrap();
+        w.commit(t).unwrap();
+
+        w.fail_next_checkpoint_after_copy();
+        assert!(w.checkpoint().is_err());
+        w.checkpoint().unwrap();
+        let base = w.log_base();
+        drop(w);
+        let mut w = BTree::open(&vfs, "db", CACHE).unwrap();
+        // Opening checkpoints again, so the base can only have moved up.
+        assert!(w.log_base() >= base);
+        let s = w.begin_snapshot().unwrap();
+        assert_eq!(w.get(s, b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(w.get(s, b"b").unwrap(), Some(b"2".to_vec()));
+        w.commit(s).unwrap();
+    }
+
+    /// Truncation copies the live tail. Over a long run, the copies never exceed the bytes
+    /// written: each copy costs no more than the span it cuts away, and those spans add up
+    /// to the log's growth.
+    #[test]
+    fn log_copies_stay_within_the_bytes_written() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        let start = w.log_end();
+        let copied_before = crate::wal::copied_bytes();
+        for round in 0..300u32 {
+            let a = w.begin().unwrap();
+            for i in 0..5u32 {
+                w.put(a, &(round * 5 + i).to_be_bytes(), &[round as u8; 60])
+                    .unwrap();
+            }
+            // Open across the checkpoint, so it holds the cut back.
+            let b = w.begin().unwrap();
+            w.commit(a).unwrap();
+            w.checkpoint().unwrap();
+            w.commit(b).unwrap();
+        }
+        let written = w.log_end() - start;
+        let copied = crate::wal::copied_bytes() - copied_before;
+        assert!(
+            copied <= written,
+            "copied {copied} bytes after writing {written}"
+        );
+    }
+
+    /// The commit table would otherwise grow with every writer. Checkpoints purge once it is
+    /// large, so the table, and the checkpoint records that carry it, stay small.
+    #[test]
+    fn commit_table_stays_bounded_across_checkpoints() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        for i in 0..6000u32 {
+            let t = w.begin().unwrap();
+            w.put(t, &i.to_be_bytes(), b"v").unwrap();
+            w.commit(t).unwrap();
+        }
+        w.checkpoint().unwrap();
+        // Without purge the table would hold all 6000. Purge runs once it passes the limit.
+        assert!(
+            w.commit_table_len() <= 4096,
+            "commit table holds {}",
+            w.commit_table_len()
+        );
+        assert_eq!(w.entries().unwrap().len(), 6000);
+    }
+
+    /// A transaction open from the start pins the cut at its first record. Checkpoints
+    /// then have nothing to cut and copy nothing; the cost shows up as log growth instead,
+    /// which the transaction age limit bounds.
+    #[test]
+    fn long_open_transaction_stops_copies_and_the_log_grows() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        let held = w.begin().unwrap();
+        let start = w.log_end();
+        let copied_before = crate::wal::copied_bytes();
+        for round in 0..100u32 {
+            let t = w.begin().unwrap();
+            for i in 0..5u32 {
+                w.put(t, &(round * 5 + i).to_be_bytes(), &[round as u8; 60])
+                    .unwrap();
+            }
+            w.commit(t).unwrap();
+            w.checkpoint().unwrap();
+        }
+        assert_eq!(
+            crate::wal::copied_bytes(),
+            copied_before,
+            "checkpoints copied the tail"
+        );
+        assert!(
+            w.log_end() > start + 10_000,
+            "the log should grow while the transaction is open"
+        );
+        w.rollback(held).unwrap();
+        w.checkpoint().unwrap();
+        assert!(
+            w.log_base() > start,
+            "the log is cut once the transaction ends"
+        );
+    }
 }

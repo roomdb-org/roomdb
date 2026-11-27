@@ -44,6 +44,11 @@ const UNDO_HEADER_LEN: usize = 24;
 /// Undo pointers are `page * UNDO_PTR_SCALE + offset`. Offsets are below the page size, which is at most 64 KiB.
 const UNDO_PTR_SCALE: u64 = 1 << 16;
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_AFTER_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The file header, held in page 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Header {
@@ -357,6 +362,13 @@ impl<F: VfsFile> Engine<F> {
         self.commits.len()
     }
 
+    /// Tests make the next checkpoint fail after it copies the log, before the control
+    /// file names the copy.
+    #[cfg(test)]
+    pub(crate) fn fail_next_checkpoint_after_copy() {
+        FAIL_AFTER_COPY.with(|f| f.set(true));
+    }
+
     /// First LSN of the active log file. Tests check that checkpoints move it.
     #[cfg(test)]
     pub(crate) fn log_base(&self) -> Lsn {
@@ -524,10 +536,19 @@ impl<F: VfsFile> Engine<F> {
 
         // Records before the cut are never read again: recovery needs the checkpoint
         // and the open transactions' undo chains, and readers start from the checkpoint.
-        // A checkpoint alone is not enough: the copy's base must also be above the old one.
+        // Copying the tail costs its length, so copy only when the span cut away is at
+        // least as long as the tail. Then copying never costs more than was written.
         let cut = active.iter().map(|&(txn, _)| txn).fold(lsn, Lsn::min);
-        if cut > self.wal.base() {
+        let reclaimed = cut.saturating_sub(self.wal.base());
+        let tail = self.wal.end() - cut;
+        if reclaimed > 0 && reclaimed >= tail {
             let target = self.wal.copy_tail_to_inactive(cut)?;
+            #[cfg(test)]
+            if FAIL_AFTER_COPY.with(|f| f.replace(false)) {
+                return Err(Error::Io(std::io::Error::other(
+                    "injected failure after the log copy",
+                )));
+            }
             self.ctl.write(crate::ctl::State {
                 checkpoint: lsn,
                 active: target,
