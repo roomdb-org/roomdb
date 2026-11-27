@@ -180,5 +180,16 @@ with a transaction open keeps the safe LSN at zero until the next open.
   transactions in it). `mixed_levels_oracle` runs all three levels on the same keys. It does not
   predict dependency-cycle refusals, so it cannot catch a serializable transaction that records no
   read dependencies. The targeted test `write_skew_is_refused_when_serializable` does.
+- The isolation checker (test-only: `history.rs`, `dep_graph.rs`, `txn_record.rs`, `workload.rs`)
+  records interleaved histories at all three levels and checks them. Every read must return the
+  newest value its view shows: a snapshot or serializable read is viewed at its begin, a
+  read-committed read at its own step. Each level's dependency graph must avoid its forbidden
+  cycles: none among serializable transactions; no write cycle and no single anti-dependency
+  among snapshot transactions (write skew is allowed); no write cycle among read-committed ones.
+  The proptests in `workload_tests.rs` run 3000 seeds per level with `PROPTEST_CASES=3000`, and
+  all pass. The checker found a pruning bug in `ssi.rs`, now fixed and covered by
+  `a_committed_pivot_is_found_after_an_unrelated_commit`. Mutation checks: disabling pivot refusal
+  and disabling the first-committer check each fail the proptests. Not checked: the snapshot
+  visibility rule, by mutation; histories across processes.
 - Undo: a write can leave undo one page over the threshold while it holds keys whose chains
   cannot be purged.

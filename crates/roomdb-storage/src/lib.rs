@@ -54,3 +54,12 @@ mod wslot_tests;
 pub use btree::{BTree, Isolation, PurgeStats};
 pub use pager::{MAX_PAGE_SIZE, MIN_PAGE_SIZE, PageId};
 pub use wal::TxnId;
+
+#[cfg(test)]
+mod dep_graph;
+#[cfg(test)]
+mod history;
+#[cfg(test)]
+mod txn_record;
+#[cfg(test)]
+mod workload;

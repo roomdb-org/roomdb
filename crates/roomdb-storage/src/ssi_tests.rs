@@ -114,3 +114,29 @@ mod serializable {
         );
     }
 }
+
+/// A committed transaction that still overlaps a running one must keep its dependencies. Here
+/// `x` reads `k2`, which `w` overwrites and commits before `r` begins. `x` then commits, and
+/// `r` reads `k3`, which `x` wrote. That makes `x` a pivot, so `r` must be refused. Forgetting
+/// `w` when `x` commits would hide the pivot.
+#[test]
+fn a_committed_pivot_is_found_after_an_unrelated_commit() {
+    use crate::btree::BTree;
+    use roomdb_sim::SimVfs;
+
+    let vfs = SimVfs::new();
+    let mut tree = BTree::create(&vfs, "db", 4096, 8).unwrap();
+    let setup = tree.begin().unwrap();
+    tree.put(setup, b"k2", b"old").unwrap();
+    tree.commit(setup).unwrap();
+
+    let x = tree.begin().unwrap();
+    assert_eq!(tree.get(x, b"k2").unwrap(), Some(b"old".to_vec()));
+    let w = tree.begin().unwrap();
+    tree.put(w, b"k2", b"new").unwrap();
+    tree.commit(w).unwrap();
+    let r = tree.begin().unwrap();
+    tree.put(x, b"k3", b"x").unwrap();
+    tree.commit(x).unwrap();
+    assert!(tree.get(r, b"k3").is_err());
+}

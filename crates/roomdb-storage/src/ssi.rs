@@ -171,24 +171,16 @@ impl Ssi {
         if let Some(span) = self.tracked.get_mut(&txn) {
             span.commit = Some(lsn);
         }
-        let Some(horizon) = self.oldest_active_begin() else {
-            // Nothing is running, so no committed transaction can still overlap anything.
-            let done: Vec<TxnId> = self
-                .tracked
-                .iter()
-                .filter(|(_, s)| s.commit.is_some())
-                .map(|(&t, _)| t)
-                .collect();
-            for t in done {
-                self.forget(t);
-            }
-            return;
-        };
-        let done: Vec<TxnId> = self
-            .tracked
+        // A committed transaction is forgotten only when no other tracked transaction overlaps
+        // it. Active transactions count, and so do committed ones that are still tracked: one of
+        // them may later gain a dependency that makes a forgotten transaction a pivot.
+        let spans: Vec<(TxnId, Span)> = self.tracked.iter().map(|(&t, &s)| (t, s)).collect();
+        let done: Vec<TxnId> = spans
             .iter()
-            .filter(|(_, s)| s.commit.is_some_and(|c| c <= horizon))
-            .map(|(&t, _)| t)
+            .filter(|(t, s)| {
+                s.commit.is_some() && spans.iter().all(|(u, v)| u == t || !overlaps(*s, *v))
+            })
+            .map(|(t, _)| *t)
             .collect();
         for t in done {
             self.forget(t);
@@ -214,15 +206,6 @@ impl Ssi {
         self.inn.remove(&txn);
         self.out.retain(|_, s| !s.is_empty());
         self.inn.retain(|_, s| !s.is_empty());
-    }
-
-    /// Begin position of the oldest transaction that has not committed.
-    fn oldest_active_begin(&self) -> Option<u64> {
-        self.tracked
-            .values()
-            .filter(|s| s.commit.is_none())
-            .map(|s| s.begin)
-            .min()
     }
 
     /// Transactions that have not committed, oldest first.
