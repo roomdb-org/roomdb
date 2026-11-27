@@ -33,6 +33,7 @@ mod os_file;
 mod os_region;
 mod os_vfs;
 mod purge_stats;
+mod range_read;
 mod read_state;
 mod reader;
 mod removal;

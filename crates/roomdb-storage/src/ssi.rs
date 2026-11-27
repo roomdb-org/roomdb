@@ -13,6 +13,12 @@
 //! commit keeps histories serializable. The rule here is more conservative than the theory:
 //! any pivot is refused, which can abort transactions that would have been safe.
 //!
+//! A serializable transaction can also scan a key range, recorded with [`Ssi::read_range`]. A
+//! write to a key inside a concurrent transaction's range creates the same edge as a point read,
+//! so a key inserted into a range another transaction already scanned (a phantom) is a dependency
+//! too. Nothing records scans yet, so phantoms stay untracked until a range cursor calls
+//! `read_range`.
+//!
 //! Only transactions in this process are tracked. Readers in other processes have no entries,
 //! and their reads cannot create edges; that is a known gap for read-only transactions.
 //!
@@ -26,7 +32,9 @@
 //! the non-serializable transaction.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
+use crate::range_read::RangeRead;
 use crate::span::Span;
 use crate::wal::TxnId;
 
@@ -52,6 +60,9 @@ pub(crate) struct Ssi {
     tracked: BTreeMap<TxnId, Span>,
     /// Tracked transactions that read each key since they began.
     readers: BTreeMap<Vec<u8>, BTreeSet<TxnId>>,
+    /// Key intervals each tracked transaction scanned since it began. One entry per scan;
+    /// identical scans are stored once.
+    ranges: BTreeMap<TxnId, BTreeSet<RangeRead>>,
     /// `out[t]`: transactions that must serialize after `t`.
     out: BTreeMap<TxnId, BTreeSet<TxnId>>,
     /// `inn[t]`: transactions that must serialize before `t`.
@@ -79,6 +90,20 @@ impl Ssi {
         }
     }
 
+    /// Records that `txn` scanned the keys between `lo` and `hi`. Untracked transactions are
+    /// ignored. A caller records the scan before it reads, so a write that lands in the range
+    /// after this call creates an edge. Only serializable scans call this.
+    // Nothing calls this outside tests until the range cursor lands.
+    #[allow(dead_code)]
+    pub(crate) fn read_range(&mut self, txn: TxnId, lo: Bound<&[u8]>, hi: Bound<&[u8]>) {
+        if self.tracked.contains_key(&txn) {
+            self.ranges
+                .entry(txn)
+                .or_default()
+                .insert(RangeRead::new(lo, hi));
+        }
+    }
+
     /// Records that `txn` read versions written by `writers` that it cannot see. Returns
     /// the pivots that creates, for [`Ssi::resolve`].
     pub(crate) fn overwritten(&mut self, txn: TxnId, writers: &[TxnId]) -> Vec<TxnId> {
@@ -91,18 +116,21 @@ impl Ssi {
         pivots
     }
 
-    /// Records that `txn` wrote `key`: every concurrent transaction that read it must
-    /// serialize before `txn`. Returns the pivots that creates, for [`Ssi::resolve`].
+    /// Records that `txn` wrote `key`: every concurrent transaction that read it, or scanned a
+    /// range containing it, must serialize before `txn`. Returns the pivots that creates, for
+    /// [`Ssi::resolve`].
     pub(crate) fn wrote(&mut self, txn: TxnId, key: &[u8]) -> Vec<TxnId> {
         let mut pivots = Vec::new();
         let Some(&me) = self.tracked.get(&txn) else {
             return pivots;
         };
-        let readers: Vec<TxnId> = self
-            .readers
-            .get(key)
-            .map(|set| set.iter().copied().collect())
-            .unwrap_or_default();
+        // A transaction that both read the key and scanned a range over it gets one edge.
+        let mut readers: BTreeSet<TxnId> = self.readers.get(key).cloned().unwrap_or_default();
+        for (&reader, scans) in &self.ranges {
+            if scans.iter().any(|range| range.contains(key)) {
+                readers.insert(reader);
+            }
+        }
         for reader in readers {
             if reader == txn {
                 continue;
@@ -192,6 +220,7 @@ impl Ssi {
     pub(crate) fn forget(&mut self, txn: TxnId) {
         self.tracked.remove(&txn);
         self.doomed.remove(&txn);
+        self.ranges.remove(&txn);
         for set in self.readers.values_mut() {
             set.remove(&txn);
         }
@@ -229,6 +258,13 @@ impl Ssi {
     #[cfg(test)]
     pub(crate) fn tracked_len(&self) -> usize {
         self.tracked.len()
+    }
+
+    /// Number of transactions that still hold a recorded range scan. Tests check that
+    /// pruning drops them with the transaction.
+    #[cfg(test)]
+    pub(crate) fn ranges_len(&self) -> usize {
+        self.ranges.len()
     }
 }
 
