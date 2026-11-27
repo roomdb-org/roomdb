@@ -91,12 +91,36 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-/// Model state for one open transaction.
+/// Model state for one open transaction. `touched` is every key it has written, which it
+/// locks. `snapshot` is the committed state when it began, which it reads for other keys.
 #[derive(Debug, Default)]
 struct SlotModel {
     id: Option<TxnId>,
-    /// Keys this transaction has locked, which is every key it has touched.
     touched: BTreeSet<Vec<u8>>,
+    snapshot: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+/// Forgets a transaction the tree has rolled back, and reverts the keys it wrote to their
+/// committed values. Used on rollback and on any conflict the lock model does not predict.
+fn revert_slot(
+    slot: &mut SlotModel,
+    committed: &BTreeMap<Vec<u8>, Vec<u8>>,
+    live: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    locks: &mut BTreeMap<Vec<u8>, usize>,
+) {
+    for k in std::mem::take(&mut slot.touched) {
+        match committed.get(&k) {
+            Some(v) => {
+                live.insert(k.clone(), v.clone());
+            }
+            None => {
+                live.remove(&k);
+            }
+        }
+        locks.remove(&k);
+    }
+    slot.id = None;
+    slot.snapshot.clear();
 }
 
 proptest! {
@@ -122,81 +146,111 @@ proptest! {
                 Op::Begin(s) => {
                     if slots[s].id.is_none() {
                         slots[s].id = Some(tree.as_mut().unwrap().begin().unwrap());
+                        slots[s].snapshot = committed.clone();
                     }
                 }
                 Op::Commit(s) => {
-                    let id = slots[s].id.unwrap_or(DEAD);
-                    let r = tree.as_mut().unwrap().commit(id);
-                    if slots[s].id.is_some() {
-                        r.unwrap();
-                        for k in std::mem::take(&mut slots[s].touched) {
-                            match live.get(&k) {
-                                Some(v) => { committed.insert(k.clone(), v.clone()); }
-                                None => { committed.remove(&k); }
+                    let Some(id) = slots[s].id else {
+                        prop_assert!(matches!(tree.as_mut().unwrap().commit(DEAD), Err(Error::NoTransaction)));
+                        continue;
+                    };
+                    match tree.as_mut().unwrap().commit(id) {
+                        Ok(()) => {
+                            for k in std::mem::take(&mut slots[s].touched) {
+                                match live.get(&k) {
+                                    Some(v) => { committed.insert(k.clone(), v.clone()); }
+                                    None => { committed.remove(&k); }
+                                }
+                                locks.remove(&k);
                             }
-                            locks.remove(&k);
+                            slots[s].id = None;
+                            slots[s].snapshot.clear();
                         }
-                        slots[s].id = None;
-                    } else {
-                        prop_assert!(matches!(r, Err(Error::NoTransaction)));
+                        // Refused by the serializability check, which already rolled it back.
+                        Err(Error::Conflict(_)) => revert_slot(&mut slots[s], &committed, &mut live, &mut locks),
+                        Err(e) => panic!("commit failed: {e}"),
                     }
                 }
                 Op::Rollback(s) => {
-                    let id = slots[s].id.unwrap_or(DEAD);
-                    let r = tree.as_mut().unwrap().rollback(id);
-                    if slots[s].id.is_some() {
-                        r.unwrap();
-                        for k in std::mem::take(&mut slots[s].touched) {
-                            match committed.get(&k) {
-                                Some(v) => { live.insert(k.clone(), v.clone()); }
-                                None => { live.remove(&k); }
-                            }
-                            locks.remove(&k);
-                        }
-                        slots[s].id = None;
-                    } else {
-                        prop_assert!(matches!(r, Err(Error::NoTransaction)));
-                    }
+                    let Some(id) = slots[s].id else {
+                        prop_assert!(matches!(tree.as_mut().unwrap().rollback(DEAD), Err(Error::NoTransaction)));
+                        continue;
+                    };
+                    tree.as_mut().unwrap().rollback(id).unwrap();
+                    revert_slot(&mut slots[s], &committed, &mut live, &mut locks);
                 }
                 Op::Put(s, k, v) => {
-                    let id = slots[s].id.unwrap_or(DEAD);
-                    let r = tree.as_mut().unwrap().put(id, &k, &v);
-                    if slots[s].id.is_none() {
-                        prop_assert!(matches!(r, Err(Error::NoTransaction)));
-                    } else if locks.get(&k).is_some_and(|&owner| owner != s) {
-                        prop_assert!(matches!(r, Err(Error::Conflict(_))));
-                    } else {
-                        r.unwrap();
-                        live.insert(k.clone(), v);
-                        locks.insert(k.clone(), s);
-                        slots[s].touched.insert(k);
+                    let Some(id) = slots[s].id else {
+                        prop_assert!(matches!(tree.as_mut().unwrap().put(DEAD, &k, &v), Err(Error::NoTransaction)));
+                        continue;
+                    };
+                    let blocked = locks.get(&k).is_some_and(|&owner| owner != s);
+                    match tree.as_mut().unwrap().put(id, &k, &v) {
+                        Ok(()) if !blocked => {
+                            live.insert(k.clone(), v);
+                            locks.insert(k.clone(), s);
+                            slots[s].touched.insert(k);
+                        }
+                        Err(Error::Conflict(_)) if blocked => {}
+                        // Not a lock: first committer or the serializability check refused it.
+                        // The transaction is doomed, and the owner rolls it back.
+                        Err(Error::Conflict(_)) => {
+                            slots[s].touched.insert(k);
+                            tree.as_mut().unwrap().rollback(id).unwrap();
+                            revert_slot(&mut slots[s], &committed, &mut live, &mut locks);
+                        }
+                        other => panic!("put: unexpected {other:?} (blocked by another owner: {blocked})"),
                     }
                 }
                 Op::Delete(s, k) => {
-                    let id = slots[s].id.unwrap_or(DEAD);
-                    let r = tree.as_mut().unwrap().delete(id, &k);
-                    if slots[s].id.is_none() {
-                        prop_assert!(matches!(r, Err(Error::NoTransaction)));
-                    } else if locks.get(&k).is_some_and(|&owner| owner != s) {
-                        prop_assert!(matches!(r, Err(Error::Conflict(_))));
-                    } else {
-                        let present = live.remove(&k).is_some();
-                        prop_assert_eq!(r.unwrap(), present);
-                        locks.insert(k.clone(), s);
-                        slots[s].touched.insert(k);
+                    let Some(id) = slots[s].id else {
+                        prop_assert!(matches!(tree.as_mut().unwrap().delete(DEAD, &k), Err(Error::NoTransaction)));
+                        continue;
+                    };
+                    let blocked = locks.get(&k).is_some_and(|&owner| owner != s);
+                    match tree.as_mut().unwrap().delete(id, &k) {
+                        Err(Error::Conflict(_)) if blocked => {}
+                        Ok(present) if !blocked => {
+                            let view = if slots[s].touched.contains(&k) {
+                                live.contains_key(&k)
+                            } else {
+                                slots[s].snapshot.contains_key(&k)
+                            };
+                            prop_assert_eq!(present, view);
+                            if present {
+                                live.remove(&k);
+                            }
+                            locks.insert(k.clone(), s);
+                            slots[s].touched.insert(k);
+                        }
+                        Err(Error::Conflict(_)) => {
+                            slots[s].touched.insert(k);
+                            tree.as_mut().unwrap().rollback(id).unwrap();
+                            revert_slot(&mut slots[s], &committed, &mut live, &mut locks);
+                        }
+                        other => panic!("delete: unexpected {other:?} (blocked by another owner: {blocked})"),
                     }
                 }
                 Op::Get(s, k) => {
-                    let id = slots[s].id.unwrap_or(DEAD);
-                    let r = tree.as_mut().unwrap().get(id, &k);
-                    if slots[s].id.is_none() {
-                        prop_assert!(matches!(r, Err(Error::NoTransaction)));
-                    } else if locks.get(&k).is_some_and(|&owner| owner != s) {
-                        prop_assert!(matches!(r, Err(Error::Conflict(_))));
-                    } else {
-                        prop_assert_eq!(r.unwrap(), live.get(&k).cloned());
-                        locks.insert(k.clone(), s);
-                        slots[s].touched.insert(k);
+                    let Some(id) = slots[s].id else {
+                        prop_assert!(matches!(tree.as_mut().unwrap().get(DEAD, &k), Err(Error::NoTransaction)));
+                        continue;
+                    };
+                    match tree.as_mut().unwrap().get(id, &k) {
+                        Ok(got) => {
+                            // Reads see the transaction's own writes, and otherwise its snapshot.
+                            let expected = if slots[s].touched.contains(&k) {
+                                live.get(&k)
+                            } else {
+                                slots[s].snapshot.get(&k)
+                            };
+                            prop_assert_eq!(got, expected.cloned());
+                        }
+                        Err(Error::Conflict(_)) => {
+                            tree.as_mut().unwrap().rollback(id).unwrap();
+                            revert_slot(&mut slots[s], &committed, &mut live, &mut locks);
+                        }
+                        Err(e) => panic!("get failed: {e}"),
                     }
                 }
                 Op::Checkpoint => {
@@ -266,17 +320,140 @@ fn rollback_of_one_transaction_leaves_neighbours_in_the_same_pages_intact() {
 }
 
 #[test]
-fn key_locks_fail_fast_and_release_at_commit() {
+fn writes_lock_keys_and_reads_see_the_snapshot() {
     let vfs = SimVfs::new();
     let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
     let a = tree.begin().unwrap();
     let b = tree.begin().unwrap();
     tree.put(a, b"k", b"1").unwrap();
-    assert!(matches!(tree.get(b, b"k"), Err(Error::Conflict(_))));
+    // Reads take no lock: b sees the state it began with, not a's uncommitted write.
+    assert_eq!(tree.get(b, b"k").unwrap(), None);
+    // Writes do take the lock.
     assert!(matches!(tree.put(b, b"k", b"2"), Err(Error::Conflict(_))));
     tree.commit(a).unwrap();
-    assert_eq!(tree.get(b, b"k").unwrap(), Some(b"1".to_vec()));
+    // b began before a committed, so it still does not see the write.
+    assert_eq!(tree.get(b, b"k").unwrap(), None);
     tree.commit(b).unwrap();
+    let c = tree.begin().unwrap();
+    assert_eq!(tree.get(c, b"k").unwrap(), Some(b"1".to_vec()));
+    tree.commit(c).unwrap();
+}
+
+/// Serializable snapshot isolation: the anomalies it must refuse, and the ones it must allow.
+mod serializable {
+    use crate::btree::BTree;
+    use roomdb_common::Error;
+    use roomdb_sim::SimVfs;
+
+    const PAGE: u32 = 4096;
+
+    /// Write skew: each transaction reads both keys, then writes one of them. Under plain
+    /// snapshot isolation both would commit, and no serial order gives that result.
+    #[test]
+    fn write_skew_is_refused() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, "db", PAGE, 8).unwrap();
+        let setup = tree.begin().unwrap();
+        tree.put(setup, b"a", b"1").unwrap();
+        tree.put(setup, b"b", b"1").unwrap();
+        tree.commit(setup).unwrap();
+
+        let t1 = tree.begin().unwrap();
+        let t2 = tree.begin().unwrap();
+        for t in [t1, t2] {
+            assert_eq!(tree.get(t, b"a").unwrap(), Some(b"1".to_vec()));
+            assert_eq!(tree.get(t, b"b").unwrap(), Some(b"1".to_vec()));
+        }
+        tree.put(t1, b"a", b"0").unwrap();
+        assert!(
+            matches!(tree.put(t2, b"b", b"0"), Err(Error::Conflict(_))),
+            "the second writer must be refused"
+        );
+        tree.rollback(t2).unwrap();
+        tree.commit(t1).unwrap();
+
+        let check = tree.begin_snapshot().unwrap();
+        assert_eq!(tree.get(check, b"a").unwrap(), Some(b"0".to_vec()));
+        assert_eq!(tree.get(check, b"b").unwrap(), Some(b"1".to_vec()));
+        tree.commit(check).unwrap();
+    }
+
+    /// Transactions that touch disjoint keys have no dependency between them, so both commit.
+    #[test]
+    fn disjoint_transactions_both_commit() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, "db", PAGE, 8).unwrap();
+        let t1 = tree.begin().unwrap();
+        let t2 = tree.begin().unwrap();
+        assert_eq!(tree.get(t1, b"a").unwrap(), None);
+        assert_eq!(tree.get(t2, b"c").unwrap(), None);
+        tree.put(t1, b"b", b"1").unwrap();
+        tree.put(t2, b"d", b"2").unwrap();
+        tree.commit(t1).unwrap();
+        tree.commit(t2).unwrap();
+    }
+
+    /// First committer wins: a write to a key that changed after the transaction began is refused.
+    #[test]
+    fn first_committer_wins() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, "db", PAGE, 8).unwrap();
+        let t1 = tree.begin().unwrap();
+        let t2 = tree.begin().unwrap();
+        tree.put(t2, b"k", b"second").unwrap();
+        tree.commit(t2).unwrap();
+        assert!(matches!(
+            tree.put(t1, b"k", b"first"),
+            Err(Error::Conflict(_))
+        ));
+        tree.rollback(t1).unwrap();
+        let check = tree.begin().unwrap();
+        assert_eq!(tree.get(check, b"k").unwrap(), Some(b"second".to_vec()));
+        tree.commit(check).unwrap();
+    }
+
+    /// A read that skips a version written before the read began is a dependency too. Here
+    /// `r` reads `x` at its old value after `w` wrote and committed it, then writes `y`, which
+    /// `w` read. Each must serialize before the other, so `r`'s write is refused.
+    #[test]
+    fn reading_an_overwritten_version_is_a_dependency() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, "db", PAGE, 8).unwrap();
+        let setup = tree.begin().unwrap();
+        tree.put(setup, b"x", b"0").unwrap();
+        tree.put(setup, b"y", b"0").unwrap();
+        tree.commit(setup).unwrap();
+
+        let w = tree.begin().unwrap();
+        assert_eq!(tree.get(w, b"y").unwrap(), Some(b"0".to_vec()));
+        let r = tree.begin().unwrap();
+        tree.put(w, b"x", b"1").unwrap();
+        tree.commit(w).unwrap();
+        assert_eq!(tree.get(r, b"x").unwrap(), Some(b"0".to_vec()));
+        assert!(
+            matches!(tree.put(r, b"y", b"1"), Err(Error::Conflict(_))),
+            "the reader's write must be refused"
+        );
+        tree.rollback(r).unwrap();
+    }
+
+    /// Committed transactions that nothing overlaps are forgotten, so tracking stays small.
+    #[test]
+    fn dependency_tracking_is_pruned_after_commits() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, "db", PAGE, 8).unwrap();
+        for i in 0..500u32 {
+            let t = tree.begin().unwrap();
+            assert_eq!(tree.get(t, &i.to_be_bytes()).unwrap(), None);
+            tree.put(t, &i.to_be_bytes(), b"v").unwrap();
+            tree.commit(t).unwrap();
+        }
+        assert!(
+            tree.ssi_tracked() <= 2,
+            "tracking holds {} transactions",
+            tree.ssi_tracked()
+        );
+    }
 }
 
 #[test]
@@ -806,7 +983,7 @@ mod snapshot_oracle {
             let mut tree = Some(BTree::create(&vfs, PATH, PAGE, cache).unwrap());
             let mut committed: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
             let mut live = committed.clone();
-            let mut writers: Vec<Option<(TxnId, BTreeSet<Vec<u8>>)>> = (0..WRITERS).map(|_| None).collect();
+            let mut writers: Vec<SlotModel> = (0..WRITERS).map(|_| SlotModel::default()).collect();
             let mut locks: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
             type Snapshot = BTreeMap<Vec<u8>, Vec<u8>>;
             let mut readers: Vec<Option<(TxnId, Snapshot)>> = (0..READERS).map(|_| None).collect();
@@ -814,70 +991,89 @@ mod snapshot_oracle {
             for op in ops {
                 match op {
                     SOp::WBegin(w) => {
-                        if writers[w].is_none() {
-                            let id = tree.as_mut().unwrap().begin().unwrap();
-                            writers[w] = Some((id, BTreeSet::new()));
+                        if writers[w].id.is_none() {
+                            writers[w].id = Some(tree.as_mut().unwrap().begin().unwrap());
+                            writers[w].snapshot = committed.clone();
                         }
                     }
                     SOp::WPut(w, k, v) => {
-                        let id = writers[w].as_ref().map_or(DEAD, |(id, _)| *id);
-                        let r = tree.as_mut().unwrap().put(id, &k, &v);
-                        if writers[w].is_none() {
-                            prop_assert!(matches!(r, Err(Error::NoTransaction)));
-                        } else if locks.get(&k).is_some_and(|&o| o != w) {
-                            prop_assert!(matches!(r, Err(Error::Conflict(_))));
-                        } else {
-                            r.unwrap();
-                            live.insert(k.clone(), v);
-                            locks.insert(k.clone(), w);
-                            writers[w].as_mut().unwrap().1.insert(k);
+                        let Some(id) = writers[w].id else {
+                            prop_assert!(matches!(tree.as_mut().unwrap().put(DEAD, &k, &v), Err(Error::NoTransaction)));
+                            continue;
+                        };
+                        let blocked = locks.get(&k).is_some_and(|&o| o != w);
+                        match tree.as_mut().unwrap().put(id, &k, &v) {
+                            Ok(()) if !blocked => {
+                                live.insert(k.clone(), v);
+                                locks.insert(k.clone(), w);
+                                writers[w].touched.insert(k);
+                            }
+                            Err(Error::Conflict(_)) if blocked => {}
+                            Err(Error::Conflict(_)) => {
+                                writers[w].touched.insert(k);
+                                tree.as_mut().unwrap().rollback(id).unwrap();
+                                revert_slot(&mut writers[w], &committed, &mut live, &mut locks);
+                            }
+                            other => panic!("writer put: unexpected {other:?} (blocked: {blocked})"),
                         }
                     }
                     SOp::WDelete(w, k) => {
-                        let id = writers[w].as_ref().map_or(DEAD, |(id, _)| *id);
-                        let r = tree.as_mut().unwrap().delete(id, &k);
-                        if writers[w].is_none() {
-                            prop_assert!(matches!(r, Err(Error::NoTransaction)));
-                        } else if locks.get(&k).is_some_and(|&o| o != w) {
-                            prop_assert!(matches!(r, Err(Error::Conflict(_))));
-                        } else {
-                            let present = live.remove(&k).is_some();
-                            prop_assert_eq!(r.unwrap(), present);
-                            locks.insert(k.clone(), w);
-                            writers[w].as_mut().unwrap().1.insert(k);
+                        let Some(id) = writers[w].id else {
+                            prop_assert!(matches!(tree.as_mut().unwrap().delete(DEAD, &k), Err(Error::NoTransaction)));
+                            continue;
+                        };
+                        let blocked = locks.get(&k).is_some_and(|&o| o != w);
+                        match tree.as_mut().unwrap().delete(id, &k) {
+                            Err(Error::Conflict(_)) if blocked => {}
+                            Ok(present) if !blocked => {
+                                let view = if writers[w].touched.contains(&k) {
+                                    live.contains_key(&k)
+                                } else {
+                                    writers[w].snapshot.contains_key(&k)
+                                };
+                                prop_assert_eq!(present, view);
+                                if present {
+                                    live.remove(&k);
+                                }
+                                locks.insert(k.clone(), w);
+                                writers[w].touched.insert(k);
+                            }
+                            Err(Error::Conflict(_)) => {
+                                writers[w].touched.insert(k);
+                                tree.as_mut().unwrap().rollback(id).unwrap();
+                                revert_slot(&mut writers[w], &committed, &mut live, &mut locks);
+                            }
+                            other => panic!("writer delete: unexpected {other:?} (blocked: {blocked})"),
                         }
                     }
                     SOp::WCommit(w) => {
-                        let id = writers[w].as_ref().map_or(DEAD, |(id, _)| *id);
-                        let r = tree.as_mut().unwrap().commit(id);
-                        if let Some((_, touched)) = writers[w].take() {
-                            r.unwrap();
-                            for k in touched {
-                                match live.get(&k) {
-                                    Some(v) => { committed.insert(k.clone(), v.clone()); }
-                                    None => { committed.remove(&k); }
+                        let Some(id) = writers[w].id else {
+                            prop_assert!(matches!(tree.as_mut().unwrap().commit(DEAD), Err(Error::NoTransaction)));
+                            continue;
+                        };
+                        match tree.as_mut().unwrap().commit(id) {
+                            Ok(()) => {
+                                for k in std::mem::take(&mut writers[w].touched) {
+                                    match live.get(&k) {
+                                        Some(v) => { committed.insert(k.clone(), v.clone()); }
+                                        None => { committed.remove(&k); }
+                                    }
+                                    locks.remove(&k);
                                 }
-                                locks.remove(&k);
+                                writers[w].id = None;
+                                writers[w].snapshot.clear();
                             }
-                        } else {
-                            prop_assert!(matches!(r, Err(Error::NoTransaction)));
+                            Err(Error::Conflict(_)) => revert_slot(&mut writers[w], &committed, &mut live, &mut locks),
+                            Err(e) => panic!("writer commit failed: {e}"),
                         }
                     }
                     SOp::WRollback(w) => {
-                        let id = writers[w].as_ref().map_or(DEAD, |(id, _)| *id);
-                        let r = tree.as_mut().unwrap().rollback(id);
-                        if let Some((_, touched)) = writers[w].take() {
-                            r.unwrap();
-                            for k in touched {
-                                match committed.get(&k) {
-                                    Some(v) => { live.insert(k.clone(), v.clone()); }
-                                    None => { live.remove(&k); }
-                                }
-                                locks.remove(&k);
-                            }
-                        } else {
-                            prop_assert!(matches!(r, Err(Error::NoTransaction)));
-                        }
+                        let Some(id) = writers[w].id else {
+                            prop_assert!(matches!(tree.as_mut().unwrap().rollback(DEAD), Err(Error::NoTransaction)));
+                            continue;
+                        };
+                        tree.as_mut().unwrap().rollback(id).unwrap();
+                        revert_slot(&mut writers[w], &committed, &mut live, &mut locks);
                     }
                     SOp::RBegin(r) => {
                         if readers[r].is_none() {
@@ -886,12 +1082,20 @@ mod snapshot_oracle {
                         }
                     }
                     SOp::RGet(r, k) => {
-                        let id = readers[r].as_ref().map_or(DEAD, |(id, _)| *id);
-                        let res = tree.as_mut().unwrap().get(id, &k);
-                        match &readers[r] {
-                            // Readers never conflict: they take no locks.
-                            Some((_, snap)) => prop_assert_eq!(res.unwrap(), snap.get(&k).cloned()),
-                            None => prop_assert!(matches!(res, Err(Error::NoTransaction))),
+                        match readers[r].clone() {
+                            None => {
+                                prop_assert!(matches!(tree.as_mut().unwrap().get(DEAD, &k), Err(Error::NoTransaction)));
+                            }
+                            Some((id, snap)) => match tree.as_mut().unwrap().get(id, &k) {
+                                Ok(got) => prop_assert_eq!(got, snap.get(&k).cloned()),
+                                // A snapshot can be refused too, when it completes a dependency
+                                // cycle. It is rolled back, and the reader is gone.
+                                Err(Error::Conflict(_)) => {
+                                    tree.as_mut().unwrap().rollback(id).unwrap();
+                                    readers[r] = None;
+                                }
+                                Err(e) => panic!("reader get failed: {e}"),
+                            },
                         }
                     }
                     SOp::RPut(r, k, v) => {
@@ -907,7 +1111,10 @@ mod snapshot_oracle {
                         let id = readers[r].as_ref().map_or(DEAD, |(id, _)| *id);
                         let res = tree.as_mut().unwrap().commit(id);
                         if readers[r].take().is_some() {
-                            res.unwrap();
+                            match res {
+                                Ok(()) | Err(Error::Conflict(_)) => {}
+                                Err(e) => panic!("reader commit failed: {e}"),
+                            }
                         } else {
                             prop_assert!(matches!(res, Err(Error::NoTransaction)));
                         }
@@ -918,12 +1125,20 @@ mod snapshot_oracle {
                     SOp::Purge => {
                         // Purge must not change what any open reader sees. Check every key
                         // in the key space for every reader, not just the ones generated.
-                        let t = tree.as_mut().unwrap();
-                        t.purge().unwrap();
-                        t.check().unwrap();
-                        for (id, snap) in readers.iter().flatten() {
+                        tree.as_mut().unwrap().purge().unwrap();
+                        tree.as_mut().unwrap().check().unwrap();
+                        for reader in readers.iter_mut() {
+                            let Some((id, snap)) = reader.clone() else { continue };
                             for key in all_keys() {
-                                prop_assert_eq!(t.get(*id, &key).unwrap(), snap.get(&key).cloned());
+                                match tree.as_mut().unwrap().get(id, &key) {
+                                    Ok(got) => prop_assert_eq!(got, snap.get(&key).cloned()),
+                                    Err(Error::Conflict(_)) => {
+                                        tree.as_mut().unwrap().rollback(id).unwrap();
+                                        *reader = None;
+                                        break;
+                                    }
+                                    Err(e) => panic!("reader get after purge failed: {e}"),
+                                }
                             }
                         }
                     }
@@ -932,7 +1147,7 @@ mod snapshot_oracle {
                         vfs.crash(p.mode());
                         tree = Some(BTree::open(&vfs, PATH, cache).unwrap());
                         live = committed.clone();
-                        writers = (0..WRITERS).map(|_| None).collect();
+                        writers = (0..WRITERS).map(|_| SlotModel::default()).collect();
                         readers = (0..READERS).map(|_| None).collect();
                         locks.clear();
                         let t = tree.as_mut().unwrap();
@@ -943,7 +1158,7 @@ mod snapshot_oracle {
                         tree.take();
                         tree = Some(BTree::open(&vfs, PATH, cache).unwrap());
                         live = committed.clone();
-                        writers = (0..WRITERS).map(|_| None).collect();
+                        writers = (0..WRITERS).map(|_| SlotModel::default()).collect();
                         readers = (0..READERS).map(|_| None).collect();
                         locks.clear();
                         let t = tree.as_mut().unwrap();

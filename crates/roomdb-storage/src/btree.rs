@@ -6,10 +6,12 @@
 //! and reached through the undo pointers. A delete writes a tombstone version rather
 //! than removing the entry, so the key's history stays readable.
 //!
-//! Concurrency (M3, first step): each key is locked exclusively by the transaction
-//! that touches it, from first access until commit or rollback. A conflicting access
-//! fails at once with [`Error::Conflict`]; nothing blocks, so there is no waiting and
-//! no deadlock.
+//! Concurrency: a write locks its key exclusively until commit or rollback. A write to a key
+//! another transaction holds, or to a key that changed after this transaction began, fails
+//! at once with [`Error::Conflict`]. Reads take no locks: they see the snapshot taken when the
+//! transaction began. Serializability comes from tracking read-write dependencies between
+//! transactions (see the `ssi` module), which refuses any transaction that would close a cycle.
+//! Nothing blocks, so there is no waiting and no deadlock.
 //!
 //! Undo is logical: a key operation is undone by restoring the stored version that
 //! it replaced (or removing the key if there was none), so a rollback never restores
@@ -29,6 +31,7 @@ use crate::coord::Coord;
 use crate::engine::{Engine, FROZEN, undo_page_of};
 use crate::node::{Node, split_internal, split_leaf};
 use crate::pager::{PageId, check_page_size, corrupt};
+use crate::ssi::Ssi;
 use crate::tuple::{self, TupleHeader};
 use crate::wal::{Lsn, Record, TxnId};
 
@@ -50,6 +53,8 @@ pub struct BTree<V: Vfs> {
     expired: BTreeSet<TxnId>,
     /// Whether a checkpoint is running, so the purge it may start does not start another.
     checkpointing: bool,
+    /// Read-write dependencies between in-process transactions, for serializability.
+    ssi: Ssi,
     /// This process's attachment to the coordination file shared by all processes.
     coord: Coord<V>,
 }
@@ -106,6 +111,13 @@ fn companion_names(path: &str) -> [String; 5] {
         format!("{path}-ctl"),
         format!("{path}-lock"),
     ]
+}
+
+/// The error for a transaction that serializability ruled out.
+fn serialization_failure(txn: TxnId) -> Error {
+    Error::Conflict(format!(
+        "serialization failure: transaction {txn} would close a dependency cycle"
+    ))
 }
 
 /// Commit-status entries above which a checkpoint purges first, so the checkpoint record
@@ -170,6 +182,7 @@ impl<V: Vfs> BTree<V> {
             started: BTreeMap::new(),
             expired: BTreeSet::new(),
             checkpointing: false,
+            ssi: Ssi::default(),
             coord,
         })
     }
@@ -196,6 +209,7 @@ impl<V: Vfs> BTree<V> {
             started: BTreeMap::new(),
             expired: BTreeSet::new(),
             checkpointing: false,
+            ssi: Ssi::default(),
             coord,
         };
         let mut losers = tree.eng.open_txns();
@@ -226,6 +240,7 @@ impl<V: Vfs> BTree<V> {
             started: BTreeMap::new(),
             expired: BTreeSet::new(),
             checkpointing: false,
+            ssi: Ssi::default(),
             coord,
         })
     }
@@ -255,6 +270,7 @@ impl<V: Vfs> BTree<V> {
         self.expire_transactions()?;
         let txn = self.eng.begin()?;
         self.started.insert(txn, self.coord.now());
+        self.ssi.begin(txn);
         Ok(txn)
     }
 
@@ -267,6 +283,12 @@ impl<V: Vfs> BTree<V> {
     #[cfg(test)]
     pub(crate) fn fail_next_checkpoint_after_copy(&mut self) {
         Engine::<V::File>::fail_next_checkpoint_after_copy();
+    }
+
+    /// Transactions the dependency tracker still holds. Tests check that it is pruned.
+    #[cfg(test)]
+    pub(crate) fn ssi_tracked(&self) -> usize {
+        self.ssi.tracked_len()
     }
 
     /// Log position the next record takes. Tests compare it with the bytes copied.
@@ -298,6 +320,7 @@ impl<V: Vfs> BTree<V> {
         self.expire_transactions()?;
         let txn = self.eng.begin()?;
         self.started.insert(txn, self.coord.now());
+        self.ssi.begin(txn);
         self.read_only.insert(txn);
         self.publish_snapshots();
         Ok(txn)
@@ -313,8 +336,17 @@ impl<V: Vfs> BTree<V> {
         if self.expired.remove(&txn) {
             return Err(Error::TransactionTooOld);
         }
+        // A pivot cannot commit: the dependency cycle it closes would not be serializable.
+        if self.ssi.is_doomed(txn) || self.ssi.is_pivot(txn) {
+            self.started.remove(&txn);
+            self.rollback_writer(txn)?;
+            return Err(serialization_failure(txn));
+        }
         self.started.remove(&txn);
         self.eng.commit(txn)?;
+        if let Some(lsn) = self.eng.commit_lsn(txn) {
+            self.ssi.committed(txn, lsn);
+        }
         self.read_only.remove(&txn);
         self.release(txn);
         self.end_operation()
@@ -339,6 +371,7 @@ impl<V: Vfs> BTree<V> {
         self.undo_chain(txn, last, 0)?;
         self.eng.abort(txn)?;
         self.eng.reload_header()?;
+        self.ssi.forget(txn);
         self.read_only.remove(&txn);
         self.release(txn);
         self.end_operation()
@@ -408,8 +441,8 @@ impl<V: Vfs> BTree<V> {
     /// Publishes this process's oldest live snapshot to the coordination file, or
     /// clears its slot when none is open.
     fn publish_snapshots(&self) {
-        match self.read_only.iter().next() {
-            Some(&oldest) => self.coord.publish_snapshot(oldest),
+        match self.ssi.oldest_active() {
+            Some(oldest) => self.coord.publish_snapshot(oldest),
             None => self.coord.clear_snapshot(),
         }
     }
@@ -475,11 +508,12 @@ impl<V: Vfs> BTree<V> {
             return self.read_snapshot(txn, key);
         }
         if self.is_read_only() {
-            // A read-only handle has no locking transactions, only snapshots.
+            // A read-only handle has no transactions of its own, only snapshots.
             return Err(Error::NoTransaction);
         }
-        self.lock(txn, key)?;
-        self.get_raw(key)
+        // Reads take no lock: they see the snapshot taken when the transaction began.
+        self.check_serializable(txn)?;
+        self.snapshot_get(txn, key)
     }
 
     /// Reads `key` in a snapshot. On a read-only handle the pin must hold before and
@@ -487,6 +521,7 @@ impl<V: Vfs> BTree<V> {
     /// so a page the checkpoint overwrote is never returned.
     fn read_snapshot(&mut self, txn: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
         if !self.is_read_only() {
+            self.check_serializable(txn)?;
             return self.snapshot_get(txn, key);
         }
         if !self.coord.pin_valid(txn) {
@@ -509,23 +544,71 @@ impl<V: Vfs> BTree<V> {
     /// from newest to oldest and returns the first one that is visible to it.
     fn snapshot_get(&mut self, reader: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.eng.last_of(reader)?;
-        let Some(mut stored) = self.stored_of(key)? else {
-            return Ok(None);
-        };
-        loop {
-            let (header, payload) = tuple::decode(&stored)?;
-            if self.eng.visible_to(reader, header.writer) {
-                return Ok(if header.tombstone {
-                    None
-                } else {
-                    Some(payload.to_vec())
-                });
+        self.ssi.read(reader, key);
+        // Versions the reader cannot see were written after it began: they are the
+        // dependencies its read creates.
+        let mut skipped = Vec::new();
+        let mut value = None;
+        if let Some(mut stored) = self.stored_of(key)? {
+            loop {
+                let (header, payload) = tuple::decode(&stored)?;
+                if self.eng.visible_to(reader, header.writer) {
+                    value = Some(if header.tombstone {
+                        None
+                    } else {
+                        Some(payload.to_vec())
+                    });
+                    break;
+                }
+                skipped.push(header.writer);
+                if header.undo == 0 {
+                    break;
+                }
+                stored = self.eng.read_undo(header.undo)?;
             }
-            if header.undo == 0 {
-                return Ok(None);
-            }
-            stored = self.eng.read_undo(header.undo)?;
         }
+        let pivots = self.ssi.overwritten(reader, &skipped);
+        if self.ssi.resolve(reader, &pivots) {
+            self.ssi.doom(reader);
+            return Err(serialization_failure(reader));
+        }
+        Ok(value.flatten())
+    }
+
+    /// Fails if the serializability check doomed this transaction. It must roll back.
+    fn check_serializable(&self, txn: TxnId) -> Result<()> {
+        if self.ssi.is_doomed(txn) {
+            Err(serialization_failure(txn))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Snapshot isolation's rule: a write fails if the key's current version was written by a
+    /// transaction this one cannot see, which means it changed after this one began.
+    fn check_first_committer(&mut self, txn: TxnId, key: &[u8]) -> Result<()> {
+        let Some(stored) = self.stored_of(key)? else {
+            return Ok(());
+        };
+        let (header, _) = tuple::decode(&stored)?;
+        if header.writer != txn && !self.eng.visible_to(txn, header.writer) {
+            self.ssi.doom(txn);
+            return Err(Error::Conflict(format!(
+                "transaction {txn}: the key was written after it began"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Records a write for the serializability check. If it completes a pivot, the
+    /// transaction is doomed.
+    fn note_write(&mut self, txn: TxnId, key: &[u8]) -> Result<()> {
+        let pivots = self.ssi.wrote(txn, key);
+        if self.ssi.resolve(txn, &pivots) {
+            self.ssi.doom(txn);
+            return Err(serialization_failure(txn));
+        }
+        Ok(())
     }
 
     /// Inserts `key`, or replaces its value. Locks the key for `txn`.
@@ -547,7 +630,9 @@ impl<V: Vfs> BTree<V> {
                 max: self.max_value_len(),
             });
         }
+        self.check_serializable(txn)?;
         self.lock(txn, key)?;
+        self.check_first_committer(txn, key)?;
         let old = self.stored_of(key)?;
         let start = self.eng.last_of(txn)?;
         if let Err(e) = self.write_version(txn, key, value, false, &old) {
@@ -555,6 +640,7 @@ impl<V: Vfs> BTree<V> {
             return Err(e);
         }
         self.eng.log_op(txn, key, old, start)?;
+        self.note_write(txn, key)?;
         self.maybe_checkpoint()
     }
 
@@ -568,7 +654,10 @@ impl<V: Vfs> BTree<V> {
         if self.read_only.contains(&txn) {
             return Err(Error::ReadOnlyTransaction);
         }
+        self.check_serializable(txn)?;
+        self.ssi.read(txn, key);
         self.lock(txn, key)?;
+        self.check_first_committer(txn, key)?;
         let old = self.stored_of(key)?;
         match &old {
             None => return Ok(false),
@@ -581,6 +670,7 @@ impl<V: Vfs> BTree<V> {
             return Err(e);
         }
         self.eng.log_op(txn, key, old, start)?;
+        self.note_write(txn, key)?;
         self.maybe_checkpoint()?;
         Ok(true)
     }
@@ -664,7 +754,8 @@ impl<V: Vfs> BTree<V> {
     pub fn purge(&mut self) -> Result<PurgeStats> {
         self.writable()?;
         self.expire_transactions()?;
-        let readers: Vec<TxnId> = self.read_only.iter().copied().collect();
+        // Every running transaction may read an old version, snapshot or not.
+        let readers: Vec<TxnId> = self.ssi.active();
         let horizon = self.coord.purge_horizon()?;
         let mut stats = PurgeStats::default();
         let txn = self.eng.begin()?;
@@ -917,21 +1008,6 @@ impl<V: Vfs> BTree<V> {
                 Node::Internal { seps, children } => {
                     id = children[seps.partition_point(|s| s.as_slice() <= key)];
                 }
-            }
-        }
-    }
-
-    /// The live value for `key`: `None` if the key is absent or its newest version is a tombstone.
-    fn get_raw(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        match self.stored_of(key)? {
-            None => Ok(None),
-            Some(stored) => {
-                let (header, payload) = tuple::decode(&stored)?;
-                Ok(if header.tombstone {
-                    None
-                } else {
-                    Some(payload.to_vec())
-                })
             }
         }
     }

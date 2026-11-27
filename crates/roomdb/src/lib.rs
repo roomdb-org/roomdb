@@ -412,17 +412,22 @@ mod tests {
     }
 
     #[test]
-    fn several_transactions_are_open_at_once_and_conflict_only_on_shared_keys() {
+    fn several_transactions_are_open_at_once_and_conflict_only_on_writes() {
         let vfs = SimVfs::new();
         let db = Database::create(&vfs, "db", small()).unwrap();
         let t1 = db.begin().unwrap();
         let t2 = db.begin().unwrap();
         t1.put(b"a", b"from t1").unwrap();
         t2.put(b"b", b"from t2").unwrap();
-        assert!(matches!(t2.get(b"a"), Err(Error::Conflict(_))));
+        // Reads take no locks: t2 sees its snapshot, not t1's uncommitted write.
+        assert_eq!(t2.get(b"a").unwrap(), None);
+        // A write to a key another transaction holds is refused.
+        assert!(matches!(t2.put(b"a", b"x"), Err(Error::Conflict(_))));
         t1.commit().unwrap();
-        assert_eq!(t2.get(b"a").unwrap(), Some(b"from t1".to_vec()));
+        // t2 began before t1 committed, so it still does not see that write.
+        assert_eq!(t2.get(b"a").unwrap(), None);
         t2.commit().unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b"from t1".to_vec()));
         assert_eq!(db.get(b"b").unwrap(), Some(b"from t2".to_vec()));
     }
 

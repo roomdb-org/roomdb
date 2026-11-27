@@ -369,6 +369,11 @@ impl<F: VfsFile> Engine<F> {
         FAIL_AFTER_COPY.with(|f| f.set(true));
     }
 
+    /// Log position of a transaction's commit record, if it committed and is still known.
+    pub(crate) fn commit_lsn(&self, txn: TxnId) -> Option<Lsn> {
+        self.commits.get(&txn).copied()
+    }
+
     /// First LSN of the active log file. Tests check that checkpoints move it.
     #[cfg(test)]
     pub(crate) fn log_base(&self) -> Lsn {

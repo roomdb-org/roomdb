@@ -15,7 +15,7 @@ These come from the design doc. Where the code does not yet match, [Status](#sta
 - **Multi-process access.** Several processes may open one database file. All of them read
   concurrently. One process at a time holds the write lease and may run many write transactions.
 - **Isolation.** The default is serializable (SSI). Snapshot and read committed can be chosen
-  per transaction.
+  per transaction. SSI is built for transactions in one process. Read committed is not built.
 - **Page size.** Set at creation, a power of two from 4 KiB to 64 KiB, stored in the file header.
   Default 8 KiB.
 - **Platforms.** Linux is tier 1, and macOS is supported for v1. Windows comes later, behind the
@@ -109,8 +109,8 @@ Mechanisms the code relies on:
 ## Status
 
 **Built** (storage unless noted): pager with checksums; WAL with ARIES-style recovery; control
-file; clustered B+tree with keys up to page/8 and inline values up to page/4; key-level exclusive
-locks with no-wait conflicts (`Error::Conflict`); tuple headers and an undo store; snapshot reads
+file; clustered B+tree with keys up to page/8 and inline values up to page/4; exclusive key locks for writes with no-wait conflicts; serializable snapshot isolation for
+in-process transactions (`Error::Conflict` on refusal); tuple headers and an undo store; snapshot reads
 that walk undo chains; purge; the write lease; the coordination region with per-slot liveness;
 read-only handles that rebuild pages from the data file and the log; a no-steal data file
 written at checkpoints; a reader and transaction age limit stored in the header (format version
@@ -119,7 +119,10 @@ written at checkpoints; a reader and transaction age limit stored in the header 
 
 **Not built:**
 
-- Serializable (SSI) and read committed isolation. Only snapshot reads and key locks exist.
+- Read committed isolation.
+- Serializability for read-only transactions in other processes. The writer cannot see their
+  reads, so the read-only anomaly is not refused for them.
+- Predicate and range reads. The tree has only key reads, so phantoms are not tracked.
 - The SQL layer, including the sqlparser-rs integration.
 - The v2 wire protocol and the C API.
 - Overflow pages. Values above page/4 are rejected.

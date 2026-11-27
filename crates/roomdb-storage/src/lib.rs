@@ -15,6 +15,7 @@ mod ctl;
 mod engine;
 mod node;
 mod pager;
+mod ssi;
 mod tuple;
 mod wal;
 
