@@ -11,14 +11,15 @@ use crate::wal::TxnId;
 /// An ordered scan over the keys in a range, as one transaction sees them. It yields
 /// `(key, value)` pairs in ascending key order. A key with no visible value is skipped.
 ///
-/// The cursor borrows the tree mutably until it is dropped. So no write, commit or rollback can
-/// run while it is open, and the scan can never mix two states of the tree. Each step searches
-/// again from the last key it yielded, then reads the value with [`BTree::get`], so the visibility
-/// rules, the snapshot pin and the overflow handling are the same as for point reads.
+/// The cursor borrows the tree shared until it is dropped. A write, commit, rollback or `begin`
+/// needs `&mut` and so cannot run while the cursor is open, which keeps the scan from mixing two
+/// states of the tree. Other cursors and point reads may run beside it. Each step searches again
+/// from the last key it yielded, then reads the value with [`BTree::get`], so the visibility rules,
+/// the snapshot pin and the overflow handling are the same as for point reads.
 ///
 /// After an error the cursor yields nothing more.
 pub struct RangeCursor<'a, V: Vfs> {
-    tree: &'a mut BTree<V>,
+    tree: &'a BTree<V>,
     txn: TxnId,
     /// Where the next search starts: the lower bound at first, then just above the last key found.
     from: Bound<Vec<u8>>,
@@ -38,7 +39,7 @@ impl<V: Vfs> fmt::Debug for RangeCursor<'_, V> {
 
 impl<'a, V: Vfs> RangeCursor<'a, V> {
     pub(crate) fn new(
-        tree: &'a mut BTree<V>,
+        tree: &'a BTree<V>,
         txn: TxnId,
         lo: Bound<Vec<u8>>,
         hi: Bound<Vec<u8>>,

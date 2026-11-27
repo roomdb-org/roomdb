@@ -7,7 +7,7 @@
 
 use roomdb_common::{Result, VfsFile};
 
-use crate::engine::Engine;
+use crate::engine::{Engine, View};
 use crate::pager::{PageId, corrupt, u32_at, u64_at};
 use crate::wal::TxnId;
 
@@ -55,15 +55,19 @@ pub(crate) fn write_chain<F: VfsFile>(
 
 /// The pages of the chain that starts at `first`, in order. Fails on a page of another type,
 /// and on a chain longer than the file, which would mean it loops.
-pub(crate) fn chain_pages<F: VfsFile>(eng: &mut Engine<F>, first: PageId) -> Result<Vec<PageId>> {
-    let limit = eng.header().page_count;
+pub(crate) fn chain_pages<F: VfsFile>(
+    eng: &Engine<F>,
+    view: View,
+    first: PageId,
+) -> Result<Vec<PageId>> {
+    let limit = eng.header_at(view)?.page_count;
     let mut pages = Vec::new();
     let mut id = first;
     while id != 0 {
         if pages.len() as u64 >= limit {
             return Err(corrupt("overflow chain is longer than the file"));
         }
-        let image = eng.read(id)?;
+        let image = eng.read(id, view)?;
         if image[0] != TYPE_OVERFLOW {
             return Err(corrupt(format!(
                 "overflow chain reaches page {id} of another type"
@@ -76,9 +80,13 @@ pub(crate) fn chain_pages<F: VfsFile>(eng: &mut Engine<F>, first: PageId) -> Res
 }
 
 /// The value stored in the chain that starts at `first`.
-pub(crate) fn read_chain<F: VfsFile>(eng: &mut Engine<F>, first: PageId) -> Result<Vec<u8>> {
+pub(crate) fn read_chain<F: VfsFile>(
+    eng: &Engine<F>,
+    view: View,
+    first: PageId,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    visit_chain(eng, first, &mut |data: &[u8]| {
+    visit_chain(eng, view, first, &mut |data: &[u8]| {
         out.extend_from_slice(data);
         Ok(())
     })?;
@@ -107,11 +115,12 @@ fn page_data(image: &[u8], id: PageId) -> Result<&[u8]> {
 /// error comes after the data of the earlier pages was passed on. [`visit_checked_chain`] rules
 /// that out. If `visit` fails, the walk stops and its error is returned.
 pub(crate) fn visit_chain<F: VfsFile>(
-    eng: &mut Engine<F>,
+    eng: &Engine<F>,
+    view: View,
     first: PageId,
     visit: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    let limit = eng.header().page_count;
+    let limit = eng.header_at(view)?.page_count;
     let mut seen = 0u64;
     let mut id = first;
     while id != 0 {
@@ -119,7 +128,7 @@ pub(crate) fn visit_chain<F: VfsFile>(
             return Err(corrupt("overflow chain is longer than the file"));
         }
         seen += 1;
-        let image = eng.read(id)?;
+        let image = eng.read(id, view)?;
         visit(page_data(&image, id)?)?;
         id = u64_at(&image, NEXT_AT);
     }
@@ -129,12 +138,13 @@ pub(crate) fn visit_chain<F: VfsFile>(
 /// Like [`visit_chain`], but the whole chain is checked before `visit` is called for its first
 /// page. A corrupt chain therefore fails without passing on any data. Each page is read twice.
 pub(crate) fn visit_checked_chain<F: VfsFile>(
-    eng: &mut Engine<F>,
+    eng: &Engine<F>,
+    view: View,
     first: PageId,
     visit: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    for id in checked_pages(eng, first)? {
-        let image = eng.read(id)?;
+    for id in checked_pages(eng, view, first)? {
+        let image = eng.read(id, view)?;
         visit(page_data(&image, id)?)?;
     }
     Ok(())
@@ -142,15 +152,15 @@ pub(crate) fn visit_checked_chain<F: VfsFile>(
 
 /// The pages of the chain that starts at `first`, each checked by [`page_data`]. Fails on a chain
 /// longer than the file, which would mean it loops.
-fn checked_pages<F: VfsFile>(eng: &mut Engine<F>, first: PageId) -> Result<Vec<PageId>> {
-    let limit = eng.header().page_count;
+fn checked_pages<F: VfsFile>(eng: &Engine<F>, view: View, first: PageId) -> Result<Vec<PageId>> {
+    let limit = eng.header_at(view)?.page_count;
     let mut pages = Vec::new();
     let mut id = first;
     while id != 0 {
         if pages.len() as u64 >= limit {
             return Err(corrupt("overflow chain is longer than the file"));
         }
-        let image = eng.read(id)?;
+        let image = eng.read(id, view)?;
         page_data(&image, id)?;
         pages.push(id);
         id = u64_at(&image, NEXT_AT);
@@ -160,7 +170,7 @@ fn checked_pages<F: VfsFile>(eng: &mut Engine<F>, first: PageId) -> Result<Vec<P
 
 /// Frees every page of the chain that starts at `first`.
 pub(crate) fn free_chain<F: VfsFile>(eng: &mut Engine<F>, txn: TxnId, first: PageId) -> Result<()> {
-    for id in chain_pages(eng, first)? {
+    for id in chain_pages(eng, View::Current, first)? {
         eng.free(txn, id)?;
     }
     Ok(())

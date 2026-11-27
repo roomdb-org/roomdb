@@ -8,6 +8,7 @@ use roomdb_common::{Error, LockMode, Rng, Vfs, VfsFile};
 use roomdb_sim::{CrashMode, SimVfs, SplitMix64};
 
 use crate::btree::MAX_VALUE_LEN;
+use crate::engine::View;
 use crate::slot_model_tests::SlotModel;
 use crate::{BTree, Isolation, TxnId};
 
@@ -4053,13 +4054,13 @@ mod overflow_values {
 
     /// The pages of the overflow chain of the value under `key`, in order.
     fn chain_of(tree: &mut BTree<SimVfs>, key: &[u8]) -> Vec<PageId> {
-        let stored = tree.stored_of(key).unwrap().unwrap();
+        let stored = tree.stored_of(key, View::Current).unwrap().unwrap();
         let (header, _) = tuple::decode(&stored).unwrap();
         let mut pages = Vec::new();
         let mut id = header.overflow;
         while id != 0 {
             pages.push(id);
-            let image = tree.eng.read(id).unwrap();
+            let image = tree.eng.read(id, View::Current).unwrap();
             id = u64::from_le_bytes(
                 image[overflow::NEXT_AT..overflow::NEXT_AT + 8]
                     .try_into()
@@ -4071,7 +4072,7 @@ mod overflow_values {
 
     /// Rewrites page `id` in a committed transaction, after `edit` has changed its image.
     fn rewrite_page(tree: &mut BTree<SimVfs>, id: PageId, edit: impl FnOnce(&mut [u8])) {
-        let mut image = tree.eng.read(id).unwrap();
+        let mut image = tree.eng.read(id, View::Current).unwrap();
         edit(&mut image[..]);
         let t = tree.begin().unwrap();
         tree.eng.write(t, id, image).unwrap();
@@ -5225,6 +5226,535 @@ mod range_scan {
         assert_eq!(got.len(), 300);
         assert_eq!(got[0].1, value(0, 2));
         r.commit(s).unwrap();
+    }
+
+    /// Several range cursors open on one tree at once, and cursors beside point reads. A cursor
+    /// borrows the tree shared, so a write (which needs `&mut`) cannot run while one is open. Each
+    /// test here is about what the shared borrow must still allow.
+    mod shared_cursors {
+        use super::*;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        use crate::RangeCursor;
+        use crate::btree::{ReadPoint, set_read_hook};
+
+        /// The lower and upper bounds of a cursor, owned, so it can be opened again after a write.
+        type Resume = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
+        /// The cursor's next entry, interleaving two open cursors: `b` takes two steps for each one
+        /// of `a`. Drains both and returns what each yielded.
+        fn drain_both(
+            a: &mut RangeCursor<'_, SimVfs>,
+            b: &mut RangeCursor<'_, SimVfs>,
+        ) -> (Entries, Entries) {
+            let (mut got_a, mut got_b) = (Vec::new(), Vec::new());
+            let (mut a_open, mut b_open) = (true, true);
+            while a_open || b_open {
+                for _ in 0..2 {
+                    if b_open {
+                        match b.next() {
+                            Some(entry) => got_b.push(entry.unwrap()),
+                            None => b_open = false,
+                        }
+                    }
+                }
+                if a_open {
+                    match a.next() {
+                        Some(entry) => got_a.push(entry.unwrap()),
+                        None => a_open = false,
+                    }
+                }
+            }
+            (got_a, got_b)
+        }
+
+        #[test]
+        fn two_overlapping_cursors_return_the_right_rows_at_each_level() {
+            for level in LEVELS {
+                let vfs = SimVfs::new();
+                let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+                seed(&mut tree, 0..400, 1);
+                let t = tree.begin_with(level).unwrap();
+                tree.put(t, &key(150), b"own").unwrap();
+                tree.delete(t, &key(200)).unwrap();
+                let mut overlay: Overlay = BTreeMap::new();
+                overlay.insert(key(150), Some(b"own".to_vec()));
+                overlay.insert(key(200), None);
+                let committed = numbered(400, 1);
+
+                let (a_lo, a_hi) = (Edge::Incl(key(100)), Edge::Excl(key(260)));
+                let (b_lo, b_hi) = (Edge::Excl(key(180)), Edge::Incl(key(300)));
+                let want_a = view(&committed, Some(&overlay), a_lo.get(), a_hi.get());
+                let want_b = view(&committed, Some(&overlay), b_lo.get(), b_hi.get());
+
+                let mut a = tree.range(t, a_lo.get(), a_hi.get()).unwrap();
+                let mut b = tree.range(t, b_lo.get(), b_hi.get()).unwrap();
+                let (got_a, got_b) = drain_both(&mut a, &mut b);
+                drop(a);
+                drop(b);
+                assert_eq!(got_a, want_a, "cursor a at {level:?}");
+                assert_eq!(got_b, want_b, "cursor b at {level:?}");
+                tree.commit(t).unwrap();
+            }
+        }
+
+        #[test]
+        fn a_nested_loop_over_an_outer_and_an_inner_cursor_gives_the_right_pairs() {
+            let vfs = SimVfs::new();
+            let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+            seed(&mut tree, 0..300, 1);
+            let t = tree.begin().unwrap();
+            // Each outer key i in 0..30 pairs with the inner keys j in i+1 .. i+3.
+            let mut want = Vec::new();
+            for i in 0..30u32 {
+                for j in i + 1..i + 3 {
+                    want.push((key(i), key(j)));
+                }
+            }
+            let mut got = Vec::new();
+            let outer = tree
+                .range(
+                    t,
+                    Bound::Included(&key(0)[..]),
+                    Bound::Excluded(&key(30)[..]),
+                )
+                .unwrap();
+            for row in outer {
+                let (ok, _) = row.unwrap();
+                let i: u32 = std::str::from_utf8(&ok[1..]).unwrap().parse().unwrap();
+                // The inner cursor is opened afresh for each outer row, while the outer one is open.
+                let inner = tree
+                    .range(
+                        t,
+                        Bound::Excluded(&ok[..]),
+                        Bound::Excluded(&key(i + 3)[..]),
+                    )
+                    .unwrap();
+                for pair in inner {
+                    let (ik, _) = pair.unwrap();
+                    got.push((ok.clone(), ik));
+                }
+            }
+            assert_eq!(got, want);
+            tree.commit(t).unwrap();
+        }
+
+        #[test]
+        fn a_point_read_runs_while_a_cursor_is_open() {
+            let vfs = SimVfs::new();
+            let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+            seed(&mut tree, 0..100, 1);
+            let t = tree.begin().unwrap();
+            let mut cursor = tree
+                .range(
+                    t,
+                    Bound::Included(&key(10)[..]),
+                    Bound::Excluded(&key(20)[..]),
+                )
+                .unwrap();
+            let mut got = vec![cursor.next().unwrap().unwrap()];
+            assert_eq!(tree.get(t, &key(15)).unwrap(), Some(value(15, 1)));
+            assert_eq!(tree.get(t, &key(50)).unwrap(), Some(value(50, 1)));
+            assert_eq!(tree.get(t, b"zz").unwrap(), None);
+            got.extend(cursor.map(|entry| entry.unwrap()));
+            let want = view(
+                &numbered(100, 1),
+                None,
+                Bound::Included(&key(10)),
+                Bound::Excluded(&key(20)),
+            );
+            assert_eq!(got, want);
+            tree.commit(t).unwrap();
+        }
+
+        #[test]
+        fn two_cursors_on_two_snapshots_of_a_read_only_handle_see_their_own_state() {
+            let vfs = SimVfs::new();
+            let mut w = BTree::create(&vfs, PATH, PAGE, CACHE).unwrap();
+            seed(&mut w, 0..200, 1);
+            w.checkpoint().unwrap();
+            let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+            let s1 = r.begin_snapshot().unwrap();
+            // A commit between the two snapshots, so each sees a different LSN and a different header.
+            seed(&mut w, 100..250, 2);
+            w.checkpoint().unwrap();
+            let s2 = r.begin_snapshot().unwrap();
+            assert_ne!(s1, s2);
+
+            let m1 = numbered(200, 1);
+            let mut m2 = numbered(200, 1);
+            for i in 100..250 {
+                m2.insert(key(i), value(i, 2));
+            }
+            let (a_lo, a_hi) = (Edge::Excl(key(50)), Edge::Incl(key(180)));
+            let (b_lo, b_hi) = (Edge::Incl(key(90)), Edge::Excl(key(240)));
+            let want_a = view(&m1, None, a_lo.get(), a_hi.get());
+            let want_b = view(&m2, None, b_lo.get(), b_hi.get());
+
+            let mut a = r.range(s1, a_lo.get(), a_hi.get()).unwrap();
+            let mut b = r.range(s2, b_lo.get(), b_hi.get()).unwrap();
+            let (got_a, got_b) = drain_both(&mut a, &mut b);
+            drop(a);
+            drop(b);
+            assert_eq!(got_a, want_a);
+            assert_eq!(got_b, want_b);
+            assert_eq!(r.get(s1, &key(120)).unwrap(), Some(value(120, 1)));
+            assert_eq!(r.get(s2, &key(120)).unwrap(), Some(value(120, 2)));
+            r.commit(s1).unwrap();
+            r.commit(s2).unwrap();
+        }
+
+        /// The writer expires the shared pin while two cursors on a read-only handle are open. Both
+        /// report `SnapshotTooOld`, the one on the younger snapshot as well as the older. No entry is
+        /// yielded after the expiry, and the expired snapshots report it when they end.
+        #[test]
+        fn two_cursors_end_with_snapshot_too_old_when_the_writer_expires_the_pin() {
+            let vfs = SimVfs::new();
+            let mut w =
+                BTree::create_with_max_transaction_age(&vfs, PATH, PAGE, CACHE, AGE).unwrap();
+            seed(&mut w, 0..300, 1);
+            w.checkpoint().unwrap();
+            let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+            let old = r.begin_snapshot().unwrap();
+            seed(&mut w, 0..300, 2);
+            w.checkpoint().unwrap();
+            let young = r.begin_snapshot().unwrap();
+            assert_ne!(old, young);
+
+            let mut a = r.range(old, Bound::Unbounded, Bound::Unbounded).unwrap();
+            let mut b = r.range(young, Bound::Unbounded, Bound::Unbounded).unwrap();
+            assert_eq!(a.next().unwrap().unwrap().1, value(0, 1));
+            assert_eq!(b.next().unwrap().unwrap().1, value(0, 2));
+
+            vfs.advance_clock(AGE + 1);
+            seed(&mut w, 0..300, 3);
+            w.checkpoint().unwrap();
+
+            assert!(matches!(b.next(), Some(Err(Error::SnapshotTooOld))));
+            assert!(matches!(a.next(), Some(Err(Error::SnapshotTooOld))));
+            assert!(a.next().is_none() && b.next().is_none());
+            drop(a);
+            drop(b);
+            assert!(matches!(
+                r.range(young, Bound::Unbounded, Bound::Unbounded),
+                Err(Error::SnapshotTooOld)
+            ));
+            assert!(matches!(r.get(old, &key(0)), Err(Error::SnapshotTooOld)));
+            // Ending an expired snapshot reports the expiry, whether or not a read saw it first.
+            assert!(matches!(r.commit(young), Err(Error::SnapshotTooOld)));
+            assert!(matches!(r.commit(old), Err(Error::SnapshotTooOld)));
+
+            let s = r.begin_snapshot().unwrap();
+            let got = scan(&mut r, s, Bound::Unbounded, Bound::Unbounded);
+            assert_eq!(got.len(), 300);
+            assert_eq!(got[0].1, value(0, 3));
+            r.commit(s).unwrap();
+        }
+
+        /// The writer expires the pin after a range step's checks and before its search reads a
+        /// page. The search then reads a page newer than the snapshot, which fails with a corruption
+        /// error. The pin is checked after the search, so the step reports the expiry instead.
+        #[test]
+        fn a_range_step_that_the_expiry_overtakes_reports_snapshot_too_old() {
+            let vfs = SimVfs::new();
+            let mut w =
+                BTree::create_with_max_transaction_age(&vfs, PATH, PAGE, CACHE, AGE).unwrap();
+            seed(&mut w, 0..300, 1);
+            w.checkpoint().unwrap();
+            let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+            let s = r.begin_snapshot().unwrap();
+
+            let writer = Rc::new(RefCell::new(w));
+            let ran = Rc::new(Cell::new(false));
+            {
+                let writer = Rc::clone(&writer);
+                let ran = Rc::clone(&ran);
+                let vfs = vfs.clone();
+                set_read_hook(
+                    ReadPoint::BeforeSeek,
+                    Box::new(move || {
+                        let mut w = writer.borrow_mut();
+                        seed(&mut w, 0..300, 2);
+                        vfs.advance_clock(2 * AGE);
+                        w.checkpoint().unwrap();
+                        ran.set(true);
+                    }),
+                );
+            }
+            let mut cursor = r.range(s, Bound::Unbounded, Bound::Unbounded).unwrap();
+            assert!(matches!(cursor.next(), Some(Err(Error::SnapshotTooOld))));
+            assert!(
+                ran.get(),
+                "the hook did not run, so the expiry proves nothing"
+            );
+            drop(cursor);
+            assert!(matches!(r.commit(s), Err(Error::SnapshotTooOld)));
+            let s2 = r.begin_snapshot().unwrap();
+            let got = scan(&mut r, s2, Bound::Unbounded, Bound::Unbounded);
+            assert_eq!(got[0].1, value(0, 2));
+            r.commit(s2).unwrap();
+        }
+
+        /// Two serializable cursors on one transaction. The second covers a range the first does not,
+        /// and a phantom written into that second range is refused like one written into the first.
+        #[test]
+        fn a_phantom_in_the_range_of_a_second_cursor_on_one_transaction_is_refused() {
+            let vfs = SimVfs::new();
+            let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+            let t = tree.begin().unwrap();
+            tree.put(t, b"x", b"1").unwrap();
+            tree.commit(t).unwrap();
+
+            let scanner = tree.begin_with(Isolation::Serializable).unwrap();
+            let reader = tree.begin_with(Isolation::Serializable).unwrap();
+            {
+                let mut first = tree
+                    .range(scanner, Bound::Included(b"a"), Bound::Excluded(b"b"))
+                    .unwrap();
+                let mut second = tree
+                    .range(scanner, Bound::Included(b"b"), Bound::Excluded(b"d"))
+                    .unwrap();
+                assert!(first.next().is_none());
+                assert!(second.next().is_none());
+            }
+            assert_eq!(tree.get(reader, b"x").unwrap(), Some(b"1".to_vec()));
+            tree.put(scanner, b"x", b"0").unwrap();
+            assert!(
+                matches!(tree.put(reader, b"c", b"2"), Err(Error::Conflict(_))),
+                "a phantom in the second cursor's range was not refused"
+            );
+            tree.rollback(reader).unwrap();
+            tree.commit(scanner).unwrap();
+        }
+
+        /// A `get_chunks` visitor runs with no borrow of the tree's state held, so it can read the
+        /// same tree again: a point read and a range, for an inline value and for an overflow value,
+        /// on a writable tree and on a read-only handle.
+        #[test]
+        fn a_get_chunks_visitor_can_read_the_same_tree_again() {
+            let vfs = SimVfs::new();
+            let big = vec![9u8; 5000];
+            let mut tree = BTree::create(&vfs, PATH, PAGE, CACHE).unwrap();
+            let t = tree.begin().unwrap();
+            tree.put(t, b"small", b"s").unwrap();
+            tree.put(t, b"big", &big).unwrap();
+            tree.commit(t).unwrap();
+
+            let t = tree.begin().unwrap();
+            let shared = &tree;
+            let mut inline = Vec::new();
+            let found = tree
+                .get_chunks(t, b"small", |chunk| {
+                    inline.extend_from_slice(chunk);
+                    assert_eq!(shared.get(t, b"big")?.unwrap(), big);
+                    let rows = shared
+                        .range(t, Bound::Unbounded, Bound::Unbounded)?
+                        .collect::<Result<Entries, Error>>()?;
+                    assert_eq!(rows.len(), 2);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(found);
+            assert_eq!(inline, b"s".to_vec());
+            let mut overflow = Vec::new();
+            let found = tree
+                .get_chunks(t, b"big", |chunk| {
+                    overflow.extend_from_slice(chunk);
+                    assert_eq!(shared.get(t, b"small")?, Some(b"s".to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+            assert!(found);
+            assert_eq!(overflow, big);
+            tree.commit(t).unwrap();
+
+            tree.checkpoint().unwrap();
+            let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+            let s = r.begin_snapshot().unwrap();
+            let shared = &r;
+            let mut overflow = Vec::new();
+            let found = r
+                .get_chunks(s, b"big", |chunk| {
+                    overflow.extend_from_slice(chunk);
+                    assert_eq!(shared.get(s, b"small")?, Some(b"s".to_vec()));
+                    let rows = shared
+                        .range(s, Bound::Unbounded, Bound::Unbounded)?
+                        .collect::<Result<Entries, Error>>()?;
+                    assert_eq!(rows.len(), 2);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(found);
+            assert_eq!(overflow, big);
+            r.commit(s).unwrap();
+        }
+
+        /// One step of the model run, with the cursors open over it.
+        #[derive(Debug, Clone)]
+        enum Step {
+            A,
+            B,
+            Get(Vec<u8>),
+        }
+
+        /// One operation of the model run. Writes need the tree exclusively, so they come only
+        /// between runs of steps, when no cursor is open. A cursor is opened again from its resume
+        /// point, the last key it yielded, after a write.
+        #[derive(Debug, Clone)]
+        enum Op {
+            Put(Vec<u8>, usize, u8),
+            Delete(Vec<u8>),
+            OpenA(Edge, Edge),
+            OpenB(Edge, Edge),
+            Interleave(Vec<Step>),
+            Restart(Isolation),
+            Rollback(Isolation),
+        }
+
+        fn step() -> impl Strategy<Value = Step> {
+            prop_oneof![
+                Just(Step::A),
+                Just(Step::B),
+                model_key().prop_map(Step::Get),
+            ]
+        }
+
+        fn op() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                3 => (model_key(), value_len(), any::<u8>()).prop_map(|(k, n, g)| Op::Put(k, n, g)),
+                1 => model_key().prop_map(Op::Delete),
+                2 => (edge(), edge()).prop_map(|(lo, hi)| Op::OpenA(lo, hi)),
+                2 => (edge(), edge()).prop_map(|(lo, hi)| Op::OpenB(lo, hi)),
+                4 => prop::collection::vec(step(), 0..12).prop_map(Op::Interleave),
+                1 => any_level().prop_map(Op::Restart),
+                1 => any_level().prop_map(Op::Rollback),
+            ]
+        }
+
+        /// The first entry the transaction sees at or after `from` and at or before `hi`, from the
+        /// model.
+        fn first_in(
+            committed: &Model,
+            overlay: &Overlay,
+            from: &Bound<Vec<u8>>,
+            hi: &Bound<Vec<u8>>,
+        ) -> Option<(Vec<u8>, Vec<u8>)> {
+            view(
+                committed,
+                Some(overlay),
+                from.as_ref().map(Vec::as_slice),
+                hi.as_ref().map(Vec::as_slice),
+            )
+            .into_iter()
+            .next()
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 300, ..ProptestConfig::default() })]
+
+            /// Two cursors, interleaved with point reads and with writes and transaction ends. Each
+            /// step of each cursor and each point read is checked against the model at that moment,
+            /// and the committed tree matches the model at the end.
+            #[test]
+            fn two_cursors_and_point_reads_match_the_model(
+                ops in prop::collection::vec(op(), 1..40),
+                start in any_level(),
+            ) {
+                let vfs = SimVfs::new();
+                let mut tree = BTree::create(&vfs, PATH, PAGE, CACHE).unwrap();
+                let mut committed: Model = BTreeMap::new();
+                let mut t = tree.begin_with(start).unwrap();
+                let mut overlay: Overlay = BTreeMap::new();
+                let mut resume_a: Option<Resume> = None;
+                let mut resume_b: Option<Resume> = None;
+                for op in ops {
+                    match op {
+                        Op::Put(k, n, g) => {
+                            let v = vec![g; n];
+                            tree.put(t, &k, &v).unwrap();
+                            overlay.insert(k, Some(v));
+                        }
+                        Op::Delete(k) => {
+                            tree.delete(t, &k).unwrap();
+                            overlay.insert(k, None);
+                        }
+                        Op::OpenA(lo, hi) => {
+                            resume_a = Some((lo.get().map(<[u8]>::to_vec), hi.get().map(<[u8]>::to_vec)));
+                        }
+                        Op::OpenB(lo, hi) => {
+                            resume_b = Some((lo.get().map(<[u8]>::to_vec), hi.get().map(<[u8]>::to_vec)));
+                        }
+                        Op::Interleave(steps) => {
+                            // Both cursors are open for the whole run and dropped before any write.
+                            let mut a = resume_a.take().map(|(from, hi)| {
+                                let c = tree
+                                    .range(t, from.as_ref().map(Vec::as_slice), hi.as_ref().map(Vec::as_slice))
+                                    .unwrap();
+                                (from, hi, c)
+                            });
+                            let mut b = resume_b.take().map(|(from, hi)| {
+                                let c = tree
+                                    .range(t, from.as_ref().map(Vec::as_slice), hi.as_ref().map(Vec::as_slice))
+                                    .unwrap();
+                                (from, hi, c)
+                            });
+                            for step in steps {
+                                match step {
+                                    Step::A => {
+                                        if let Some((from, hi, c)) = a.as_mut() {
+                                            let want = first_in(&committed, &overlay, from, hi);
+                                            let got = c.next().map(|entry| entry.unwrap());
+                                            assert_eq!(got, want);
+                                            if let Some((k, _)) = &got {
+                                                *from = Bound::Excluded(k.clone());
+                                            }
+                                        }
+                                    }
+                                    Step::B => {
+                                        if let Some((from, hi, c)) = b.as_mut() {
+                                            let want = first_in(&committed, &overlay, from, hi);
+                                            let got = c.next().map(|entry| entry.unwrap());
+                                            assert_eq!(got, want);
+                                            if let Some((k, _)) = &got {
+                                                *from = Bound::Excluded(k.clone());
+                                            }
+                                        }
+                                    }
+                                    Step::Get(k) => {
+                                        let want = match overlay.get(&k) {
+                                            Some(own) => own.clone(),
+                                            None => committed.get(&k).cloned(),
+                                        };
+                                        assert_eq!(tree.get(t, &k).unwrap(), want);
+                                    }
+                                }
+                            }
+                            resume_a = a.map(|(from, hi, _)| (from, hi));
+                            resume_b = b.map(|(from, hi, _)| (from, hi));
+                        }
+                        Op::Restart(level) => {
+                            tree.commit(t).unwrap();
+                            apply(&mut committed, std::mem::take(&mut overlay));
+                            resume_a = None;
+                            resume_b = None;
+                            t = tree.begin_with(level).unwrap();
+                        }
+                        Op::Rollback(level) => {
+                            tree.rollback(t).unwrap();
+                            overlay.clear();
+                            resume_a = None;
+                            resume_b = None;
+                            t = tree.begin_with(level).unwrap();
+                        }
+                    }
+                }
+                tree.commit(t).unwrap();
+                apply(&mut committed, overlay);
+                let want: Entries = committed.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                prop_assert_eq!(tree.entries().unwrap(), want);
+            }
+        }
     }
 
     /// One step of the single-transaction model.
