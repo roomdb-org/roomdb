@@ -63,6 +63,15 @@ pub(crate) fn after_next_log_refresh(hook: Box<dyn FnOnce()>) {
     AFTER_LOG_REFRESH.with(|h| *h.borrow_mut() = Some(hook));
 }
 
+/// The pages a read sees: the writer's current pages, or the pages as of an open snapshot. The
+/// snapshot is named by its LSN, which is also the transaction id that stands for it. Reads take
+/// the view as an argument, so two snapshots on one read-only engine never share state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum View {
+    Current,
+    Snapshot(Lsn),
+}
+
 #[derive(Debug)]
 pub(crate) struct Engine<F: VfsFile> {
     pager: Pager<F>,
@@ -220,7 +229,6 @@ impl<F: VfsFile> Engine<F> {
             reader: Some(ReadState {
                 changes: BTreeMap::new(),
                 scanned,
-                snapshot: 0,
                 snapshots: BTreeMap::new(),
             }),
         };
@@ -354,14 +362,15 @@ impl<F: VfsFile> Engine<F> {
             }
         }
         state.scanned = state.scanned.max(at);
-        if !state.snapshots.contains_key(&at) {
-            // The header as of `at` is read with `at` as the snapshot.
-            state.snapshot = at;
-            self.reload_header()?;
-            let header = self.header;
+        if !self.reader_mut()?.snapshots.contains_key(&at) {
+            // The header as of `at` is the page 0 that `at` sees.
+            let header = decode_header(&self.read_as_of(0, at)?)?;
             self.reader_mut()?
                 .snapshots
                 .insert(at, OpenSnapshot { holders: 0, header });
+            // `header()` keeps reporting the newest header loaded, as it did before snapshots
+            // took their own. Reads that need a snapshot's header use `header_at`.
+            self.header = header;
         }
         let open = self
             .reader_mut()?
@@ -369,20 +378,23 @@ impl<F: VfsFile> Engine<F> {
             .get_mut(&at)
             .ok_or(Error::NoTransaction)?;
         open.holders += 1;
-        self.use_snapshot(at)?;
         self.txns.insert(at, at);
         Ok(at)
     }
 
-    /// Points a read-only engine at the open snapshot `at`. Its pages are rebuilt as of `at`
-    /// and its header is the one loaded for it. Every read calls this first, so reads of
-    /// different snapshots on one handle never see each other's state.
-    pub(crate) fn use_snapshot(&mut self, at: Lsn) -> Result<()> {
-        let state = self.reader.as_mut().ok_or(Error::ReadOnlyDatabase)?;
-        let header = state.snapshots.get(&at).ok_or(Error::NoTransaction)?.header;
-        state.snapshot = at;
-        self.header = header;
-        Ok(())
+    /// The header a view sees: the writer's current header, or the header of an open snapshot.
+    pub(crate) fn header_at(&self, view: View) -> Result<Header> {
+        match view {
+            View::Current => Ok(self.header),
+            View::Snapshot(at) => Ok(self
+                .reader
+                .as_ref()
+                .ok_or(Error::ReadOnlyDatabase)?
+                .snapshots
+                .get(&at)
+                .ok_or(Error::NoTransaction)?
+                .header),
+        }
     }
 
     /// The header of the newest open snapshot on a read-only engine, or `None` if none is open.
@@ -408,9 +420,6 @@ impl<F: VfsFile> Engine<F> {
             return false;
         }
         state.snapshots.remove(&at);
-        if state.snapshot == at {
-            state.snapshot = 0;
-        }
         self.txns.remove(&at);
         true
     }
@@ -425,7 +434,6 @@ impl<F: VfsFile> Engine<F> {
             .into_iter()
             .map(|(at, open)| (at, open.holders))
             .collect();
-        state.snapshot = 0;
         for (at, _) in &dropped {
             self.txns.remove(at);
         }
@@ -525,21 +533,34 @@ impl<F: VfsFile> Engine<F> {
         self.write(txn, page, image)
     }
 
-    /// Reads a page, checking its checksum. A read-only engine returns the page as it
-    /// was at its snapshot.
-    pub(crate) fn read(&mut self, id: PageId) -> Result<Vec<u8>> {
-        if self.reader.is_some() {
-            return self.read_at_snapshot(id);
+    /// Reads page `id` as `view` sees it. The writer's view is its current pages. A snapshot's view
+    /// is the page as it was at the snapshot's LSN, rebuilt for a read-only engine. Fails with
+    /// `NoTransaction` for a snapshot that is not open. The current view is not available on a
+    /// read-only engine, whose pages are only ever read through snapshots.
+    pub(crate) fn read(&self, id: PageId, view: View) -> Result<Vec<u8>> {
+        match view {
+            View::Current => {
+                if self.reader.is_some() {
+                    return Err(Error::ReadOnlyDatabase);
+                }
+                self.pager.read(id)
+            }
+            View::Snapshot(at) => {
+                let state = self.reader.as_ref().ok_or(Error::ReadOnlyDatabase)?;
+                if !state.snapshots.contains_key(&at) {
+                    return Err(Error::NoTransaction);
+                }
+                self.read_as_of(id, at)
+            }
         }
-        self.pager.read(id)
     }
 
-    /// Rebuilds a page as of the snapshot. The data file's copy has some LSN, and every
+    /// Rebuilds a page as of the snapshot at `at`. The data file's copy has some LSN, and every
     /// logged change to the page after that LSN and before the snapshot is applied in
     /// order. A change is applied only if its LSN is newer than the page's, the same
     /// rule recovery uses. A copy newer than the snapshot cannot be rebuilt, because
     /// the checkpoint that wrote it was gated on this reader.
-    fn read_at_snapshot(&mut self, id: PageId) -> Result<Vec<u8>> {
+    fn read_as_of(&self, id: PageId, at: Lsn) -> Result<Vec<u8>> {
         let mut base = None;
         for _ in 0..READ_ATTEMPTS {
             if let Some(image) = self.pager.read_stable(id)? {
@@ -553,10 +574,7 @@ impl<F: VfsFile> Engine<F> {
         let mut image = base.unwrap_or_else(|| vec![0u8; self.pager.page_size()]);
         let mut repaired = !torn;
         let state = self.reader.as_ref().ok_or(Error::ReadOnlyDatabase)?;
-        let snapshot = state.snapshot;
-        if snapshot == 0 {
-            return Err(Error::NoTransaction);
-        }
+        let snapshot = at;
         let mut current = lsn_of(&image);
         if current >= snapshot {
             return Err(corrupt(format!(
@@ -899,7 +917,7 @@ impl<F: VfsFile> Engine<F> {
 
     /// Re-reads the header from page 0. Needed after an undo, which can change it.
     pub(crate) fn reload_header(&mut self) -> Result<()> {
-        self.header = decode_header(&self.read(0)?)?;
+        self.header = decode_header(&self.read(0, View::Current)?)?;
         Ok(())
     }
 
@@ -997,10 +1015,10 @@ impl<F: VfsFile> Engine<F> {
 
     /// Reads back the superseded version at an undo pointer.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn read_undo(&mut self, ptr: u64) -> Result<Vec<u8>> {
+    pub(crate) fn read_undo(&self, ptr: u64, view: View) -> Result<Vec<u8>> {
         let page = ptr / UNDO_PTR_SCALE;
         let at = (ptr % UNDO_PTR_SCALE) as usize;
-        let image = self.read(page)?;
+        let image = self.read(page, view)?;
         if image[0] != TYPE_UNDO || at < UNDO_HEADER_LEN || at + 4 > image.len() {
             return Err(corrupt(format!(
                 "undo pointer {ptr} does not name a record"

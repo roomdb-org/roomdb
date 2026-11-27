@@ -170,8 +170,11 @@ the encoded primary key, with an empty value. A unique insert point-reads the ke
 - Range reads are built: `BTree::range` returns a cursor, and a serializable scan records its
   range in the SSI tracker before its first read, so a phantom inserted into a scanned range is
   refused like a point-read dependency. Snapshot and read-committed scans record no range, and
-  reads from other processes are untracked. A scan holds the tree, so only one cursor is open per
-  tree.
+  reads from other processes are untracked. Several cursors may be open on one tree at once, and
+  point reads may run beside them: `get`, `get_chunks` and `range` take `&self`, and a cursor
+  borrows the tree shared. A write, commit, rollback or `begin` takes `&mut` and so cannot run
+  while a cursor is open (refused by the borrow checker). A read never reaps an expired writer or
+  ends a read-only pin: the next `&mut` call does that.
 - Freeing free pages in the middle of the data file. Only the run of free pages at the end of
   the file is returned, and a live page above a free page blocks the rest.
 - A reader's snapshot has no cross-process write-skew protection beyond the safe-snapshot gate.

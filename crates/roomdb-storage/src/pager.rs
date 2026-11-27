@@ -8,6 +8,7 @@
 //! always holds one checkpoint's state. Readers in other processes depend on that.
 //! A checkpoint makes the log durable before any page goes out (the WAL rule).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use roomdb_common::{Error, Result, VfsFile};
@@ -84,7 +85,9 @@ pub(crate) fn stamp(image: &mut [u8]) {
 pub(crate) struct Pager<F: VfsFile> {
     file: F,
     page_size: usize,
-    cache: BTreeMap<PageId, Frame>,
+    /// Cached pages. Behind a `RefCell` so that reads, which take `&self`, can install a page
+    /// they fetch. No borrow is held across a call back into the tree.
+    cache: RefCell<BTreeMap<PageId, Frame>>,
     capacity: usize,
     /// Records below this LSN are durable in the log.
     durable: Lsn,
@@ -95,7 +98,7 @@ impl<F: VfsFile> Pager<F> {
         Self {
             file,
             page_size,
-            cache: BTreeMap::new(),
+            cache: RefCell::new(BTreeMap::new()),
             capacity: capacity.max(2),
             durable,
         }
@@ -107,9 +110,9 @@ impl<F: VfsFile> Pager<F> {
     }
 
     /// Reads a page, checking its checksum. Fails if the page is damaged.
-    pub(crate) fn read(&mut self, id: PageId) -> Result<Vec<u8>> {
-        if let Some(frame) = self.cache.get(&id) {
-            return Ok(frame.image.clone());
+    pub(crate) fn read(&self, id: PageId) -> Result<Vec<u8>> {
+        if let Some(image) = self.cached(id) {
+            return Ok(image);
         }
         let mut image = vec![0u8; self.page_size];
         self.file
@@ -130,9 +133,9 @@ impl<F: VfsFile> Pager<F> {
     /// Reads a page without checking it. Returns the image and whether its checksum
     /// holds. Recovery uses this to find torn pages. A page past the end of the
     /// file reads as zeros and is reported invalid.
-    pub(crate) fn read_raw(&mut self, id: PageId) -> Result<(Vec<u8>, bool)> {
-        if let Some(frame) = self.cache.get(&id) {
-            return Ok((frame.image.clone(), true));
+    pub(crate) fn read_raw(&self, id: PageId) -> Result<(Vec<u8>, bool)> {
+        if let Some(image) = self.cached(id) {
+            return Ok((image, true));
         }
         let offset = id * self.page_size as u64;
         if offset + self.page_size as u64 > self.file.size()? {
@@ -144,9 +147,17 @@ impl<F: VfsFile> Pager<F> {
         Ok((image, valid))
     }
 
+    /// A copy of the cached image of page `id`, if the cache holds it.
+    fn cached(&self, id: PageId) -> Option<Vec<u8>> {
+        self.cache
+            .borrow()
+            .get(&id)
+            .map(|frame| frame.image.clone())
+    }
+
     /// Puts a page image in the cache, evicting others if the cache is over capacity.
-    pub(crate) fn install(&mut self, id: PageId, image: Vec<u8>, dirty: bool) -> Result<()> {
-        self.cache.insert(id, Frame { image, dirty });
+    pub(crate) fn install(&self, id: PageId, image: Vec<u8>, dirty: bool) -> Result<()> {
+        self.cache.borrow_mut().insert(id, Frame { image, dirty });
         self.evict(Some(id))
     }
 
@@ -159,14 +170,15 @@ impl<F: VfsFile> Pager<F> {
     pub(crate) fn flush_all(&mut self) -> Result<()> {
         let dirty: Vec<PageId> = self
             .cache
+            .borrow()
             .iter()
             .filter(|(_, f)| f.dirty)
             .map(|(&id, _)| id)
             .collect();
         for id in dirty {
-            let image = self.cache[&id].image.clone();
+            let image = self.cache.borrow()[&id].image.clone();
             self.flush_image(id, image)?;
-            if let Some(frame) = self.cache.get_mut(&id) {
+            if let Some(frame) = self.cache.borrow_mut().get_mut(&id) {
                 frame.dirty = false;
             }
         }
@@ -183,15 +195,17 @@ impl<F: VfsFile> Pager<F> {
     /// the cut must be clean: its last change is in the data file already. The caller makes the
     /// change that removes these pages durable in the log before it calls this.
     pub(crate) fn truncate(&mut self, pages: u64) -> Result<()> {
-        let gone: Vec<PageId> = self.cache.range(pages..).map(|(&id, _)| id).collect();
+        let mut cache = self.cache.borrow_mut();
+        let gone: Vec<PageId> = cache.range(pages..).map(|(&id, _)| id).collect();
         for id in gone {
-            if self.cache[&id].dirty {
+            if cache[&id].dirty {
                 return Err(corrupt(format!(
                     "page {id} is dirty past the new end of the file"
                 )));
             }
-            self.cache.remove(&id);
+            cache.remove(&id);
         }
+        drop(cache);
         self.file.set_len(pages * self.page_size as u64)?;
         self.file.sync()?;
         Ok(())
@@ -200,10 +214,10 @@ impl<F: VfsFile> Pager<F> {
     /// Drops clean pages until the cache fits. Dirty pages stay: they reach the data
     /// file only at a checkpoint, so the data file always holds one checkpoint's state,
     /// which readers rely on (no-steal).
-    fn evict(&mut self, keep: Option<PageId>) -> Result<()> {
-        while self.cache.len() > self.capacity {
-            let victim = self
-                .cache
+    fn evict(&self, keep: Option<PageId>) -> Result<()> {
+        let mut cache = self.cache.borrow_mut();
+        while cache.len() > self.capacity {
+            let victim = cache
                 .iter()
                 .find(|(id, f)| Some(**id) != keep && !f.dirty)
                 .map(|(&id, _)| id);
@@ -211,14 +225,14 @@ impl<F: VfsFile> Pager<F> {
                 // Only dirty pages are left. They wait for the next checkpoint.
                 break;
             };
-            self.cache.remove(&victim);
+            cache.remove(&victim);
         }
         Ok(())
     }
 
     /// Number of pages changed since the last checkpoint.
     pub(crate) fn dirty_count(&self) -> usize {
-        self.cache.values().filter(|f| f.dirty).count()
+        self.cache.borrow().values().filter(|f| f.dirty).count()
     }
 
     /// Cache capacity in pages.
@@ -235,7 +249,7 @@ impl<F: VfsFile> Pager<F> {
         self.page_size
     }
 
-    pub(crate) fn read_stable(&mut self, id: PageId) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn read_stable(&self, id: PageId) -> Result<Option<Vec<u8>>> {
         let (image, valid) = self.read_raw(id)?;
         if valid {
             return Ok(Some(image));

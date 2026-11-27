@@ -23,6 +23,7 @@
 //! overflow chain, not inline.
 //! both stored inline. Overflow pages are not implemented.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Bound;
@@ -32,7 +33,7 @@ use std::io;
 use roomdb_common::{Error, LockMode, Result, Vfs, VfsFile};
 
 use crate::coord::Coord;
-use crate::engine::{Engine, FROZEN, Limits, undo_page_of};
+use crate::engine::{Engine, FROZEN, Limits, View, undo_page_of};
 use crate::node::{Node, split_internal, split_leaf};
 use crate::overflow;
 use crate::pager::{PageId, check_page_size, corrupt};
@@ -71,7 +72,7 @@ pub struct BTree<V: Vfs> {
     /// The same gate for the purge run inside a write, which cannot reclaim the keys that write holds.
     put_purge_gate: u64,
     /// Read-write dependencies between in-process transactions, for serializability.
-    ssi: Ssi,
+    ssi: RefCell<Ssi>,
     /// Isolation level of each open read-write transaction that is not serializable. A
     /// transaction missing from this map is serializable.
     levels: BTreeMap<TxnId, Isolation>,
@@ -156,6 +157,8 @@ pub(crate) enum ReadPoint {
     BeforeRead,
     /// After the read, before the pin check that follows it.
     AfterRead,
+    /// After the checks that precede a key-range step, before its search reads any page.
+    BeforeSeek,
 }
 
 /// A hook armed for one read point, to run once.
@@ -219,7 +222,8 @@ enum Located {
 /// for an overflow value. `checked` validates the whole chain before the first chunk is passed on.
 /// Returns whether there is a value.
 fn deliver<F: VfsFile>(
-    eng: &mut Engine<F>,
+    eng: &Engine<F>,
+    view: View,
     located: Option<Located>,
     checked: bool,
     visit: &mut dyn FnMut(&[u8]) -> Result<()>,
@@ -232,9 +236,9 @@ fn deliver<F: VfsFile>(
         }
         Some(Located::Chain(first)) => {
             if checked {
-                overflow::visit_checked_chain(eng, first, visit)?;
+                overflow::visit_checked_chain(eng, view, first, visit)?;
             } else {
-                overflow::visit_chain(eng, first, visit)?;
+                overflow::visit_chain(eng, view, first, visit)?;
             }
             Ok(true)
         }
@@ -351,7 +355,7 @@ impl<V: Vfs> BTree<V> {
             purging: false,
             purge_gate: 0,
             put_purge_gate: 0,
-            ssi: Ssi::default(),
+            ssi: RefCell::new(Ssi::default()),
             levels: BTreeMap::new(),
             coord,
             writers: BTreeSet::new(),
@@ -433,7 +437,7 @@ impl<V: Vfs> BTree<V> {
         let txn = self.eng.begin()?;
         self.writers.insert(txn);
         self.started.insert(txn, self.coord.now());
-        self.ssi.begin(txn);
+        self.ssi.get_mut().begin(txn);
         if level != Isolation::Serializable {
             self.levels.insert(txn, level);
         }
@@ -463,7 +467,7 @@ impl<V: Vfs> BTree<V> {
     /// Transactions the dependency tracker still holds. Tests check that it is pruned.
     #[cfg(test)]
     pub(crate) fn ssi_tracked(&self) -> usize {
-        self.ssi.tracked_len()
+        self.ssi.borrow().tracked_len()
     }
 
     /// Log position the next record takes. Tests compare it with the bytes copied.
@@ -493,7 +497,7 @@ impl<V: Vfs> BTree<V> {
         self.expire_transactions()?;
         let txn = self.eng.begin()?;
         self.started.insert(txn, self.coord.now());
-        self.ssi.begin(txn);
+        self.ssi.get_mut().begin(txn);
         self.read_only.insert(txn);
         self.publish_snapshots();
         Ok(txn)
@@ -513,12 +517,12 @@ impl<V: Vfs> BTree<V> {
         // only a serializable transaction can be a pivot: non-serializable ones never gain an
         // outgoing dependency (see `ssi`).
         let serializable = self.isolation_of(txn) == Isolation::Serializable;
-        if let Some(reason) = self.ssi.doom_reason(txn) {
+        if let Some(reason) = self.ssi.get_mut().doom_reason(txn) {
             self.started.remove(&txn);
             self.rollback_writer(txn)?;
             return Err(doom_failure(txn, reason));
         }
-        if serializable && self.ssi.is_pivot(txn) {
+        if serializable && self.ssi.get_mut().is_pivot(txn) {
             self.started.remove(&txn);
             self.rollback_writer(txn)?;
             return Err(serialization_failure(txn));
@@ -528,7 +532,7 @@ impl<V: Vfs> BTree<V> {
         self.writers.remove(&txn);
         self.levels.remove(&txn);
         if let Some(lsn) = self.eng.commit_lsn(txn) {
-            self.ssi.committed(txn, lsn);
+            self.ssi.get_mut().committed(txn, lsn);
         }
         self.read_only.remove(&txn);
         self.release(txn);
@@ -556,7 +560,7 @@ impl<V: Vfs> BTree<V> {
         self.writers.remove(&txn);
         self.levels.remove(&txn);
         self.eng.reload_header()?;
-        self.ssi.forget(txn);
+        self.ssi.get_mut().forget(txn);
         self.read_only.remove(&txn);
         self.release(txn);
         self.end_operation()
@@ -592,6 +596,41 @@ impl<V: Vfs> BTree<V> {
             Err(Error::TransactionTooOld)
         } else {
             Ok(())
+        }
+    }
+
+    /// Fails with `TransactionTooOld` if `txn` has expired, or is past the age limit. It ends no
+    /// other transaction: that happens on the next `&mut` call, as `check_alive` does.
+    fn check_alive_now(&self, txn: TxnId) -> Result<()> {
+        let stale = self.started.get(&txn).is_some_and(|&begun| {
+            self.coord.now().saturating_sub(begun) > self.eng.max_transaction_age()
+        });
+        if stale || self.expired.contains(&txn) {
+            Err(Error::TransactionTooOld)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The view a read of `txn` uses: the snapshot that `txn` names on a read-only handle, and the
+    /// writer's current pages otherwise.
+    fn view_of(&self, txn: TxnId) -> View {
+        if self.is_read_only() {
+            View::Snapshot(txn)
+        } else {
+            View::Current
+        }
+    }
+
+    /// Ends the snapshots of a read-only handle whose shared pin the writer expired. Reads report
+    /// an expiry without recording it, so the handle's bookkeeping is brought up to date here,
+    /// before the next call that changes the handle's snapshots.
+    fn sync_pin(&mut self) {
+        if self
+            .published
+            .is_some_and(|held| !self.coord.pin_valid(held))
+        {
+            self.expire_pins();
         }
     }
 
@@ -697,6 +736,7 @@ impl<V: Vfs> BTree<V> {
     /// Ends one holder of a snapshot on a read-only handle. Committing an expired snapshot
     /// reports that it expired. Rolling it back is quiet.
     fn end_reader_snapshot(&mut self, txn: TxnId, commit: bool) -> Result<()> {
+        self.sync_pin();
         if let Some(holders) = self.expired_snapshots.get_mut(&txn) {
             *holders -= 1;
             if *holders == 0 {
@@ -816,7 +856,7 @@ impl<V: Vfs> BTree<V> {
             return Ok(header.undo_pages);
         }
         let txn = self.begin_reader_snapshot()?;
-        let pages = self.eng.header().undo_pages;
+        let pages = self.eng.header_at(View::Snapshot(txn))?.undo_pages;
         self.end_reader_snapshot(txn, false)?;
         Ok(pages)
     }
@@ -830,7 +870,7 @@ impl<V: Vfs> BTree<V> {
     /// Publishes this process's oldest live snapshot to the coordination file, or
     /// clears its slot when none is open.
     fn publish_snapshots(&self) {
-        match self.ssi.oldest_active() {
+        match self.ssi.borrow().oldest_active() {
             Some(oldest) => self.coord.publish_snapshot(oldest),
             None => self.coord.clear_snapshot(),
         }
@@ -908,7 +948,7 @@ impl<V: Vfs> BTree<V> {
     /// Returns the value stored under `key`, if any, as `txn` sees it. Takes no lock. The level
     /// decides the version: the snapshot for serializable and snapshot transactions, and the
     /// newest committed version for read committed. The transaction's own writes are always seen.
-    pub fn get(&mut self, txn: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn get(&self, txn: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut out = Vec::new();
         let found = self.visit_value(txn, key, false, &mut |chunk: &[u8]| -> Result<()> {
             out.extend_from_slice(chunk);
@@ -923,10 +963,10 @@ impl<V: Vfs> BTree<V> {
     ///
     /// The whole chain is checked before the first chunk is passed on, so a corrupt chain fails
     /// with an error and `visit` is not called for it. If `visit` returns an error, the stream stops
-    /// and that error is returned. `visit` runs while this tree is borrowed, so it cannot call back
-    /// into the same tree.
+    /// and that error is returned. `visit` runs with no borrow of the tree's state held, so it may
+    /// read the same tree again (`get`, `range`). It cannot write, because writes need `&mut`.
     pub fn get_chunks(
-        &mut self,
+        &self,
         txn: TxnId,
         key: &[u8],
         mut visit: impl FnMut(&[u8]) -> Result<()>,
@@ -939,11 +979,44 @@ impl<V: Vfs> BTree<V> {
     /// those of point reads. A key with no visible value, or whose visible version is a tombstone, is
     /// skipped. An inverted range yields nothing.
     ///
-    /// The cursor borrows this tree mutably until it is dropped, so no write, commit or rollback can
-    /// run while it is open. On a read-only handle each step checks the snapshot pin, and a scan
-    /// whose snapshot the writer expired fails with [`Error::SnapshotTooOld`].
+    /// The cursor borrows this tree shared until it is dropped. Writes, commits, rollbacks and
+    /// `begin` take `&mut self`, so the borrow checker refuses them while a cursor is open. Other
+    /// cursors and point reads may run beside it. On a read-only handle each step checks the
+    /// snapshot pin, and a scan whose snapshot the writer expired fails with [`Error::SnapshotTooOld`].
+    ///
+    /// A write cannot run while a cursor is open. The program below is refused by the borrow
+    /// checker, with error E0502 (the tree is borrowed shared by the cursor, which is used after
+    /// the write):
+    ///
+    /// ```compile_fail,E0502
+    /// use std::ops::Bound;
+    /// use roomdb_storage::BTree;
+    /// let vfs = roomdb_sim::SimVfs::new();
+    /// let mut tree = BTree::create(&vfs, "db", 4096, 8).unwrap();
+    /// let t = tree.begin().unwrap();
+    /// let cursor = tree.range(t, Bound::Unbounded, Bound::Unbounded).unwrap();
+    /// tree.put(t, b"k", b"v").unwrap();
+    /// drop(cursor);
+    /// ```
+    ///
+    /// The same program compiles once the cursor is dropped before the write. While a cursor is
+    /// open, a point read and a second cursor are allowed:
+    ///
+    /// ```
+    /// use std::ops::Bound;
+    /// use roomdb_storage::BTree;
+    /// let vfs = roomdb_sim::SimVfs::new();
+    /// let mut tree = BTree::create(&vfs, "db", 4096, 8).unwrap();
+    /// let t = tree.begin().unwrap();
+    /// let cursor = tree.range(t, Bound::Unbounded, Bound::Unbounded).unwrap();
+    /// assert_eq!(tree.get(t, b"k").unwrap(), None);
+    /// let second = tree.range(t, Bound::Unbounded, Bound::Unbounded).unwrap();
+    /// drop((cursor, second));
+    /// tree.put(t, b"k", b"v").unwrap();
+    /// tree.commit(t).unwrap();
+    /// ```
     pub fn range(
-        &mut self,
+        &self,
         txn: TxnId,
         lo: Bound<&[u8]>,
         hi: Bound<&[u8]>,
@@ -953,7 +1026,7 @@ impl<V: Vfs> BTree<V> {
         // the range (a phantom) creates the same dependency a point read would. Read-only handles
         // track nothing. Other levels record no range.
         if !self.is_read_only() && self.isolation_of(txn) == Isolation::Serializable {
-            self.ssi.read_range(txn, lo, hi);
+            self.ssi.borrow_mut().read_range(txn, lo, hi);
         }
         Ok(RangeCursor::new(
             self,
@@ -967,21 +1040,23 @@ impl<V: Vfs> BTree<V> {
     /// `None`. The key may have no value visible to `txn`: the caller reads it with [`BTree::get`]
     /// and skips it if so. On a read-only handle the snapshot is used, and the pin is checked after
     /// the search, so a search the writer's expiry overtook is never returned.
-    pub(crate) fn seek_key(&mut self, txn: TxnId, lo: Bound<&[u8]>) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn seek_key(&self, txn: TxnId, lo: Bound<&[u8]>) -> Result<Option<Vec<u8>>> {
         self.check_scan(txn)?;
-        if !self.is_read_only() {
-            return self.seek_from_root(lo);
+        #[cfg(test)]
+        run_read_hook(ReadPoint::BeforeSeek);
+        let found = self.seek_from_root(lo, self.view_of(txn));
+        // The pin is checked after the search whatever it found. A search that the writer's expiry
+        // overtook can fail with a corruption error, and that must be reported as an expiry.
+        if self.is_read_only() {
+            self.check_pin()?;
         }
-        self.eng.use_snapshot(txn)?;
-        let found = self.seek_from_root(lo)?;
-        self.check_pin()?;
-        Ok(found)
+        found
     }
 
     /// The checks a read in `txn` makes before it reads, as in `visit_value`. On a read-only handle
     /// the snapshot must be open and its pin must hold. On a writable handle the transaction must be
     /// live and not doomed.
-    fn check_scan(&mut self, txn: TxnId) -> Result<()> {
+    fn check_scan(&self, txn: TxnId) -> Result<()> {
         if self.is_read_only() {
             if self.expired_snapshots.contains_key(&txn) {
                 return Err(Error::SnapshotTooOld);
@@ -991,33 +1066,30 @@ impl<V: Vfs> BTree<V> {
             }
             return self.check_pin();
         }
-        self.check_alive(txn)?;
+        self.check_alive_now(txn)?;
         self.eng.last_of(txn)?;
         self.check_not_doomed(txn)
     }
 
     /// Fails with `SnapshotTooOld` unless this read-only handle's shared pin still holds. A pin the
-    /// writer has expired ends the snapshots it covers.
-    fn check_pin(&mut self) -> Result<()> {
-        let Some(held) = self.published else {
-            return Err(Error::SnapshotTooOld);
-        };
-        if self.coord.pin_valid(held) {
-            return Ok(());
+    /// writer has expired fails the read. The snapshots are ended by the next `&mut` call (see
+    /// `sync_pin`), so a read never changes the handle's bookkeeping.
+    fn check_pin(&self) -> Result<()> {
+        match self.published {
+            Some(held) if self.coord.pin_valid(held) => Ok(()),
+            _ => Err(Error::SnapshotTooOld),
         }
-        self.expire_pins();
-        Err(Error::SnapshotTooOld)
     }
 
-    fn seek_from_root(&mut self, lo: Bound<&[u8]>) -> Result<Option<Vec<u8>>> {
-        let root = self.eng.header().root;
-        self.seek_from(root, lo)
+    fn seek_from_root(&self, lo: Bound<&[u8]>, view: View) -> Result<Option<Vec<u8>>> {
+        let root = self.eng.header_at(view)?.root;
+        self.seek_from(root, lo, view)
     }
 
     /// The first key above `lo` in the subtree at `id`, or `None`. Separator `i` is the smallest key
     /// of child `i + 1`, so the children before the one `lo` falls in hold no key above `lo`.
-    fn seek_from(&mut self, id: PageId, lo: Bound<&[u8]>) -> Result<Option<Vec<u8>>> {
-        match self.load(id)? {
+    fn seek_from(&self, id: PageId, lo: Bound<&[u8]>, view: View) -> Result<Option<Vec<u8>>> {
+        match self.load(id, view)? {
             Node::Leaf { keys, .. } => {
                 let first = keys.partition_point(|k| below_lower(k.as_slice(), lo));
                 Ok(keys.into_iter().nth(first))
@@ -1030,7 +1102,7 @@ impl<V: Vfs> BTree<V> {
                     }
                 };
                 for &child in &children[start..] {
-                    if let Some(key) = self.seek_from(child, lo)? {
+                    if let Some(key) = self.seek_from(child, lo, view)? {
                         return Ok(Some(key));
                     }
                 }
@@ -1042,7 +1114,7 @@ impl<V: Vfs> BTree<V> {
     /// Passes the value of `key` that `txn` sees to `visit`, chunk by chunk. Returns whether there is
     /// a value. `checked` validates an overflow chain before its first chunk is passed on.
     fn visit_value(
-        &mut self,
+        &self,
         txn: TxnId,
         key: &[u8],
         checked: bool,
@@ -1058,17 +1130,17 @@ impl<V: Vfs> BTree<V> {
             // A read-only handle has no transactions of its own, only snapshots.
             return Err(Error::NoTransaction);
         }
-        self.check_alive(txn)?;
+        self.check_alive_now(txn)?;
         if self.read_only.contains(&txn) {
             return self.read_snapshot(txn, key, checked, visit);
         }
         // Reads take no lock. The level decides which version is visible.
         self.check_not_doomed(txn)?;
         let located = match self.isolation_of(txn) {
-            Isolation::Serializable => self.snapshot_locate(txn, key)?,
-            level => self.locate_at(txn, key, level)?.0,
+            Isolation::Serializable => self.snapshot_locate(txn, View::Current, key)?,
+            level => self.locate_at(txn, View::Current, key, level)?.0,
         };
-        deliver(&mut self.eng, located, checked, visit)
+        deliver(&self.eng, View::Current, located, checked, visit)
     }
 
     /// Passes the value of `key` in a snapshot to `visit`. On a read-only handle the shared pin must
@@ -1076,7 +1148,7 @@ impl<V: Vfs> BTree<V> {
     /// every snapshot of the handle ends and the read fails, so a page the checkpoint overwrote is
     /// never returned.
     fn read_snapshot(
-        &mut self,
+        &self,
         txn: TxnId,
         key: &[u8],
         checked: bool,
@@ -1084,22 +1156,21 @@ impl<V: Vfs> BTree<V> {
     ) -> Result<bool> {
         if !self.is_read_only() {
             self.check_not_doomed(txn)?;
-            let located = self.snapshot_locate(txn, key)?;
-            return deliver(&mut self.eng, located, checked, visit);
+            let located = self.snapshot_locate(txn, View::Current, key)?;
+            return deliver(&self.eng, View::Current, located, checked, visit);
         }
         let Some(held) = self.published else {
             return Err(Error::SnapshotTooOld);
         };
         if !self.coord.pin_valid(held) {
-            self.expire_pins();
             return Err(Error::SnapshotTooOld);
         }
         #[cfg(test)]
         run_read_hook(ReadPoint::BeforeRead);
-        // Each snapshot's pages and header are rebuilt for its own LSN, so the engine is
-        // pointed at this one before it reads.
-        self.eng.use_snapshot(txn)?;
-        let located = self.snapshot_locate(txn, key);
+        // Every page is rebuilt as of this snapshot's own LSN, which the view names, so no other
+        // snapshot open on this handle is consulted.
+        let view = View::Snapshot(txn);
+        let located = self.snapshot_locate(txn, view, key);
         let mut expired = false;
         let result = match located {
             Err(e) => Err(e),
@@ -1113,13 +1184,12 @@ impl<V: Vfs> BTree<V> {
                     }
                     visit(chunk)
                 };
-                deliver(&mut self.eng, located, checked, &mut gated)
+                deliver(&self.eng, view, located, checked, &mut gated)
             }
         };
         #[cfg(test)]
         run_read_hook(ReadPoint::AfterRead);
         if expired || !self.coord.pin_valid(held) {
-            self.expire_pins();
             return Err(Error::SnapshotTooOld);
         }
         result
@@ -1127,15 +1197,16 @@ impl<V: Vfs> BTree<V> {
 
     /// Locates the version of `key` that a serializable transaction reads. The read is recorded as a
     /// dependency, and it is refused if the dependency makes a pivot. See [`Isolation::Serializable`].
-    fn snapshot_locate(&mut self, reader: TxnId, key: &[u8]) -> Result<Option<Located>> {
+    fn snapshot_locate(&self, reader: TxnId, view: View, key: &[u8]) -> Result<Option<Located>> {
         self.eng.last_of(reader)?;
-        self.ssi.read(reader, key);
+        self.ssi.borrow_mut().read(reader, key);
         // Versions the reader cannot see were written after it began: they are the
         // dependencies its read creates.
-        let (located, skipped) = self.locate_at(reader, key, Isolation::Serializable)?;
-        let pivots = self.ssi.overwritten(reader, &skipped);
-        if self.ssi.resolve(reader, &pivots) {
-            self.ssi.doom(reader, Doom::Pivot);
+        let (located, skipped) = self.locate_at(reader, view, key, Isolation::Serializable)?;
+        let pivots = self.ssi.borrow_mut().overwritten(reader, &skipped);
+        let refused = self.ssi.borrow_mut().resolve(reader, &pivots);
+        if refused {
+            self.ssi.borrow_mut().doom(reader, Doom::Pivot);
             return Err(serialization_failure(reader));
         }
         Ok(located)
@@ -1146,15 +1217,16 @@ impl<V: Vfs> BTree<V> {
     /// result is where its value is: inline, or the first page of its overflow chain. A tombstone,
     /// or no version at all, gives `None`.
     fn locate_at(
-        &mut self,
+        &self,
         reader: TxnId,
+        view: View,
         key: &[u8],
         level: Isolation,
     ) -> Result<(Option<Located>, Vec<TxnId>)> {
         self.eng.last_of(reader)?;
         let mut skipped = Vec::new();
         let mut located = None;
-        if let Some(mut stored) = self.stored_of(key)? {
+        if let Some(mut stored) = self.stored_of(key, view)? {
             loop {
                 let (header, payload) = tuple::decode(&stored)?;
                 if self.is_visible(reader, header.writer, level) {
@@ -1171,18 +1243,18 @@ impl<V: Vfs> BTree<V> {
                 if header.undo == 0 {
                     break;
                 }
-                stored = self.eng.read_undo(header.undo)?;
+                stored = self.eng.read_undo(header.undo, view)?;
             }
         }
         Ok((located, skipped))
     }
 
     /// The value a version holds: its payload when inline, or the contents of its overflow chain.
-    fn payload_of(&mut self, header: &TupleHeader, payload: &[u8]) -> Result<Vec<u8>> {
+    fn payload_of(&self, header: &TupleHeader, payload: &[u8], view: View) -> Result<Vec<u8>> {
         if header.overflow == 0 {
             Ok(payload.to_vec())
         } else {
-            overflow::read_chain(&mut self.eng, header.overflow)
+            overflow::read_chain(&self.eng, view, header.overflow)
         }
     }
 
@@ -1201,7 +1273,7 @@ impl<V: Vfs> BTree<V> {
     /// Fails if the transaction was doomed. It must roll back. Doom comes from the serializability
     /// check, and from the first-committer check at the snapshot level.
     fn check_not_doomed(&self, txn: TxnId) -> Result<()> {
-        match self.ssi.doom_reason(txn) {
+        match self.ssi.borrow().doom_reason(txn) {
             Some(reason) => Err(doom_failure(txn, reason)),
             None => Ok(()),
         }
@@ -1214,12 +1286,12 @@ impl<V: Vfs> BTree<V> {
         if self.isolation_of(txn) == Isolation::ReadCommitted {
             return Ok(());
         }
-        let Some(stored) = self.stored_of(key)? else {
+        let Some(stored) = self.stored_of(key, View::Current)? else {
             return Ok(());
         };
         let (header, _) = tuple::decode(&stored)?;
         if header.writer != txn && !self.eng.visible_to(txn, header.writer) {
-            self.ssi.doom(txn, Doom::FirstCommitter);
+            self.ssi.get_mut().doom(txn, Doom::FirstCommitter);
             return Err(Error::Conflict(format!(
                 "transaction {txn}: the key changed after it began"
             )));
@@ -1233,9 +1305,9 @@ impl<V: Vfs> BTree<V> {
         if self.isolation_of(txn) != Isolation::Serializable {
             return Ok(());
         }
-        let pivots = self.ssi.wrote(txn, key);
-        if self.ssi.resolve(txn, &pivots) {
-            self.ssi.doom(txn, Doom::Pivot);
+        let pivots = self.ssi.get_mut().wrote(txn, key);
+        if self.ssi.get_mut().resolve(txn, &pivots) {
+            self.ssi.get_mut().doom(txn, Doom::Pivot);
             return Err(serialization_failure(txn));
         }
         Ok(())
@@ -1263,7 +1335,7 @@ impl<V: Vfs> BTree<V> {
         self.check_not_doomed(txn)?;
         self.lock(txn, key)?;
         self.check_first_committer(txn, key)?;
-        let old = self.stored_of(key)?;
+        let old = self.stored_of(key, View::Current)?;
         let start = self.eng.last_of(txn)?;
         if let Err(e) = self.write_version(txn, key, value, false, &old) {
             self.undo_to(txn, start)?;
@@ -1287,11 +1359,11 @@ impl<V: Vfs> BTree<V> {
         }
         self.check_not_doomed(txn)?;
         if self.isolation_of(txn) == Isolation::Serializable {
-            self.ssi.read(txn, key);
+            self.ssi.get_mut().read(txn, key);
         }
         self.lock(txn, key)?;
         self.check_first_committer(txn, key)?;
-        let old = self.stored_of(key)?;
+        let old = self.stored_of(key, View::Current)?;
         match &old {
             None => return Ok(false),
             Some(stored) if tuple::decode(stored)?.0.tombstone => return Ok(false),
@@ -1391,7 +1463,11 @@ impl<V: Vfs> BTree<V> {
         for (_, stored) in self.raw_entries()? {
             for (_, header, _) in self.version_locations(&stored)? {
                 if header.overflow != 0 {
-                    chains.extend(overflow::chain_pages(&mut self.eng, header.overflow)?);
+                    chains.extend(overflow::chain_pages(
+                        &self.eng,
+                        View::Current,
+                        header.overflow,
+                    )?);
                 }
             }
         }
@@ -1426,7 +1502,7 @@ impl<V: Vfs> BTree<V> {
     /// The transaction that last wrote `key`, including a tombstone. Reads the header only.
     #[cfg(test)]
     pub(crate) fn writer_of(&mut self, key: &[u8]) -> Result<Option<TxnId>> {
-        Ok(match self.stored_of(key)? {
+        Ok(match self.stored_of(key, View::Current)? {
             Some(stored) => Some(tuple::decode(&stored)?.0.writer),
             None => None,
         })
@@ -1437,16 +1513,16 @@ impl<V: Vfs> BTree<V> {
     #[cfg(test)]
     pub(crate) fn version_chain(&mut self, key: &[u8]) -> Result<Vec<(TupleHeader, Vec<u8>)>> {
         let mut out = Vec::new();
-        let Some(mut stored) = self.stored_of(key)? else {
+        let Some(mut stored) = self.stored_of(key, View::Current)? else {
             return Ok(out);
         };
         loop {
             let (header, payload) = tuple::decode(&stored)?;
-            out.push((header, self.payload_of(&header, payload)?));
+            out.push((header, self.payload_of(&header, payload, View::Current)?));
             if header.undo == 0 {
                 return Ok(out);
             }
-            stored = self.eng.read_undo(header.undo)?;
+            stored = self.eng.read_undo(header.undo, View::Current)?;
         }
     }
 
@@ -1479,7 +1555,7 @@ impl<V: Vfs> BTree<V> {
         // read-committed transactions, which never need a version older than the newest
         // committed one. Keeping extra versions for them is conservative, not a correctness
         // issue: a key they could read is either locked (and skipped below) or has a committed head.
-        let readers: Vec<TxnId> = self.ssi.active();
+        let readers: Vec<TxnId> = self.ssi.get_mut().active();
         let horizon = self.coord.purge_horizon()?;
         let mut stats = PurgeStats::default();
         let txn = self.eng.begin()?;
@@ -1605,7 +1681,7 @@ impl<V: Vfs> BTree<V> {
                 return Ok(out);
             }
             loc = Loc::Undo(header.undo);
-            bytes = self.eng.read_undo(header.undo)?;
+            bytes = self.eng.read_undo(header.undo, View::Current)?;
         }
     }
 
@@ -1626,7 +1702,7 @@ impl<V: Vfs> BTree<V> {
     }
 
     fn collect_raw(&mut self, id: PageId, out: &mut Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
-        match self.load(id)? {
+        match self.load(id, View::Current)? {
             Node::Leaf { keys, values } => out.extend(keys.into_iter().zip(values)),
             Node::Internal { children, .. } => {
                 for child in children {
@@ -1713,7 +1789,7 @@ impl<V: Vfs> BTree<V> {
     /// Runs the inverse of a key operation. `old` is the stored version the operation
     /// replaced, restored exactly; `None` means the key had no entry, so it is removed.
     fn apply_inverse(&mut self, txn: TxnId, key: &[u8], old: Option<Vec<u8>>) -> Result<()> {
-        let current = self.stored_of(key)?;
+        let current = self.stored_of(key, View::Current)?;
         let restored = match &old {
             Some(stored) => tuple::decode(stored)?.0.overflow,
             None => 0,
@@ -1763,10 +1839,10 @@ impl<V: Vfs> BTree<V> {
     }
 
     /// The stored entry (header and payload) for `key`, if the tree has one.
-    fn stored_of(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut id = self.eng.header().root;
+    fn stored_of(&self, key: &[u8], view: View) -> Result<Option<Vec<u8>>> {
+        let mut id = self.eng.header_at(view)?.root;
         loop {
-            match self.load(id)? {
+            match self.load(id, view)? {
                 Node::Leaf { keys, values } => {
                     return Ok(keys
                         .binary_search_by(|k| k.as_slice().cmp(key))
@@ -1818,8 +1894,8 @@ impl<V: Vfs> BTree<V> {
         Ok(true)
     }
 
-    fn load(&mut self, id: PageId) -> Result<Node> {
-        Node::decode(&self.eng.read(id)?)
+    fn load(&self, id: PageId, view: View) -> Result<Node> {
+        Node::decode(&self.eng.read(id, view)?)
     }
 
     fn insert_at(
@@ -1829,7 +1905,7 @@ impl<V: Vfs> BTree<V> {
         key: &[u8],
         value: &[u8],
     ) -> Result<Option<Split>> {
-        match self.load(id)? {
+        match self.load(id, View::Current)? {
             Node::Leaf {
                 mut keys,
                 mut values,
@@ -1932,7 +2008,7 @@ impl<V: Vfs> BTree<V> {
     }
 
     fn delete_at(&mut self, txn: TxnId, id: PageId, key: &[u8]) -> Result<Removal> {
-        match self.load(id)? {
+        match self.load(id, View::Current)? {
             Node::Leaf {
                 mut keys,
                 mut values,
@@ -2001,7 +2077,7 @@ impl<V: Vfs> BTree<V> {
     fn collapse_root(&mut self, txn: TxnId) -> Result<()> {
         loop {
             let root = self.eng.header().root;
-            match self.load(root)? {
+            match self.load(root, View::Current)? {
                 Node::Internal { children, .. } if children.len() == 1 => {
                     self.eng.free(txn, root)?;
                     self.eng.set_root(txn, children[0])?;
@@ -2012,12 +2088,12 @@ impl<V: Vfs> BTree<V> {
     }
 
     fn collect(&mut self, id: PageId, out: &mut Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
-        match self.load(id)? {
+        match self.load(id, View::Current)? {
             Node::Leaf { keys, values } => {
                 for (key, stored) in keys.into_iter().zip(values) {
                     let (header, payload) = tuple::decode(&stored)?;
                     if !header.tombstone {
-                        out.push((key, self.payload_of(&header, payload)?));
+                        out.push((key, self.payload_of(&header, payload, View::Current)?));
                     }
                 }
             }
@@ -2048,7 +2124,7 @@ impl<V: Vfs> BTree<V> {
         }
         let within =
             |k: &[u8]| lo.as_deref().is_none_or(|l| k >= l) && hi.as_deref().is_none_or(|h| k < h);
-        match self.load(id)? {
+        match self.load(id, View::Current)? {
             Node::Leaf { keys, values } => {
                 for stored in &values {
                     tuple::decode(stored)?;
