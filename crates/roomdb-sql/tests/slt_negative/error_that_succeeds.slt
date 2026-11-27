@@ -1,0 +1,7 @@
+# Deliberately wrong: the second insert succeeds, so the statement expected to fail does not fail.
+
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY)
+
+statement error (23505)
+INSERT INTO t VALUES (1)

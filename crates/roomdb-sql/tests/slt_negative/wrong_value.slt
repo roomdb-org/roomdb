@@ -1,0 +1,12 @@
+# Deliberately wrong: the REAL 2.5 renders as 2.500, not 2.250. The runner must report this query.
+
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY, v REAL)
+
+statement ok
+INSERT INTO t VALUES (1, 2.5)
+
+query IR
+SELECT id, v FROM t
+----
+1 2.250

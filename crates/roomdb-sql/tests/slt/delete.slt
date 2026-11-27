@@ -1,0 +1,32 @@
+# DELETE: the row counts it reports, a NULL condition that keeps its row, and an unknown table.
+
+statement ok
+CREATE TABLE log (id INTEGER PRIMARY KEY, level INTEGER, msg TEXT)
+
+statement count 5
+INSERT INTO log VALUES (1, 1, 'start'), (2, 0, 'quiet'), (3, 2, 'warn'), (4, 0, 'quiet'), (5, NULL, 'unknown')
+
+statement count 0
+DELETE FROM log WHERE id > 100
+
+statement count 2
+DELETE FROM log WHERE level = 0
+
+statement count 1
+DELETE FROM log WHERE level IS NULL
+
+query IIT
+SELECT id, level, msg FROM log ORDER BY id
+----
+1 1 start
+3 2 warn
+
+statement error (42P01)
+DELETE FROM nosuch WHERE id = 1
+
+statement count 2
+DELETE FROM log
+
+query I
+SELECT id FROM log
+----

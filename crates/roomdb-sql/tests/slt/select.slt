@@ -1,0 +1,72 @@
+# SELECT with WHERE, ORDER BY and LIMIT, column lists and aliases, empty TEXT, and the errors a
+# SELECT raises.
+
+statement ok
+CREATE TABLE scores (id INTEGER PRIMARY KEY, player TEXT NOT NULL, score INTEGER, team TEXT)
+
+statement count 5
+INSERT INTO scores VALUES (1, 'ada', 12, 'red'), (2, 'bo', 7, ''), (3, 'cy', 30, 'blue'), (4, 'di', 12, 'blue'), (5, 'ed', 3, 'red')
+
+query T
+SELECT player FROM scores WHERE score > 10 ORDER BY player
+----
+ada
+cy
+di
+
+query T
+SELECT player FROM scores WHERE score > 10 ORDER BY score DESC, player
+----
+cy
+ada
+di
+
+query IT
+SELECT id, player FROM scores ORDER BY score, id LIMIT 2
+----
+5 ed
+2 bo
+
+query T
+SELECT player FROM scores ORDER BY id LIMIT 0
+----
+
+query TI
+SELECT player AS name, score * 2 AS doubled FROM scores WHERE id = 3
+----
+cy 60
+
+query ITIT
+SELECT * FROM scores WHERE id = 2
+----
+2 bo 7 (empty)
+
+query TT
+SELECT player, team FROM scores WHERE team = ''
+----
+bo (empty)
+
+query T
+SELECT player FROM scores WHERE team = 'blue' AND NOT score = 30
+----
+di
+
+query T
+SELECT player FROM scores WHERE team = 'red' OR score >= 30 ORDER BY id
+----
+ada
+cy
+ed
+
+query I
+SELECT id FROM scores WHERE score > 100
+----
+
+query error (42703)
+SELECT missing FROM scores
+
+query error (42804)
+SELECT id FROM scores WHERE score
+
+query error (2201W)
+SELECT id FROM scores LIMIT -1
