@@ -2978,7 +2978,7 @@ pub(crate) mod power {
     //! in `btree_tests.rs`: a key is locked by one open transaction, a write to a key another transaction
     //! holds is refused and changes nothing, and a refusal for any other reason dooms the transaction.
 
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fmt::Debug;
 
     use roomdb_common::{Error, Rng};
@@ -3574,9 +3574,60 @@ pub(crate) mod power {
             (fired, probed)
         }
 
-        /// Sweeps every position of the checkpoint for `workload`. Returns the number of failure
-        /// positions, and the number of pre-recovery snapshots that were read.
-        fn sweep(workload: Workload) -> (u64, u64) {
+        /// The message of a panic payload.
+        fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+            if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else {
+                "a panic with no message".to_string()
+            }
+        }
+
+        /// Runs `run` at every position `0..=last`, under each crash mode and both shared-memory
+        /// outcomes. `run` returns whether the fault fired and whether a pre-recovery snapshot was read.
+        /// A run that panics is recorded as a failure, and the grid goes on, so every failing run is
+        /// reported and not only the first. Returns one line per failure, naming its position, crash
+        /// mode and shared-memory outcome, the positions where a run that finished saw the fault fire,
+        /// and the number of pre-recovery snapshots read.
+        fn run_grid(
+            last: u64,
+            modes: &[CrashMode],
+            mut run: impl FnMut(u64, CrashMode, bool) -> (bool, bool),
+        ) -> (Vec<String>, BTreeSet<u64>, u64) {
+            let mut failures = Vec::new();
+            let mut fired = BTreeSet::new();
+            let mut probed = 0u64;
+            for k in 0..=last {
+                for keep_shm in [false, true] {
+                    for &mode in modes {
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                run(k, mode, keep_shm)
+                            }));
+                        match outcome {
+                            Ok((f, p)) => {
+                                if f {
+                                    fired.insert(k);
+                                }
+                                probed += u64::from(p);
+                            }
+                            Err(payload) => failures.push(format!(
+                                "k={k} mode={mode:?} keep_shm={keep_shm}: {}",
+                                panic_text(payload.as_ref())
+                            )),
+                        }
+                    }
+                }
+            }
+            (failures, fired, probed)
+        }
+
+        /// Sweeps every position of the checkpoint for `workload`, under every crash mode and both
+        /// shared-memory outcomes. Every run is made, and every failing run is collected and reported
+        /// together. Returns the number of pre-recovery snapshots that were read.
+        fn sweep(workload: Workload) -> u64 {
             // The baseline runs with no fault. The checkpoint must cut the log and copy the tail, or the
             // sweep would test nothing.
             let vfs = SimVfs::new();
@@ -3602,47 +3653,41 @@ pub(crate) mod power {
                 );
             }
 
-            // Each position k fails the (k+1)th mutating operation of the checkpoint. The sweep stops at
-            // the first k where the checkpoint completes.
-            let mut positions = 0u64;
-            let mut probed = 0u64;
-            let mut k = 0u64;
-            loop {
-                assert!(
-                    k <= ops,
-                    "{workload:?}: the checkpoint still fails after its {ops} operations"
+            // Position k fails the (k+1)th mutating operation of the checkpoint. Positions 0..ops fail
+            // it, and position ops lets the checkpoint complete, so the grid runs 0..=ops. A run must
+            // see the fault fire exactly when k < ops.
+            let modes = crash_modes();
+            let (failures, fired, probed) = run_grid(ops, &modes, |k, mode, keep_shm| {
+                let (f, p) = crash_at(k, mode, keep_shm, workload);
+                assert_eq!(
+                    f,
+                    k < ops,
+                    "{workload:?} k={k}: the fault fired={f}, but the checkpoint has {ops} mutating operations"
                 );
-                let mut fired: Option<bool> = None;
-                for keep_shm in [false, true] {
-                    for mode in crash_modes() {
-                        let (f, p) = crash_at(k, mode, keep_shm, workload);
-                        assert_eq!(
-                            *fired.get_or_insert(f),
-                            f,
-                            "{workload:?} k={k}: the checkpoint failed under some crash modes and not others"
-                        );
-                        probed += u64::from(p);
-                    }
-                }
-                if !fired.unwrap() {
-                    break;
-                }
-                positions += 1;
-                k += 1;
-            }
-            assert_eq!(
-                positions, ops,
-                "{workload:?}: the sweep covered {positions} positions, and the checkpoint has {ops} mutating operations"
-            );
+                (f, p)
+            });
+            let runs = (ops + 1) * 2 * modes.len() as u64;
             assert!(
-                positions >= MIN_POSITIONS,
-                "{workload:?}: the sweep covered only {positions} positions"
+                failures.is_empty(),
+                "{workload:?}: {} of {runs} runs failed (position k, crash mode, keep_shm):\n{}",
+                failures.len(),
+                failures.join("\n")
+            );
+            let positions: BTreeSet<u64> = (0..ops).collect();
+            assert_eq!(
+                fired, positions,
+                "{workload:?}: the fault fired at {fired:?}, not at every position 0..{ops}"
+            );
+            let covered = fired.len() as u64;
+            assert!(
+                covered >= MIN_POSITIONS,
+                "{workload:?}: the sweep covered only {covered} positions"
             );
             eprintln!(
-                "{workload:?}: {positions} failure positions plus the completed checkpoint, each under {} crash modes and both shared-memory outcomes; {probed} pre-recovery snapshots read",
-                crash_modes().len()
+                "{workload:?}: {covered} failure positions plus the completed checkpoint, each under {} crash modes and both shared-memory outcomes; {probed} pre-recovery snapshots read",
+                modes.len()
             );
-            (positions, probed)
+            probed
         }
 
         #[test]
@@ -3653,11 +3698,40 @@ pub(crate) mod power {
 
         #[test]
         pub(crate) fn a_crash_at_every_io_of_a_checkpoint_that_trims_keeps_the_committed_state() {
-            let (_, probed) = sweep(Workload::Idle);
+            let probed = sweep(Workload::Idle);
             assert!(
                 probed > 0,
                 "no pre-recovery snapshot was read, so the reader rule was never tested"
             );
+        }
+
+        /// The collection of failures reports every failing run, not only the first. One mode fails at
+        /// every position, and the grid must list each of its runs, with its position and shared-memory
+        /// outcome, and no run of the other mode.
+        #[test]
+        pub(crate) fn a_sweep_reports_every_failing_run_not_only_the_first() {
+            let modes = [CrashMode::DropUnsynced, CrashMode::KeepRandom(1)];
+            let (failures, fired, probed) = run_grid(3, &modes, |k, mode, keep_shm| {
+                if mode == CrashMode::KeepRandom(1) {
+                    panic!("deliberate failure at k={k} keep_shm={keep_shm}");
+                }
+                (k < 3, true)
+            });
+            let mut expected = Vec::new();
+            for k in 0..=3u64 {
+                for keep_shm in [false, true] {
+                    expected.push(format!(
+                        "k={k} mode=KeepRandom(1) keep_shm={keep_shm}: deliberate failure at k={k} keep_shm={keep_shm}"
+                    ));
+                }
+            }
+            assert_eq!(failures, expected, "every failing run must be listed");
+            assert_eq!(
+                fired,
+                BTreeSet::from([0, 1, 2]),
+                "the fault must fire at k < 3 only"
+            );
+            assert_eq!(probed, 8, "the passing runs must all be counted");
         }
 
         /// A log copy made by `copy_tail_to_inactive` must be durable when the call returns. The control
