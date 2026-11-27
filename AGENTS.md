@@ -200,7 +200,14 @@ now calls `Engine::sync_log` first.
   reads the stable word, so the store order has no cross-process consumer to test.
 - The reader's expiry check is tested before and after the read through a test hook, not under
   a real race.
-- A crash between the log copy and the control-file write is tested with injected failure.
+- A crash between the log copy and the control-file write is covered by a sweep: a failure is
+  injected at every I/O of a checkpoint, for a workload that copies the log tail and one that
+  trims free pages, with nine crash modes and both shared-memory outcomes. The sync-after-copy
+  mutant fails 12 of 540 runs in the copy workload and 52 of 630 in the trimming workload, under
+  every crash family. The sweeps stop at the first failure, so they report one mode only. A
+  deterministic Wal-level test (`a_log_copy_is_durable_when_its_call_returns`) also catches it.
+  The Keep and Torn crash families share one schedule and seed, so they are correlated, not
+  independent samples.
 - The copy-cost rule for log truncation is distinguished by one test,
   `copy_rule_stops_a_slowly_moving_cut_from_recopying_the_tail`. The older bound test does not
   distinguish it.
