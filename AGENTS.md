@@ -182,9 +182,9 @@ now calls `Engine::sync_log` first.
 
 - Multi-process behaviour is tested with real processes (`crates/roomdb/tests/multiprocess.rs`),
   but power loss is covered only by the simulator. The bank test does not detect an unconditional
-  safe-LSN store; the sequence test and the reader-gate test do. The bank test's attempt cap is
-  10,000,000, and with the expiry test in the same binary the cap is reached in some full runs,
-  so those runs cover less of the writer. A wall-clock deadline is not yet in place. The power-loss harness (`btree_tests.rs`, `power`) runs about 60 overflow-sized
+  safe-LSN store; the sequence test and the reader-gate test do. The bank reader runs until the
+  writer exits, with a 120-second deadline as a guard against a hung writer. The sequence test
+  keeps an attempt cap. The power-loss harness (`btree_tests.rs`, `power`) runs about 60 overflow-sized
   writes per crash mode across 40 seeds. Before recovery a read-only process either refuses to
   open (shared memory cleared) or may take a snapshot at the safe LSN the crash left. Those
   snapshots (43 in the mixed sweep) read the committed state, and none is taken while a
@@ -198,8 +198,12 @@ now calls `Engine::sync_log` first.
   while a transaction is open. It does not catch swapping the stable and safe stores, or relaxing
   every coordination atomic: both survive on arm64, and neither is tested on x86. No other process
   reads the stable word, so the store order has no cross-process consumer to test.
-- The reader's expiry check is tested before and after the read through a test hook, not under
-  a real race.
+- The reader's expiry check is tested under real races in two processes, with a short
+  transaction age: a snapshot read during expiry returns whole values or SnapshotTooOld. The
+  post-read pin check is mutation-tested only weakly. Removing it is caught in 2 of 30 runs of the
+  absent-key test, and never by the expiry test. A descent can return Corrupt("past the snapshot")
+  during a real expiry race, and the post-read check is what maps it to SnapshotTooOld. Whether
+  that error can occur while the pin is still valid is not established.
 - A crash between the log copy and the control-file write is covered by a sweep: a failure is
   injected at every I/O of a checkpoint, for a workload that copies the log tail and one that
   trims free pages, with nine crash modes and both shared-memory outcomes. The sync-after-copy
