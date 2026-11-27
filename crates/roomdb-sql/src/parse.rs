@@ -191,7 +191,7 @@ fn lower_statement(stmt: &sp::Statement) -> Result<ast::Statement> {
         S::Insert(insert) => insert_statement(insert).map(ast::Statement::Insert),
         S::Update(update) => update_statement(update).map(ast::Statement::Update),
         S::Delete(delete) => delete_statement(delete).map(ast::Statement::Delete),
-        S::Query(query) => select(query).map(ast::Statement::Select),
+        S::Query(query) => select(query).map(|select| ast::Statement::Select(Box::new(select))),
         S::StartTransaction {
             modes,
             begin: _,
@@ -403,6 +403,20 @@ fn data_type_of(data_type: &sp::DataType) -> Result<ast::DataType> {
             ));
         }
     })
+}
+
+/// The types a CAST can name. The others are refused by name, since their values have no
+/// conversion yet.
+fn cast_target(data_type: ast::DataType) -> Result<ast::DataType> {
+    match data_type {
+        ast::DataType::Integer
+        | ast::DataType::Real
+        | ast::DataType::Text
+        | ast::DataType::Boolean => Ok(data_type),
+        ast::DataType::Blob => unsupported("CAST to BLOB"),
+        ast::DataType::Timestamp => unsupported("CAST to TIMESTAMP"),
+        ast::DataType::Null => unsupported("CAST to NULL"),
+    }
 }
 
 fn is_null_type(name: &sp::ObjectName) -> bool {
@@ -1009,11 +1023,11 @@ fn select(query: &sp::Query) -> Result<ast::Select> {
         flavor,
     } = select;
     reject(!optimizer_hints.is_empty(), "optimizer hints")?;
-    match distinct {
-        None | Some(sp::Distinct::All) => {}
-        Some(sp::Distinct::Distinct) => return unsupported("SELECT DISTINCT"),
+    let distinct = match distinct {
+        None | Some(sp::Distinct::All) => false,
+        Some(sp::Distinct::Distinct) => true,
         Some(sp::Distinct::On(_)) => return unsupported("SELECT DISTINCT ON"),
-    }
+    };
     reject(select_modifiers.is_some(), "SELECT modifiers")?;
     reject(top.is_some(), "TOP")?;
     reject(exclude.is_some(), "SELECT * EXCLUDE")?;
@@ -1024,7 +1038,6 @@ fn select(query: &sp::Query) -> Result<ast::Select> {
     reject(!cluster_by.is_empty(), "CLUSTER BY")?;
     reject(!distribute_by.is_empty(), "DISTRIBUTE BY")?;
     reject(!sort_by.is_empty(), "SORT BY")?;
-    reject(having.is_some(), "HAVING")?;
     reject(!named_window.is_empty(), "WINDOW clause")?;
     reject(qualify.is_some(), "QUALIFY")?;
     reject(value_table_mode.is_some(), "value table mode")?;
@@ -1046,6 +1059,7 @@ fn select(query: &sp::Query) -> Result<ast::Select> {
         .as_ref()
         .map(|e| lower_expr(e, false))
         .transpose()?;
+    let having = having.as_ref().map(|e| lower_expr(e, true)).transpose()?;
     let group_by = match group_by {
         sp::GroupByExpr::Expressions(exprs, modifiers) => {
             reject(
@@ -1059,13 +1073,17 @@ fn select(query: &sp::Query) -> Result<ast::Select> {
         }
         sp::GroupByExpr::All(_) => return unsupported("GROUP BY ALL"),
     };
+    let (limit, offset) = limit_and_offset(limit_clause)?;
     Ok(ast::Select {
+        distinct,
         projection,
         from,
         filter,
         group_by,
+        having,
         order_by: order_by_items(order_by)?,
-        limit: limit_count_clause(limit_clause)?,
+        offset,
+        limit,
     })
 }
 
@@ -1245,9 +1263,13 @@ fn order_by_items(order_by: &Option<sp::OrderBy>) -> Result<Vec<ast::OrderByItem
     }
 }
 
-fn limit_count_clause(clause: &Option<sp::LimitClause>) -> Result<Option<ast::Expr>> {
+/// Lowers `LIMIT count OFFSET offset`. Either part may be absent, but not both. `OFFSET` may come
+/// without `LIMIT`, and the `ROW` or `ROWS` word after it is accepted and ignored.
+fn limit_and_offset(
+    clause: &Option<sp::LimitClause>,
+) -> Result<(Option<ast::Expr>, Option<ast::Expr>)> {
     let Some(clause) = clause else {
-        return Ok(None);
+        return Ok((None, None));
     };
     match clause {
         sp::LimitClause::LimitOffset {
@@ -1255,12 +1277,19 @@ fn limit_count_clause(clause: &Option<sp::LimitClause>) -> Result<Option<ast::Ex
             offset,
             limit_by,
         } => {
-            reject(offset.is_some(), "OFFSET")?;
             reject(!limit_by.is_empty(), "LIMIT ... BY")?;
-            match limit {
-                Some(count) => lower_expr(count, false).map(Some),
-                None => unsupported("LIMIT without a count"),
+            let limit = limit
+                .as_ref()
+                .map(|count| lower_expr(count, false))
+                .transpose()?;
+            let offset = offset
+                .as_ref()
+                .map(|offset| lower_expr(&offset.value, false))
+                .transpose()?;
+            if limit.is_none() && offset.is_none() {
+                return unsupported("LIMIT without a count");
             }
+            Ok((limit, offset))
         }
         sp::LimitClause::OffsetCommaLimit { .. } => unsupported("LIMIT offset, count"),
     }
@@ -1325,6 +1354,78 @@ fn lower_expr(expr: &sp::Expr, aggregates: bool) -> Result<ast::Expr> {
         },
         E::Nested(inner) => lower_expr(inner, aggregates)?,
         E::Function(func) => function(func, aggregates)?,
+        E::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => ast::Expr::Between {
+            expr: Box::new(lower_expr(expr, aggregates)?),
+            low: Box::new(lower_expr(low, aggregates)?),
+            high: Box::new(lower_expr(high, aggregates)?),
+            negated: *negated,
+        },
+        E::In {
+            expr,
+            target,
+            negated,
+            global,
+        } => {
+            reject(*global, "GLOBAL IN")?;
+            match target {
+                sp::InTarget::List(items) => ast::Expr::In {
+                    expr: Box::new(lower_expr(expr, aggregates)?),
+                    list: items
+                        .iter()
+                        .map(|item| lower_expr(item, aggregates))
+                        .collect::<Result<Vec<_>>>()?,
+                    negated: *negated,
+                },
+                _ => return unsupported("IN with a subquery, UNNEST or a table name"),
+            }
+        }
+        E::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => ast::Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|e| lower_expr(e, aggregates).map(Box::new))
+                .transpose()?,
+            branches: conditions
+                .iter()
+                .map(|when| {
+                    Ok(ast::CaseWhen {
+                        condition: lower_expr(&when.condition, aggregates)?,
+                        result: lower_expr(&when.result, aggregates)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            else_result: else_result
+                .as_ref()
+                .map(|e| lower_expr(e, aggregates).map(Box::new))
+                .transpose()?,
+        },
+        E::Cast {
+            kind,
+            expr,
+            data_type,
+            format,
+        } => {
+            match kind {
+                sp::CastKind::Cast => {}
+                sp::CastKind::TryCast => return unsupported("TRY_CAST"),
+                sp::CastKind::SafeCast => return unsupported("SAFE_CAST"),
+                sp::CastKind::DoubleColon => return unsupported("the :: cast operator"),
+            }
+            reject(format.is_some(), "CAST with FORMAT")?;
+            ast::Expr::Cast {
+                expr: Box::new(lower_expr(expr, aggregates)?),
+                data_type: cast_target(data_type_of(data_type)?)?,
+            }
+        }
         E::Subquery(_) | E::Exists { .. } => return unsupported("subquery expression"),
         other => return unsupported(format!("expression `{other}`")),
     })
@@ -1414,6 +1515,7 @@ fn function(func: &sp::Function, aggregates: bool) -> Result<ast::Expr> {
         [sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Wildcard)]
             if aggregate == ast::AggregateFunc::Count =>
         {
+            reject(distinct, "COUNT(DISTINCT *)")?;
             None
         }
         [sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Wildcard)] => {

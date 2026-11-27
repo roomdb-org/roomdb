@@ -2,7 +2,9 @@
 
 use crate::ast::{FromClause, Select, SelectItem, TableRef};
 use crate::bind_expr::{bind_expr, bind_filter};
+use crate::bind_group::{bind_group_keys, bind_having, group_parts};
 use crate::bind_limit::bind_limit;
+use crate::bind_offset::bind_offset;
 use crate::bind_order_by::bind_order_by;
 use crate::bind_support::{lookup_table, unsupported};
 use crate::bind_types::require_boolean;
@@ -15,12 +17,18 @@ use crate::bound_select::BoundSelect;
 use crate::bound_select_item::BoundSelectItem;
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
+use crate::has_aggregate::{contains_aggregate, refuse_aggregate};
 use crate::scope::Scope;
 
+/// The name of a select item that is neither aliased nor a plain column.
+const UNNAMED: &str = "?column?";
+
+/// Binds a SELECT.
+///
+/// A query is grouped when it has a GROUP BY, a HAVING, or an aggregate in its select list or ORDER
+/// BY. A grouped query has its select list, ORDER BY and HAVING rewritten over the group row. See
+/// [`crate::bound_grouping::BoundGrouping`].
 pub(crate) fn bind_select(select: &Select, catalog: &dyn Catalog) -> Result<BoundSelect> {
-    if !select.group_by.is_empty() {
-        return Err(unsupported("GROUP BY"));
-    }
     let mut scope = Scope::default();
     let from = select
         .from
@@ -29,13 +37,30 @@ pub(crate) fn bind_select(select: &Select, catalog: &dyn Catalog) -> Result<Boun
         .transpose()?;
     let projection = bind_projection(&select.projection, &scope)?;
     let filter = bind_filter(&scope, select.filter.as_ref())?;
+    let keys = bind_group_keys(&scope, &projection, &select.group_by)?;
+    let having = bind_having(&scope, select.having.as_ref())?;
     let order_by = bind_order_by(&scope, &projection, &select.order_by)?;
+    let offset = bind_offset(&scope, select.offset.as_ref())?;
     let limit = bind_limit(&scope, select.limit.as_ref())?;
+
+    let grouped = !select.group_by.is_empty()
+        || having.is_some()
+        || projection.iter().any(|item| contains_aggregate(&item.expr))
+        || order_by.iter().any(|item| contains_aggregate(&item.expr));
+    let (projection, order_by, grouping) = if grouped {
+        let parts = group_parts(&scope, keys, projection, having, order_by)?;
+        (parts.projection, parts.order_by, Some(parts.grouping))
+    } else {
+        (projection, order_by, None)
+    };
     Ok(BoundSelect {
         from,
         projection,
         filter,
+        grouping,
+        distinct: select.distinct,
         order_by,
+        offset,
         limit,
     })
 }
@@ -50,6 +75,7 @@ fn bind_from(from: &FromClause, catalog: &dyn Catalog, scope: &mut Scope) -> Res
         let relation = bind_relation(&join.table, catalog)?;
         scope.push(relation.clone())?;
         let on = bind_expr(scope, &join.on)?;
+        refuse_aggregate(&on, "ON")?;
         require_boolean(&on, "ON")?;
         joins.push(BoundJoin {
             kind: join.kind,
@@ -73,10 +99,15 @@ fn bind_projection(items: &[SelectItem], scope: &Scope) -> Result<Vec<BoundSelec
     let mut projection = Vec::new();
     for item in items {
         match item {
-            SelectItem::Expr { expr, alias } => projection.push(BoundSelectItem {
-                expr: bind_expr(scope, expr)?,
-                alias: alias.clone(),
-            }),
+            SelectItem::Expr { expr, alias } => {
+                let expr = bind_expr(scope, expr)?;
+                let name = output_name(scope, &expr, alias.as_deref());
+                projection.push(BoundSelectItem {
+                    expr,
+                    alias: alias.clone(),
+                    name,
+                });
+            }
             SelectItem::Wildcard => {
                 if scope.relations().is_empty() {
                     return Err(unsupported("SELECT * without FROM"));
@@ -98,6 +129,20 @@ fn bind_projection(items: &[SelectItem], scope: &Scope) -> Result<Vec<BoundSelec
     Ok(projection)
 }
 
+/// The output name of a select item: the alias, else the name of a plain column, else `?column?`.
+fn output_name(scope: &Scope, expr: &BoundExpr, alias: Option<&str>) -> String {
+    if let Some(alias) = alias {
+        return alias.to_owned();
+    }
+    match expr.kind {
+        BoundExprKind::Column { relation, column } => scope.relations()[relation].table.columns
+            [column]
+            .name
+            .clone(),
+        _ => UNNAMED.to_owned(),
+    }
+}
+
 fn expand_relation(scope: &Scope, relation: usize, out: &mut Vec<BoundSelectItem>) {
     for (column, definition) in scope.relations()[relation].table.columns.iter().enumerate() {
         out.push(BoundSelectItem {
@@ -106,6 +151,7 @@ fn expand_relation(scope: &Scope, relation: usize, out: &mut Vec<BoundSelectItem
                 data_type: definition.data_type,
             },
             alias: None,
+            name: definition.name.clone(),
         });
     }
 }

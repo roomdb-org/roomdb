@@ -18,7 +18,7 @@ pub(crate) fn bind_order_by(
     items
         .iter()
         .map(|item| {
-            refuse_output_reference(projection, &item.expr)?;
+            refuse_output_reference(projection, &item.expr, "ORDER BY")?;
             Ok(BoundOrderByItem {
                 expr: bind_expr(scope, &item.expr)?,
                 descending: item.descending,
@@ -27,20 +27,26 @@ pub(crate) fn bind_order_by(
         .collect()
 }
 
-/// Refuses the two ways an ORDER BY key can mean something other than a FROM expression.
+/// Refuses the two ways a sort or group key can mean something other than a FROM expression.
 ///
 /// A bare integer is a column position in standard SQL, so it is not bound as a constant. A bare
 /// name that matches an output alias is refused even when a FROM column has the same name, so the
-/// key never silently sorts by the wrong column.
-fn refuse_output_reference(projection: &[BoundSelectItem], key: &Expr) -> Result<()> {
+/// key never silently means the wrong column. `clause` is `ORDER BY` or `GROUP BY`.
+pub(crate) fn refuse_output_reference(
+    projection: &[BoundSelectItem],
+    key: &Expr,
+    clause: &str,
+) -> Result<()> {
     match key {
-        Expr::Literal(Literal::Integer(_)) => Err(unsupported("ORDER BY column position")),
+        Expr::Literal(Literal::Integer(_)) => {
+            Err(unsupported(&format!("{clause} column position")))
+        }
         Expr::Column { table: None, name }
             if projection
                 .iter()
                 .any(|item| item.alias.as_deref() == Some(name.as_str())) =>
         {
-            Err(unsupported("ORDER BY on a select alias"))
+            Err(unsupported(&format!("{clause} on a select alias")))
         }
         _ => Ok(()),
     }

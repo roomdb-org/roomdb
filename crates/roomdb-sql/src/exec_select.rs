@@ -1,33 +1,36 @@
-//! SELECT: the scan, WHERE, ORDER BY, LIMIT and the select list, over one table or over no table.
+//! SELECT: the scan, WHERE, grouping, HAVING, ORDER BY, DISTINCT, OFFSET, LIMIT and the select list,
+//! over one table or over no table.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
 use roomdb_common::Vfs;
 use roomdb_storage::{BTree, TxnId};
 
-use crate::bound_expr_kind::BoundExprKind;
+use crate::bound_expr::BoundExpr;
 use crate::bound_order_by_item::BoundOrderByItem;
 use crate::bound_select::BoundSelect;
 use crate::error::Error;
 use crate::eval::{eval, is_true};
 use crate::exec_error::ExecResult;
+use crate::exec_group::group_rows;
+use crate::key_codec::encode_key_values;
 use crate::result_set::ResultSet;
 use crate::row_ops::scan_table;
 use crate::value::Value;
 
-/// The name used for a select item that is neither aliased nor a plain column.
-const UNNAMED: &str = "?column?";
-
 /// Runs a SELECT inside `txn`.
 ///
 /// The steps are: scan the base table in primary key order, or use one empty row when there is no
-/// FROM. Keep the rows whose WHERE is TRUE. For each kept row, evaluate the ORDER BY keys and the
-/// select list. Sort the kept rows with a stable sort on the keys, cut to LIMIT, and return the
-/// projected values. The keys and the select list are evaluated for every kept row before LIMIT
-/// cuts, so a run-time error in any of them fails the statement.
+/// FROM. Keep the rows whose WHERE is TRUE. A grouped query then groups them, and each group is one
+/// row of keys and aggregates. For each row, keep it if HAVING is TRUE, then evaluate the ORDER BY
+/// keys and the select list. Sort the rows with a stable sort on the keys. DISTINCT drops a row
+/// whose select list equals an earlier row's, so it keeps the first occurrence. Then OFFSET skips
+/// rows, and LIMIT keeps the next ones.
 ///
 /// ORDER BY sorts NULL first in ascending order, and a descending item reverses its whole order,
-/// so NULL comes last. Rows that tie on every key keep their primary key order.
+/// so NULL comes last. Rows that tie on every key keep their order before the sort. Without ORDER BY
+/// that order is the primary key order, or the group order for a grouped query.
 pub(crate) fn select<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,
@@ -45,12 +48,21 @@ pub(crate) fn select<V: Vfs>(
             scan_table(tree, txn, &from.base.table.name)?
         }
     };
+    let filtered = filter_rows(input, select.filter.as_ref())?;
+    let context_rows = match &select.grouping {
+        None => filtered,
+        Some(grouping) => group_rows(&filtered, grouping)?,
+    };
+    let having = select
+        .grouping
+        .as_ref()
+        .and_then(|grouping| grouping.having.as_ref());
 
     let mut kept: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
-    for row in &input {
-        let keep = match &select.filter {
+    for row in &context_rows {
+        let keep = match having {
             None => true,
-            Some(filter) => is_true(&eval(filter, row)?),
+            Some(having) => is_true(&eval(having, row)?),
         };
         if !keep {
             continue;
@@ -69,19 +81,49 @@ pub(crate) fn select<V: Vfs>(
     }
 
     kept.sort_by(|a, b| order_keys(&a.0, &b.0, &select.order_by));
-    let limit = select.limit.map_or(usize::MAX, |limit| {
+    let mut rows: Vec<Vec<Value>> = kept.into_iter().map(|(_, projected)| projected).collect();
+    if select.distinct {
+        rows = distinct_rows(rows);
+    }
+    let skip = select.offset.map_or(0, |offset| {
+        usize::try_from(offset.count).unwrap_or(usize::MAX)
+    });
+    let take = select.limit.map_or(usize::MAX, |limit| {
         usize::try_from(limit.count).unwrap_or(usize::MAX)
     });
-    let rows = kept
-        .into_iter()
-        .take(limit)
-        .map(|(_, projected)| projected)
-        .collect();
+    let rows = rows.into_iter().skip(skip).take(take).collect();
 
     Ok(ResultSet {
-        columns: output_names(select),
+        columns: select
+            .projection
+            .iter()
+            .map(|item| item.name.clone())
+            .collect(),
         rows,
     })
+}
+
+/// The rows whose WHERE is TRUE. With no WHERE every row is kept.
+fn filter_rows(rows: Vec<Vec<Value>>, filter: Option<&BoundExpr>) -> ExecResult<Vec<Vec<Value>>> {
+    let Some(filter) = filter else {
+        return Ok(rows);
+    };
+    let mut kept = Vec::new();
+    for row in rows {
+        if is_true(&eval(filter, &row)?) {
+            kept.push(row);
+        }
+    }
+    Ok(kept)
+}
+
+/// Keeps the first row of each set of equal rows. Two values are equal when their key encodings
+/// are, so NULL equals NULL here, as the standard requires for DISTINCT.
+fn distinct_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    let mut seen = BTreeSet::new();
+    rows.into_iter()
+        .filter(|row| seen.insert(encode_key_values(row)))
+        .collect()
 }
 
 /// Compares two rows by their ORDER BY keys, item by item.
@@ -98,27 +140,4 @@ fn order_keys(left: &[Value], right: &[Value], items: &[BoundOrderByItem]) -> Or
         }
     }
     Ordering::Equal
-}
-
-/// The output name of each select item. An alias wins. A plain column keeps its own name, and any
-/// other item is `?column?`.
-fn output_names(select: &BoundSelect) -> Vec<String> {
-    select
-        .projection
-        .iter()
-        .map(|item| {
-            if let Some(alias) = &item.alias {
-                return alias.clone();
-            }
-            match (&item.expr.kind, &select.from) {
-                (BoundExprKind::Column { column, .. }, Some(from)) => from
-                    .base
-                    .table
-                    .columns
-                    .get(*column)
-                    .map_or_else(|| UNNAMED.to_owned(), |definition| definition.name.clone()),
-                _ => UNNAMED.to_owned(),
-            }
-        })
-        .collect()
 }

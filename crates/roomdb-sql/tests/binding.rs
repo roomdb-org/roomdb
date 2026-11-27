@@ -4,7 +4,7 @@ mod common;
 
 use common::one;
 use proptest::prelude::*;
-use roomdb_sql::ast::{DataType, JoinKind, ReferentialAction};
+use roomdb_sql::ast::{AggregateFunc, DataType, JoinKind, ReferentialAction};
 use roomdb_sql::bound::{
     BoundConstraint, BoundExpr, BoundExprKind, BoundLimit, BoundOrderByItem, BoundStatement,
 };
@@ -83,7 +83,7 @@ fn col_ref(relation: usize, column: usize, data_type: DataType) -> BoundExpr {
 
 fn select_of(statement: BoundStatement) -> roomdb_sql::bound::BoundSelect {
     match statement {
-        BoundStatement::Select(select) => select,
+        BoundStatement::Select(select) => *select,
         other => panic!("expected a SELECT, got {other:?}"),
     }
 }
@@ -496,21 +496,62 @@ fn null_literal_takes_the_type_of_the_other_operand() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn aggregate_is_refused_by_name() {
+fn count_star_binds_to_one_group_over_the_whole_input() {
+    let select = select_of(bind_ok("SELECT COUNT(*) FROM users"));
+    let grouping = select
+        .grouping
+        .expect("an aggregate makes the query grouped");
+    assert!(grouping.keys.is_empty());
+    assert_eq!(grouping.aggregates.len(), 1);
+    assert_eq!(grouping.aggregates[0].func, AggregateFunc::Count);
+    assert!(grouping.aggregates[0].arg.is_none());
+    assert!(grouping.having.is_none());
+    // The one aggregate is the slot after the (absent) keys.
     assert_eq!(
-        bind_err("SELECT COUNT(*) FROM users"),
-        Error::Unsupported {
-            construct: "aggregate function COUNT".to_owned()
+        select.projection[0].expr.kind,
+        BoundExprKind::Column {
+            relation: 0,
+            column: 0
         }
     );
+    assert_eq!(select.projection[0].expr.data_type, DataType::Integer);
+    assert_eq!(select.projection[0].name, "?column?");
 }
 
 #[test]
-fn group_by_is_refused_by_name() {
+fn group_by_key_is_slot_zero_and_a_plain_key_in_the_list_reads_it() {
+    let select = select_of(bind_ok("SELECT id, COUNT(*) FROM users GROUP BY id"));
+    let grouping = select.grouping.expect("GROUP BY makes the query grouped");
+    assert_eq!(grouping.keys.len(), 1);
     assert_eq!(
-        bind_err("SELECT id FROM users GROUP BY id"),
-        Error::Unsupported {
-            construct: "GROUP BY".to_owned()
+        select.projection[0].expr.kind,
+        BoundExprKind::Column {
+            relation: 0,
+            column: 0
+        }
+    );
+    assert_eq!(
+        select.projection[1].expr.kind,
+        BoundExprKind::Column {
+            relation: 0,
+            column: 1
+        }
+    );
+    assert_eq!(select.projection[0].name, "id");
+}
+
+#[test]
+fn ungrouped_column_in_a_grouped_select_is_refused_by_name() {
+    assert_eq!(
+        bind_err("SELECT name, COUNT(*) FROM users"),
+        Error::NotGrouped {
+            column: "users.name".to_owned()
+        }
+    );
+    assert_eq!(
+        bind_err("SELECT id FROM users GROUP BY id HAVING age > 1"),
+        Error::NotGrouped {
+            column: "users.age".to_owned()
         }
     );
 }
@@ -597,13 +638,25 @@ fn order_by_unknown_column_is_an_unknown_column() {
 }
 
 #[test]
-fn order_by_aggregate_is_refused_by_name() {
+fn order_by_aggregate_makes_the_select_grouped_and_shares_its_slot() {
+    // `id` is not grouped, so the query is refused by name.
     assert_eq!(
         bind_err("SELECT id FROM users ORDER BY COUNT(*)"),
-        Error::Unsupported {
-            construct: "aggregate function COUNT".to_owned()
+        Error::NotGrouped {
+            column: "users.id".to_owned()
         }
     );
+    let select = select_of(bind_ok("SELECT COUNT(*) FROM users ORDER BY COUNT(*) DESC"));
+    assert_eq!(
+        select.order_by[0].expr.kind,
+        BoundExprKind::Column {
+            relation: 0,
+            column: 0
+        }
+    );
+    assert!(select.order_by[0].descending);
+    // The same aggregate in the list and in ORDER BY is one slot.
+    assert_eq!(select.grouping.expect("grouped").aggregates.len(), 1);
 }
 
 #[test]

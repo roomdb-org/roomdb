@@ -7,6 +7,7 @@
 //! its case. Names are not yet resolved against a catalog: that is the binder's job.
 
 pub use crate::assignment::Assignment;
+pub use crate::case_when::CaseWhen;
 pub use crate::column_def::ColumnDef;
 pub use crate::create_index::CreateIndex;
 pub use crate::create_table::CreateTable;
@@ -38,8 +39,8 @@ pub enum Statement {
     Update(Update),
     /// `DELETE`.
     Delete(Delete),
-    /// `SELECT`.
-    Select(Select),
+    /// `SELECT`. Boxed, because a SELECT is much larger than the other statements.
+    Select(Box<Select>),
     /// `BEGIN` or `START TRANSACTION`, with an optional isolation level.
     Begin {
         /// The isolation level named in the statement, if any.
@@ -211,7 +212,44 @@ pub enum Expr {
         /// `IS NOT NULL` was given.
         negated: bool,
     },
-    /// An aggregate call. Aggregates are allowed only in a `SELECT` list and `ORDER BY`.
+    /// `expr IN (list)`, or `expr NOT IN (list)` when `negated`. The list has at least one item.
+    In {
+        /// The tested expression.
+        expr: Box<Expr>,
+        /// The values it is compared with, in order.
+        list: Vec<Expr>,
+        /// `NOT IN` was given.
+        negated: bool,
+    },
+    /// `expr BETWEEN low AND high`, or `NOT BETWEEN` when `negated`.
+    Between {
+        /// The tested expression.
+        expr: Box<Expr>,
+        /// The lower bound.
+        low: Box<Expr>,
+        /// The upper bound.
+        high: Box<Expr>,
+        /// `NOT BETWEEN` was given.
+        negated: bool,
+    },
+    /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END`. A simple CASE has an operand, and each
+    /// WHEN value is compared with it.
+    Case {
+        /// The operand of a simple CASE.
+        operand: Option<Box<Expr>>,
+        /// The WHEN and THEN pairs, in order. There is at least one.
+        branches: Vec<CaseWhen>,
+        /// The ELSE result, if given.
+        else_result: Option<Box<Expr>>,
+    },
+    /// `CAST(expr AS data_type)`.
+    Cast {
+        /// The expression to convert.
+        expr: Box<Expr>,
+        /// The target type.
+        data_type: DataType,
+    },
+    /// An aggregate call. Aggregates are allowed only in a `SELECT` list, `HAVING` and `ORDER BY`.
     Aggregate {
         /// The aggregate function.
         func: AggregateFunc,
