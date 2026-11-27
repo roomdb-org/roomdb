@@ -22,6 +22,6 @@ mod wal;
 #[cfg(test)]
 mod tests;
 
-pub use btree::{BTree, PurgeStats};
+pub use btree::{BTree, Isolation, PurgeStats};
 pub use pager::{MAX_PAGE_SIZE, MIN_PAGE_SIZE, PageId};
 pub use wal::TxnId;

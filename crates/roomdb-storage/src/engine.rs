@@ -30,7 +30,7 @@ use crate::pager::{
 use crate::wal::{Lsn, Record, TxnId, Wal};
 
 const MAGIC: &[u8; 8] = b"ROOMDB01";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 const CHECKSUM_CRC32C: u8 = 1;
 const TYPE_HEADER: u8 = 0xF0;
 /// Writer id of a version committed before every open and future snapshot. Purge
@@ -62,6 +62,21 @@ pub(crate) struct Header {
     pub(crate) undo_used: u32,
     /// How long a reader in another process may hold a snapshot before the writer expires it.
     pub(crate) max_transaction_age: u64,
+    /// Undo pages in the chain, tail included. Changed in the same write as `undo_tail`, so
+    /// the undo size is known without walking the chain. Zero exactly when `undo_tail` is zero.
+    pub(crate) undo_pages: u64,
+    /// Undo size in bytes above which an alert is raised. Never zero.
+    pub(crate) undo_alert_bytes: u64,
+    /// Undo size in bytes above which the writer purges on its own. Never zero.
+    pub(crate) undo_purge_bytes: u64,
+}
+
+/// Settings written into the file header at creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    pub(crate) max_transaction_age: u64,
+    pub(crate) undo_alert_bytes: u64,
+    pub(crate) undo_purge_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -87,8 +102,20 @@ pub(crate) struct ReadState {
     changes: BTreeMap<PageId, Vec<Change>>,
     /// Log position up to which `changes` and the commit table are complete.
     scanned: Lsn,
-    /// The snapshot being read. Zero when none is open.
+    /// The snapshot the reads in progress use. Set by `use_snapshot` before each read, and
+    /// zero when none has been chosen.
     snapshot: Lsn,
+    /// Open snapshots, by LSN. Two snapshots taken at the same LSN share one entry.
+    snapshots: BTreeMap<Lsn, OpenSnapshot>,
+}
+
+/// One LSN with snapshots open at it.
+#[derive(Debug)]
+struct OpenSnapshot {
+    /// How many snapshots are open at this LSN. The entry goes when the count reaches zero.
+    holders: usize,
+    /// The file header as of this LSN, so the header is reloaded only once per snapshot.
+    header: Header,
 }
 
 /// One change to a page, as the log recorded it.
@@ -116,7 +143,7 @@ impl<F: VfsFile> Engine<F> {
         ctl_file: F,
         page_size: usize,
         cache_pages: usize,
-        max_transaction_age: u64,
+        limits: Limits,
     ) -> Result<Self> {
         let wal = Wal::create(wal_files)?;
         let ctl = Ctl::create(ctl_file)?;
@@ -127,7 +154,10 @@ impl<F: VfsFile> Engine<F> {
             free_head: 0,
             undo_tail: 0,
             undo_used: 0,
-            max_transaction_age,
+            max_transaction_age: limits.max_transaction_age,
+            undo_pages: 0,
+            undo_alert_bytes: limits.undo_alert_bytes,
+            undo_purge_bytes: limits.undo_purge_bytes,
         };
         let durable = wal.durable();
         let mut engine = Self {
@@ -176,6 +206,9 @@ impl<F: VfsFile> Engine<F> {
                 undo_tail: 0,
                 undo_used: 0,
                 max_transaction_age: 0,
+                undo_pages: 0,
+                undo_alert_bytes: 0,
+                undo_purge_bytes: 0,
             },
             txns: BTreeMap::new(),
             commits: BTreeMap::new(),
@@ -211,6 +244,9 @@ impl<F: VfsFile> Engine<F> {
                 undo_tail: 0,
                 undo_used: 0,
                 max_transaction_age: 0,
+                undo_pages: 0,
+                undo_alert_bytes: 0,
+                undo_purge_bytes: 0,
             },
             txns: BTreeMap::new(),
             commits: BTreeMap::new(),
@@ -219,6 +255,7 @@ impl<F: VfsFile> Engine<F> {
                 changes: BTreeMap::new(),
                 scanned,
                 snapshot: 0,
+                snapshots: BTreeMap::new(),
             }),
         };
         engine.seed_checkpoint(state.checkpoint)?;
@@ -263,15 +300,13 @@ impl<F: VfsFile> Engine<F> {
         self.reader.is_some()
     }
 
-    /// Points a read-only engine at the snapshot taken at log position `at`. Brings the
-    /// commit table and the page changes up to `at`, and loads the header as of `at`.
-    /// Returns the transaction id that stands for the snapshot.
+    /// Opens a snapshot at log position `at`, or adds a holder to one already open there.
+    /// Brings the commit table and the page changes up to `at`, and loads the header as of
+    /// `at` the first time. Returns the transaction id that stands for the snapshot, which is
+    /// `at` itself.
     pub(crate) fn begin_snapshot(&mut self, at: Lsn) -> Result<TxnId> {
         self.refresh_log()?;
         let scanned = self.reader.as_ref().ok_or(Error::ReadOnlyDatabase)?.scanned;
-        if self.reader.as_ref().is_some_and(|s| s.snapshot != 0) {
-            return Err(Error::TransactionActive);
-        }
         let records = if at > scanned {
             self.wal.read_range(scanned, at)?
         } else {
@@ -312,18 +347,78 @@ impl<F: VfsFile> Engine<F> {
             }
         }
         state.scanned = state.scanned.max(at);
-        state.snapshot = at;
+        if !state.snapshots.contains_key(&at) {
+            // The header as of `at` is read with `at` as the snapshot.
+            state.snapshot = at;
+            self.reload_header()?;
+            let header = self.header;
+            self.reader_mut()?
+                .snapshots
+                .insert(at, OpenSnapshot { holders: 0, header });
+        }
+        let open = self
+            .reader_mut()?
+            .snapshots
+            .get_mut(&at)
+            .ok_or(Error::NoTransaction)?;
+        open.holders += 1;
+        self.use_snapshot(at)?;
         self.txns.insert(at, at);
-        self.reload_header()?;
         Ok(at)
     }
 
-    /// Ends the snapshot `txn`, so a later one can begin.
-    pub(crate) fn end_snapshot(&mut self, txn: TxnId) {
-        self.txns.remove(&txn);
-        if let Some(state) = self.reader.as_mut() {
+    /// Points a read-only engine at the open snapshot `at`. Its pages are rebuilt as of `at`
+    /// and its header is the one loaded for it. Every read calls this first, so reads of
+    /// different snapshots on one handle never see each other's state.
+    pub(crate) fn use_snapshot(&mut self, at: Lsn) -> Result<()> {
+        let state = self.reader.as_mut().ok_or(Error::ReadOnlyDatabase)?;
+        let header = state.snapshots.get(&at).ok_or(Error::NoTransaction)?.header;
+        state.snapshot = at;
+        self.header = header;
+        Ok(())
+    }
+
+    /// Releases one holder of the snapshot `at`. Returns true when that was the last holder,
+    /// so the snapshot is closed and its LSN is no longer open.
+    pub(crate) fn end_snapshot(&mut self, at: Lsn) -> bool {
+        let Some(state) = self.reader.as_mut() else {
+            return false;
+        };
+        let Some(open) = state.snapshots.get_mut(&at) else {
+            return false;
+        };
+        open.holders -= 1;
+        if open.holders > 0 {
+            return false;
+        }
+        state.snapshots.remove(&at);
+        if state.snapshot == at {
             state.snapshot = 0;
         }
+        self.txns.remove(&at);
+        true
+    }
+
+    /// Closes every open snapshot at once, which the writer's expiry of the shared pin
+    /// requires. Returns each LSN with its holder count, so the handle can track the holders.
+    pub(crate) fn drop_snapshots(&mut self) -> Vec<(Lsn, usize)> {
+        let Some(state) = self.reader.as_mut() else {
+            return Vec::new();
+        };
+        let dropped: Vec<(Lsn, usize)> = std::mem::take(&mut state.snapshots)
+            .into_iter()
+            .map(|(at, open)| (at, open.holders))
+            .collect();
+        state.snapshot = 0;
+        for (at, _) in &dropped {
+            self.txns.remove(at);
+        }
+        dropped
+    }
+
+    /// The read-only state, or an error on a writer.
+    fn reader_mut(&mut self) -> Result<&mut ReadState> {
+        self.reader.as_mut().ok_or(Error::ReadOnlyDatabase)
     }
 
     /// Whether the dirty pages have grown past the point where a checkpoint is due.
@@ -745,6 +840,7 @@ impl<F: VfsFile> Engine<F> {
             self.write(txn, id, image)?;
             self.header.undo_tail = id;
             self.header.undo_used = 0;
+            self.header.undo_pages += 1;
             self.write_header(txn)?;
         }
         let page = self.header.undo_tail;
@@ -756,6 +852,12 @@ impl<F: VfsFile> Engine<F> {
         self.header.undo_used += need as u32;
         self.write_header(txn)?;
         Ok(page * UNDO_PTR_SCALE + at as u64)
+    }
+
+    /// Records how many undo pages the chain holds now. Purge calls it after it relinks and frees pages.
+    pub(crate) fn set_undo_page_count(&mut self, txn: TxnId, pages: u64) -> Result<()> {
+        self.header.undo_pages = pages;
+        self.write_header(txn)
     }
 
     /// Every undo page, tail first, following the chain. Consistency checks use it.
@@ -939,6 +1041,9 @@ fn encode_header(header: &Header) -> Vec<u8> {
     image[64..72].copy_from_slice(&header.undo_tail.to_le_bytes());
     image[72..76].copy_from_slice(&header.undo_used.to_le_bytes());
     image[80..88].copy_from_slice(&header.max_transaction_age.to_le_bytes());
+    image[88..96].copy_from_slice(&header.undo_pages.to_le_bytes());
+    image[96..104].copy_from_slice(&header.undo_alert_bytes.to_le_bytes());
+    image[104..112].copy_from_slice(&header.undo_purge_bytes.to_le_bytes());
     image
 }
 
@@ -961,9 +1066,21 @@ fn decode_header(image: &[u8]) -> Result<Header> {
         undo_tail: u64_at(image, 64),
         undo_used: u32_at(image, 72),
         max_transaction_age: u64_at(image, 80),
+        undo_pages: u64_at(image, 88),
+        undo_alert_bytes: u64_at(image, 96),
+        undo_purge_bytes: u64_at(image, 104),
     };
     if header.max_transaction_age == 0 {
         return Err(corrupt("header has no transaction age limit"));
+    }
+    if header.undo_alert_bytes == 0 || header.undo_purge_bytes == 0 {
+        return Err(corrupt("header has a zero undo threshold"));
+    }
+    if (header.undo_pages == 0) != (header.undo_tail == 0) || header.undo_pages > header.page_count
+    {
+        return Err(corrupt(
+            "header undo page count disagrees with the undo chain",
+        ));
     }
     if header.page_count < 2 || header.root == 0 || header.root >= header.page_count {
         return Err(corrupt("header describes an impossible tree"));

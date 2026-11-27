@@ -6,6 +6,11 @@
 //! - the **stable LSN**: a snapshot taken at this LSN sees every transaction committed
 //!   before it, and no operation is half-logged. The lease holder publishes it after
 //!   each commit, rollback and checkpoint.
+//! - the **safe LSN**: the stable LSN at the last moment no read-write transaction was active,
+//!   or zero while one is. A reader in another process takes its snapshots only at a safe LSN,
+//!   so a snapshot never sees a transaction that is still running. The dependency tracker in
+//!   `ssi` cannot see reads made in other processes, so this is what keeps them serializable.
+//!   The lease holder zeroes it on attach and publishes it with each stable LSN.
 //! - two **horizons**, written only by the lease holder. The purge horizon is the
 //!   lowest snapshot that purge must keep versions for. The read horizon is the lowest
 //!   snapshot a reader in another process holds, so a checkpoint can overwrite the data
@@ -44,6 +49,8 @@ const MAGIC_AT: usize = 0;
 const STABLE_AT: usize = 8;
 const PURGE_HORIZON_AT: usize = 16;
 const READ_HORIZON_AT: usize = 24;
+/// The safe LSN. Zero means no safe snapshot exists. Offset 32 is the header's free gap.
+const SAFE_AT: usize = 32;
 const SLOT_BASE: usize = 64;
 /// Offsets within a slot: the purge snapshot, the read snapshot, and the monotonic time
 /// at which the read snapshot was pinned.
@@ -109,6 +116,9 @@ impl<V: Vfs> Coord<V> {
         // horizon from an earlier run can be trusted. Both start at zero.
         region.atomic_u64(PURGE_HORIZON_AT).store(0, SeqCst);
         region.atomic_u64(READ_HORIZON_AT).store(0, SeqCst);
+        // No read-write transaction of an earlier run can be trusted to have ended, so no safe
+        // snapshot exists until this writer publishes one.
+        region.atomic_u64(SAFE_AT).store(0, SeqCst);
 
         let slot = claim(&mut slots)?;
         let coord = Self {
@@ -161,6 +171,13 @@ impl<V: Vfs> Coord<V> {
         self.region.atomic_u64(STABLE_AT).store(lsn, SeqCst);
     }
 
+    /// Publishes the safe LSN: the stable LSN while no read-write transaction is active, and
+    /// zero while one is. Called by the lease holder after `set_stable`, so a reader that
+    /// sees a safe LSN also sees a stable LSN at least as new.
+    pub(crate) fn set_safe(&self, lsn: u64) {
+        self.region.atomic_u64(SAFE_AT).store(lsn, SeqCst);
+    }
+
     /// Publishes the LSN of this process's oldest in-process snapshot, so purge keeps
     /// what it reads. Checkpoints ignore it: they never affect in-process readers.
     pub(crate) fn publish_snapshot(&self, lsn: u64) {
@@ -169,28 +186,61 @@ impl<V: Vfs> Coord<V> {
             .store(lsn, SeqCst);
     }
 
-    /// Pins a snapshot at the stable LSN for a reader in this process, publishing it for
-    /// both purge and checkpoints. Returns the snapshot's LSN. Retries until both
-    /// horizons are at or below it, so the data file and the undo area still hold what it reads.
-    pub(crate) fn pin_snapshot(&self) -> u64 {
-        let started = self.now();
-        loop {
-            let snapshot = self.region.atomic_u64(STABLE_AT).load(SeqCst);
-            self.region
-                .atomic_u64(slot_word(self.slot, STARTED_WORD))
-                .store(started, SeqCst);
-            self.region
-                .atomic_u64(slot_word(self.slot, PURGE_WORD))
-                .store(snapshot, SeqCst);
-            self.region
-                .atomic_u64(slot_word(self.slot, READ_WORD))
-                .store(snapshot, SeqCst);
-            let purge = self.region.atomic_u64(PURGE_HORIZON_AT).load(SeqCst);
-            let read = self.region.atomic_u64(READ_HORIZON_AT).load(SeqCst);
-            if purge <= snapshot && read <= snapshot {
-                return snapshot;
-            }
+    /// Pins a snapshot for a reader in this process and returns its LSN, which is the safe
+    /// LSN. Never waits. Fails with `Error::Conflict` when no safe LSN exists, or when a horizon
+    /// is above it. A refused pin publishes nothing.
+    ///
+    /// `held` is the oldest snapshot this process already holds, if any. Its pin stays where it
+    /// is, since the safe LSN is never below it. `started` is the monotonic time the pin begins.
+    ///
+    /// Without `held` the pin is published before the horizons are checked. A writer that
+    /// computes a horizon concurrently either sees this pin or has already published a horizon
+    /// that the check refuses, by the ordering argument in the module doc.
+    pub(crate) fn pin_safe(&self, held: Option<u64>, started: u64) -> Result<u64> {
+        let safe = self.region.atomic_u64(SAFE_AT).load(SeqCst);
+        if safe == 0 {
+            return Err(no_safe_snapshot());
         }
+        if let Some(oldest) = held {
+            return if safe < oldest {
+                Err(no_safe_snapshot())
+            } else {
+                Ok(safe)
+            };
+        }
+        self.region
+            .atomic_u64(slot_word(self.slot, STARTED_WORD))
+            .store(started, SeqCst);
+        self.region
+            .atomic_u64(slot_word(self.slot, PURGE_WORD))
+            .store(safe, SeqCst);
+        self.region
+            .atomic_u64(slot_word(self.slot, READ_WORD))
+            .store(safe, SeqCst);
+        let purge = self.region.atomic_u64(PURGE_HORIZON_AT).load(SeqCst);
+        let read = self.region.atomic_u64(READ_HORIZON_AT).load(SeqCst);
+        if purge <= safe && read <= safe {
+            return Ok(safe);
+        }
+        self.clear_snapshot();
+        Err(no_safe_snapshot())
+    }
+
+    /// Moves this process's pin from `from`, the snapshot it publishes now, up to `to`, the
+    /// oldest snapshot it holds, and gives it the start time `started`. The read word changes
+    /// by compare-and-swap, so a pin the writer has expired is never revived. Returns false
+    /// when the swap fails. The caller then holds nothing and must clear the words.
+    pub(crate) fn move_pin(&self, from: u64, to: u64, started: u64) -> bool {
+        self.region
+            .atomic_u64(slot_word(self.slot, STARTED_WORD))
+            .store(started, SeqCst);
+        self.region
+            .atomic_u64(slot_word(self.slot, PURGE_WORD))
+            .store(to, SeqCst);
+        self.region
+            .atomic_u64(slot_word(self.slot, READ_WORD))
+            .compare_exchange(from, to, SeqCst, SeqCst)
+            .is_ok()
     }
 
     /// Withdraws this process's snapshots from both words.
@@ -331,6 +381,11 @@ fn claim<F: VfsFile>(slots: &mut [F]) -> Result<usize> {
     Err(Error::TooManyProcesses)
 }
 
+/// The refusal for a snapshot that no safe LSN allows yet.
+fn no_safe_snapshot() -> Error {
+    Error::Conflict("no safe snapshot is available; retry".into())
+}
+
 /// Name of a process slot's lock file.
 fn slot_name(path: &str, index: usize) -> String {
     format!("{path}-slot-{index}")
@@ -435,13 +490,21 @@ mod tests {
         assert_eq!(w.purge_horizon().unwrap(), 40);
     }
 
+    /// The read word this process publishes, as the writer's sweeps see it.
+    fn read_word(c: &Coord<SimVfs>) -> u64 {
+        c.region
+            .atomic_u64(slot_word(c.slot, READ_WORD))
+            .load(SeqCst)
+    }
+
     #[test]
     fn pinned_reader_holds_both_horizons() {
         let vfs = SimVfs::new();
         let mut w = attach(&vfs).unwrap();
         let r = attach_reader(&vfs).unwrap();
         w.set_stable(100);
-        assert_eq!(r.pin_snapshot(), 100);
+        w.set_safe(100);
+        assert_eq!(r.pin_safe(None, r.now()).unwrap(), 100);
         w.set_stable(200);
         assert_eq!(w.read_horizon().unwrap(), 100);
         assert_eq!(w.purge_horizon().unwrap(), 100);
@@ -489,7 +552,8 @@ mod tests {
         let mut w = attach(&vfs).unwrap();
         let r = attach_reader(&vfs).unwrap();
         w.set_stable(50);
-        assert_eq!(r.pin_snapshot(), 50);
+        w.set_safe(50);
+        assert_eq!(r.pin_safe(None, r.now()).unwrap(), 50);
         vfs.advance_clock(AGE + 1);
         w.set_stable(200);
         assert_eq!(w.read_horizon().unwrap(), 200);
@@ -503,7 +567,8 @@ mod tests {
         let mut w = attach(&vfs).unwrap();
         let r = attach_reader(&vfs).unwrap();
         w.set_stable(50);
-        r.pin_snapshot();
+        w.set_safe(50);
+        r.pin_safe(None, r.now()).unwrap();
         vfs.advance_clock(AGE);
         w.set_stable(200);
         assert_eq!(w.read_horizon().unwrap(), 50);
@@ -516,13 +581,80 @@ mod tests {
         let mut w = attach(&vfs).unwrap();
         let r = attach_reader(&vfs).unwrap();
         w.set_stable(50);
-        r.pin_snapshot();
+        w.set_safe(50);
+        r.pin_safe(None, r.now()).unwrap();
         vfs.advance_clock(AGE + 1);
         w.set_stable(200);
+        w.set_safe(200);
         w.read_horizon().unwrap();
-        assert_eq!(r.pin_snapshot(), 200);
+        assert_eq!(r.pin_safe(None, r.now()).unwrap(), 200);
         assert!(r.pin_valid(200));
         assert_eq!(w.read_horizon().unwrap(), 200);
+    }
+
+    #[test]
+    fn pin_without_a_safe_lsn_is_refused_and_publishes_nothing() {
+        let vfs = SimVfs::new();
+        let mut w = attach(&vfs).unwrap();
+        let r = attach_reader(&vfs).unwrap();
+        w.set_stable(100);
+        // A fresh writer publishes no safe LSN until it says so.
+        assert!(matches!(r.pin_safe(None, r.now()), Err(Error::Conflict(_))));
+        assert_eq!(read_word(&r), NONE);
+        assert_eq!(w.read_horizon().unwrap(), 100);
+    }
+
+    #[test]
+    fn pin_is_refused_when_a_horizon_is_above_the_safe_lsn() {
+        let vfs = SimVfs::new();
+        let mut w = attach(&vfs).unwrap();
+        let r = attach_reader(&vfs).unwrap();
+        w.set_stable(200);
+        w.set_safe(100);
+        // Nothing holds a snapshot, so the purge horizon moves up to the stable LSN.
+        assert_eq!(w.purge_horizon().unwrap(), 200);
+        assert!(matches!(r.pin_safe(None, r.now()), Err(Error::Conflict(_))));
+        assert_eq!(
+            read_word(&r),
+            NONE,
+            "a refused pin must leave the words as they were"
+        );
+    }
+
+    #[test]
+    fn held_pin_does_not_move_when_a_newer_safe_lsn_is_taken() {
+        let vfs = SimVfs::new();
+        let mut w = attach(&vfs).unwrap();
+        let r = attach_reader(&vfs).unwrap();
+        w.set_stable(100);
+        w.set_safe(100);
+        let first = r.pin_safe(None, r.now()).unwrap();
+        w.set_stable(200);
+        w.set_safe(200);
+        assert_eq!(r.pin_safe(Some(first), r.now()).unwrap(), 200);
+        assert_eq!(
+            read_word(&r),
+            100,
+            "the pin stays at the oldest snapshot held"
+        );
+        assert_eq!(w.read_horizon().unwrap(), 100);
+    }
+
+    #[test]
+    fn move_pin_refuses_a_pin_the_writer_expired() {
+        let vfs = SimVfs::new();
+        let mut w = attach(&vfs).unwrap();
+        let r = attach_reader(&vfs).unwrap();
+        w.set_stable(50);
+        w.set_safe(50);
+        r.pin_safe(None, r.now()).unwrap();
+        vfs.advance_clock(AGE + 1);
+        w.read_horizon().unwrap();
+        assert!(
+            !r.move_pin(50, 60, r.now()),
+            "an expired pin must not be revived"
+        );
+        assert_eq!(read_word(&r), EXPIRED);
     }
 
     #[test]

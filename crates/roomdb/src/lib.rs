@@ -6,6 +6,28 @@
 //! [`Error::Conflict`] rather than waiting. A [`Snapshot`] reads the data committed
 //! when it began and never conflicts with a writer.
 //!
+//! # Isolation levels
+//!
+//! Each read-write transaction has an [`Isolation`] level, chosen with
+//! [`Database::begin_with`]. [`Database::begin`] uses [`Isolation::Serializable`]. The level
+//! is fixed for the transaction's life.
+//!
+//! - [`Isolation::Serializable`] (the default). Reads see the snapshot taken when the
+//!   transaction began, and each read records a dependency on the transactions it skipped.
+//!   A transaction that would close a dependency cycle fails with [`Error::Conflict`], so the
+//!   histories of serializable transactions are serializable with one another.
+//! - [`Isolation::Snapshot`]. Reads see the snapshot taken when the transaction began. No
+//!   dependencies are tracked, so write skew is allowed. A write to a key that changed after
+//!   the transaction began still fails with [`Error::Conflict`] (first committer wins), so lost
+//!   updates are prevented. That failure also dooms the transaction, so it cannot commit.
+//! - [`Isolation::ReadCommitted`]. Each read sees the newest committed value at that moment,
+//!   plus the transaction's own writes. Non-repeatable reads and lost updates are allowed.
+//!
+//! At every level, a write to a key that another open transaction holds fails at once with
+//! [`Error::Conflict`]. A cycle through a snapshot or read-committed transaction is not detected,
+//! because those levels record no dependencies. [`Snapshot`]s from [`Database::snapshot`] and
+//! [`ReadOnly`] reads are serializable.
+//!
 //! ```
 //! use roomdb::{Database, Options, OsVfs, Vfs};
 //!
@@ -34,7 +56,7 @@ use std::time::Duration;
 
 pub use roomdb_common::{Error, Result, Vfs, VfsFile};
 pub use roomdb_storage::os::{OsFile, OsVfs, SystemClock};
-pub use roomdb_storage::{PurgeStats, TxnId};
+pub use roomdb_storage::{Isolation, PurgeStats, TxnId};
 
 use roomdb_storage::BTree;
 
@@ -49,6 +71,14 @@ pub struct Options {
     /// expires it, so it cannot block checkpoints for longer than this. Used only when
     /// creating: the value is stored in the file. Default ten minutes.
     pub max_transaction_age: Duration,
+    /// Undo size in bytes above which [`Database::undo_over_alert`] reports true. Used only
+    /// when creating: stored in the file. Default 1 GiB.
+    pub undo_alert_bytes: u64,
+    /// Undo size in bytes above which the writer purges on its own, at the end of a write or
+    /// transaction. Used only when creating: stored in the file. Default 512 MiB, half the alert:
+    /// routine growth is reclaimed before it reaches the alert, and the alert fires only when
+    /// purge cannot keep up (a reader or an open transaction holds old versions back).
+    pub undo_purge_bytes: u64,
 }
 
 impl Default for Options {
@@ -57,6 +87,8 @@ impl Default for Options {
             page_size: 8192,
             cache_pages: 1024,
             max_transaction_age: Duration::from_secs(10 * 60),
+            undo_alert_bytes: 1 << 30,
+            undo_purge_bytes: 1 << 29,
         }
     }
 }
@@ -93,12 +125,14 @@ impl<V: Vfs> Database<V> {
     /// Creates a new database. Fails if any of its files already exist.
     pub fn create(vfs: &V, path: &str, options: Options) -> Result<Self> {
         let max_age = u64::try_from(options.max_transaction_age.as_nanos()).unwrap_or(u64::MAX);
-        let tree = BTree::create_with_max_transaction_age(
+        let tree = BTree::create_with_undo_limits(
             vfs,
             path,
             options.page_size,
             options.cache_pages,
             max_age,
+            options.undo_alert_bytes,
+            options.undo_purge_bytes,
         )?;
         Ok(Self {
             tree: Arc::new(Mutex::new(tree)),
@@ -126,10 +160,18 @@ impl<V: Vfs> Database<V> {
         })
     }
 
-    /// Starts a read-write transaction. Several may be open at once.
-    /// Dropping it without committing rolls it back.
+    /// Starts a serializable read-write transaction. Several may be open at once.
+    /// Dropping it without committing rolls it back. Same as
+    /// `begin_with(Isolation::Serializable)`.
     pub fn begin(&self) -> Result<Transaction<V>> {
-        let id = lock(&self.tree).begin()?;
+        self.begin_with(Isolation::Serializable)
+    }
+
+    /// Starts a read-write transaction at `level`. Several may be open at once, at any mix of
+    /// levels. Dropping it without committing rolls it back. See the crate docs for what each
+    /// level guarantees.
+    pub fn begin_with(&self, level: Isolation) -> Result<Transaction<V>> {
+        let id = lock(&self.tree).begin_with(level)?;
         Ok(Transaction {
             tree: Arc::clone(&self.tree),
             id,
@@ -175,8 +217,22 @@ impl<V: Vfs> Database<V> {
     }
 
     /// Reclaims old versions that no open snapshot can read. See [`PurgeStats`].
+    /// The writer also purges on its own once undo passes [`Options::undo_purge_bytes`].
     pub fn purge(&self) -> Result<PurgeStats> {
         lock(&self.tree).purge()
+    }
+
+    /// Bytes held by undo pages, which keep superseded versions for readers and rollback.
+    /// Purge lowers it, but freed pages are not returned to the operating system.
+    pub fn undo_bytes(&self) -> Result<u64> {
+        lock(&self.tree).undo_bytes()
+    }
+
+    /// Whether undo has passed the alert threshold, [`Options::undo_alert_bytes`]. This is the
+    /// alert: it is a query, not a callback. Writes are not refused or delayed while it is true,
+    /// so a caller that polls this decides what to do, such as ending a long-running snapshot.
+    pub fn undo_over_alert(&self) -> Result<bool> {
+        lock(&self.tree).undo_over_alert()
     }
 
     /// Largest key accepted, in bytes.
@@ -193,9 +249,14 @@ impl<V: Vfs> Database<V> {
 /// A database opened read-only, beside a writer that may be running in another process.
 ///
 /// It reads through snapshots only, so it has no write methods. It takes no write lease,
-/// runs no recovery and writes nothing. A snapshot it takes is held against the writer's
-/// checkpoints; the writer expires it after the database's age limit, and then reads on
-/// it fail with [`Error::SnapshotTooOld`]. Only one snapshot may be open at a time.
+/// runs no recovery and writes nothing.
+///
+/// A snapshot is taken only at a safe point: when no read-write transaction is open in any
+/// process. While one is open, [`ReadOnly::snapshot`] fails with [`Error::Conflict`], and the
+/// caller retries once it ends. This keeps a snapshot from seeing a transaction that is still
+/// running, which the writer cannot otherwise check in another process. Several snapshots may be
+/// open at once. The writer holds checkpoints back for the oldest of them, and expires them all
+/// after the database's age limit, and then reads on them fail with [`Error::SnapshotTooOld`].
 pub struct ReadOnly<V: Vfs> {
     tree: Arc<Mutex<BTree<V>>>,
 }
@@ -207,8 +268,8 @@ impl<V: Vfs> std::fmt::Debug for ReadOnly<V> {
 }
 
 impl<V: Vfs> ReadOnly<V> {
-    /// Starts a snapshot of the latest committed data. Fails with
-    /// [`Error::TransactionActive`] if another snapshot of this handle is still open.
+    /// Starts a snapshot of the latest committed data. Fails with [`Error::Conflict`] while a
+    /// write transaction is open in any process; retry after it ends.
     pub fn snapshot(&self) -> Result<Snapshot<V>> {
         let id = lock(&self.tree).begin_snapshot()?;
         Ok(Snapshot {
@@ -218,7 +279,8 @@ impl<V: Vfs> ReadOnly<V> {
         })
     }
 
-    /// Returns the latest committed value for `key`, read in its own snapshot.
+    /// Returns the latest committed value for `key`, read in its own snapshot. Fails with
+    /// [`Error::Conflict`] while a write transaction is open, as [`ReadOnly::snapshot`] does.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.snapshot()?.get(key)
     }
@@ -241,8 +303,9 @@ impl<V: Vfs> std::fmt::Debug for Transaction<V> {
 }
 
 impl<V: Vfs> Transaction<V> {
-    /// Returns the value for `key`, including changes made in this transaction.
-    /// Locks the key until the transaction ends.
+    /// Returns the value for `key`, including changes made in this transaction. Takes no lock.
+    /// The transaction's level decides which other committed version is visible: the snapshot
+    /// taken when it began, or for read committed the newest committed value.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         lock(&self.tree).get(self.id, key)
     }
@@ -347,14 +410,36 @@ mod tests {
     }
 
     #[test]
-    fn read_only_handle_allows_one_snapshot_at_a_time() {
+    fn read_only_handle_allows_several_snapshots_at_once() {
         let vfs = SimVfs::new();
-        let _db = Database::create(&vfs, "db", small()).unwrap();
+        let db = Database::create(&vfs, "db", small()).unwrap();
+        db.put(b"k", b"1").unwrap();
         let ro = Database::open_read_only(&vfs, "db", small()).unwrap();
         let first = ro.snapshot().unwrap();
-        assert!(matches!(ro.snapshot(), Err(Error::TransactionActive)));
+        db.put(b"k", b"2").unwrap();
+        // The second snapshot is taken after the writer's commit, so it sees the new value,
+        // while the first still sees the old one.
+        let second = ro.snapshot().unwrap();
+        assert_eq!(first.get(b"k").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(second.get(b"k").unwrap(), Some(b"2".to_vec()));
         drop(first);
-        assert!(ro.snapshot().is_ok());
+        assert_eq!(second.get(b"k").unwrap(), Some(b"2".to_vec()));
+        second.end().unwrap();
+        assert_eq!(ro.get(b"k").unwrap(), Some(b"2".to_vec()));
+    }
+
+    #[test]
+    fn read_only_snapshot_is_refused_while_a_write_transaction_is_open() {
+        let vfs = SimVfs::new();
+        let db = Database::create(&vfs, "db", small()).unwrap();
+        db.put(b"k", b"1").unwrap();
+        let ro = Database::open_read_only(&vfs, "db", small()).unwrap();
+        let tx = db.begin().unwrap();
+        tx.put(b"k", b"2").unwrap();
+        assert!(matches!(ro.snapshot(), Err(Error::Conflict(_))));
+        assert!(matches!(ro.get(b"k"), Err(Error::Conflict(_))));
+        tx.rollback().unwrap();
+        assert_eq!(ro.get(b"k").unwrap(), Some(b"1".to_vec()));
     }
 
     #[test]
@@ -466,5 +551,167 @@ mod tests {
         let stats = db.purge().unwrap();
         assert_eq!(stats.versions_cut, 2);
         assert_eq!(db.get(b"k").unwrap(), Some(b"3".to_vec()));
+    }
+
+    #[test]
+    fn zero_undo_thresholds_are_refused() {
+        let vfs = SimVfs::new();
+        let purge_zero = Options {
+            undo_purge_bytes: 0,
+            ..small()
+        };
+        assert!(matches!(
+            Database::create(&vfs, "db", purge_zero),
+            Err(Error::BadUndoThreshold)
+        ));
+        let alert_zero = Options {
+            undo_alert_bytes: 0,
+            ..small()
+        };
+        assert!(matches!(
+            Database::create(&vfs, "db", alert_zero),
+            Err(Error::BadUndoThreshold)
+        ));
+    }
+
+    #[test]
+    fn undo_size_and_alert_are_visible_on_the_facade() {
+        let vfs = SimVfs::new();
+        let options = Options {
+            undo_alert_bytes: 4096,
+            undo_purge_bytes: 1 << 40,
+            ..small()
+        };
+        let db = Database::create(&vfs, "db", options).unwrap();
+        assert_eq!(db.undo_bytes().unwrap(), 0);
+        assert!(!db.undo_over_alert().unwrap());
+        for v in 0..10u8 {
+            db.put(b"k", &[v; 900]).unwrap();
+        }
+        assert!(db.undo_bytes().unwrap() > 4096);
+        assert!(db.undo_over_alert().unwrap());
+        db.purge().unwrap();
+        // Purge keeps the tail page, so one page of undo remains.
+        assert_eq!(db.undo_bytes().unwrap(), 4096);
+        assert!(!db.undo_over_alert().unwrap());
+    }
+
+    #[test]
+    fn write_skew_is_refused_by_default_and_allowed_under_snapshot() {
+        let vfs = SimVfs::new();
+        let db = Database::create(&vfs, "db", small()).unwrap();
+        db.put(b"a", b"1").unwrap();
+        db.put(b"b", b"1").unwrap();
+
+        // `begin` is serializable, so the second writer is refused.
+        let t1 = db.begin().unwrap();
+        let t2 = db.begin().unwrap();
+        for t in [&t1, &t2] {
+            assert_eq!(t.get(b"a").unwrap(), Some(b"1".to_vec()));
+            assert_eq!(t.get(b"b").unwrap(), Some(b"1".to_vec()));
+        }
+        t1.put(b"a", b"0").unwrap();
+        assert!(matches!(t2.put(b"b", b"0"), Err(Error::Conflict(_))));
+        t2.rollback().unwrap();
+        t1.commit().unwrap();
+        assert_eq!(db.get(b"b").unwrap(), Some(b"1".to_vec()));
+
+        // Under snapshot isolation both writers commit, and the write skew is allowed.
+        let s1 = db.begin_with(Isolation::Snapshot).unwrap();
+        let s2 = db.begin_with(Isolation::Snapshot).unwrap();
+        for t in [&s1, &s2] {
+            assert_eq!(t.get(b"a").unwrap(), Some(b"0".to_vec()));
+            assert_eq!(t.get(b"b").unwrap(), Some(b"1".to_vec()));
+        }
+        s1.put(b"a", b"x").unwrap();
+        s2.put(b"b", b"x").unwrap();
+        s1.commit().unwrap();
+        s2.commit().unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b"x".to_vec()));
+        assert_eq!(db.get(b"b").unwrap(), Some(b"x".to_vec()));
+    }
+
+    #[test]
+    fn lost_update_is_refused_under_snapshot_and_happens_under_read_committed() {
+        let vfs = SimVfs::new();
+        let db = Database::create(&vfs, "db", small()).unwrap();
+        db.put(b"k", b"0").unwrap();
+
+        let s1 = db.begin_with(Isolation::Snapshot).unwrap();
+        assert_eq!(s1.get(b"k").unwrap(), Some(b"0".to_vec()));
+        db.put(b"k", b"1").unwrap();
+        assert!(matches!(s1.put(b"k", b"1"), Err(Error::Conflict(_))));
+        s1.rollback().unwrap();
+        assert_eq!(db.get(b"k").unwrap(), Some(b"1".to_vec()));
+
+        // Read committed: r1 read "1" and computes "2" from it. Another write of "5" commits in
+        // between, and r1's write is still accepted, so "5" is lost.
+        let r1 = db.begin_with(Isolation::ReadCommitted).unwrap();
+        assert_eq!(r1.get(b"k").unwrap(), Some(b"1".to_vec()));
+        db.put(b"k", b"5").unwrap();
+        r1.put(b"k", b"2").unwrap();
+        r1.commit().unwrap();
+        assert_eq!(db.get(b"k").unwrap(), Some(b"2".to_vec()));
+    }
+
+    #[test]
+    fn read_committed_sees_each_commit_and_snapshot_does_not() {
+        let vfs = SimVfs::new();
+        let db = Database::create(&vfs, "db", small()).unwrap();
+        db.put(b"k", b"0").unwrap();
+        let rc = db.begin_with(Isolation::ReadCommitted).unwrap();
+        let snap = db.begin_with(Isolation::Snapshot).unwrap();
+        assert_eq!(rc.get(b"k").unwrap(), Some(b"0".to_vec()));
+        assert_eq!(snap.get(b"k").unwrap(), Some(b"0".to_vec()));
+        db.put(b"k", b"1").unwrap();
+        assert_eq!(rc.get(b"k").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(snap.get(b"k").unwrap(), Some(b"0".to_vec()));
+        rc.commit().unwrap();
+        snap.commit().unwrap();
+    }
+
+    #[test]
+    fn key_locks_hold_at_every_level_on_the_facade() {
+        let vfs = SimVfs::new();
+        let db = Database::create(&vfs, "db", small()).unwrap();
+        db.put(b"k", b"0").unwrap();
+        let levels = [
+            Isolation::Serializable,
+            Isolation::Snapshot,
+            Isolation::ReadCommitted,
+        ];
+        for holder_level in levels {
+            for other_level in levels {
+                let holder = db.begin_with(holder_level).unwrap();
+                holder.put(b"k", b"held").unwrap();
+                let other = db.begin_with(other_level).unwrap();
+                assert!(
+                    matches!(other.put(b"k", b"x"), Err(Error::Conflict(_))),
+                    "{holder_level:?} holds the key, {other_level:?} writes it"
+                );
+                other.rollback().unwrap();
+                holder.rollback().unwrap();
+            }
+        }
+        assert_eq!(db.get(b"k").unwrap(), Some(b"0".to_vec()));
+    }
+
+    #[test]
+    fn read_committed_rollback_survives_a_crash() {
+        for seed in 0..4 {
+            let vfs = SimVfs::new();
+            let db = Database::create(&vfs, "db", small()).unwrap();
+            db.put(b"kept", b"1").unwrap();
+            let rc = db.begin_with(Isolation::ReadCommitted).unwrap();
+            rc.put(b"lost", b"2").unwrap();
+            rc.rollback().unwrap();
+            db.checkpoint().unwrap();
+            drop(db);
+            vfs.crash(CrashMode::Torn(seed));
+
+            let db = Database::open(&vfs, "db", small()).unwrap();
+            assert_eq!(db.get(b"lost").unwrap(), None, "seed {seed}");
+            assert_eq!(db.get(b"kept").unwrap(), Some(b"1".to_vec()), "seed {seed}");
+        }
     }
 }

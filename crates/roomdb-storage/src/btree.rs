@@ -7,11 +7,13 @@
 //! than removing the entry, so the key's history stays readable.
 //!
 //! Concurrency: a write locks its key exclusively until commit or rollback. A write to a key
-//! another transaction holds, or to a key that changed after this transaction began, fails
-//! at once with [`Error::Conflict`]. Reads take no locks: they see the snapshot taken when the
-//! transaction began. Serializability comes from tracking read-write dependencies between
-//! transactions (see the `ssi` module), which refuses any transaction that would close a cycle.
-//! Nothing blocks, so there is no waiting and no deadlock.
+//! another transaction holds fails at once with [`Error::Conflict`], at every [`Isolation`]
+//! level. Reads take no locks. A serializable or snapshot transaction reads the snapshot taken
+//! when it began, and under snapshot isolation a write to a key that changed after it began also
+//! fails. A read-committed transaction reads the newest committed version at each read. Only
+//! serializable transactions record read-write dependencies (see the `ssi` module), which refuse
+//! any serializable transaction that would close a cycle. Nothing blocks, so there is no waiting
+//! and no deadlock.
 //!
 //! Undo is logical: a key operation is undone by restoring the stored version that
 //! it replaced (or removing the key if there was none), so a rollback never restores
@@ -28,7 +30,7 @@ use std::io;
 use roomdb_common::{Error, LockMode, Result, Vfs, VfsFile};
 
 use crate::coord::Coord;
-use crate::engine::{Engine, FROZEN, undo_page_of};
+use crate::engine::{Engine, FROZEN, Limits, undo_page_of};
 use crate::node::{Node, split_internal, split_leaf};
 use crate::pager::{PageId, check_page_size, corrupt};
 use crate::ssi::Ssi;
@@ -53,10 +55,31 @@ pub struct BTree<V: Vfs> {
     expired: BTreeSet<TxnId>,
     /// Whether a checkpoint is running, so the purge it may start does not start another.
     checkpointing: bool,
+    /// Whether a purge is running. Expiring a transaction inside it ends that transaction, which
+    /// reaches the automatic purge again; that nested call is skipped.
+    purging: bool,
+    /// Undo size below which the automatic purge at the end of a transaction is not retried. See `maybe_purge`.
+    purge_gate: u64,
+    /// The same gate for the purge run inside a write, which cannot reclaim the keys that write holds.
+    put_purge_gate: u64,
     /// Read-write dependencies between in-process transactions, for serializability.
     ssi: Ssi,
+    /// Isolation level of each open read-write transaction that is not serializable. A
+    /// transaction missing from this map is serializable.
+    levels: BTreeMap<TxnId, Isolation>,
     /// This process's attachment to the coordination file shared by all processes.
     coord: Coord<V>,
+    /// Read-write transactions begun by `begin` that have not ended. While any is open, the
+    /// safe LSN is zero and readers in other processes take no snapshot.
+    writers: BTreeSet<TxnId>,
+    /// Read-only handle: snapshots this handle held when the writer expired their shared pin,
+    /// with their holder counts. Reads on them fail with `SnapshotTooOld` until they end.
+    expired_snapshots: BTreeMap<TxnId, usize>,
+    /// Read-only handle: when each open snapshot LSN was first pinned, in monotonic nanoseconds.
+    pinned_since: BTreeMap<TxnId, u64>,
+    /// Read-only handle: the snapshot LSN whose pin this process publishes, if any. It is the
+    /// oldest of `pinned_since`, so the writer's horizon never passes an open snapshot.
+    published: Option<TxnId>,
 }
 
 impl<V: Vfs> fmt::Debug for BTree<V> {
@@ -78,6 +101,36 @@ struct Removal {
     found: bool,
     /// The node freed its own page because it became empty.
     empty: bool,
+}
+
+/// The isolation level of a read-write transaction, chosen when it begins and fixed for its life.
+///
+/// Every level takes the key lock on a write, so a write to a key another open transaction
+/// holds fails with [`Error::Conflict`] at every level. The levels differ in what a read sees
+/// and in the checks that run against other transactions.
+///
+/// Serializable transactions are serializable with one another. A cycle that runs through a
+/// snapshot or read-committed transaction is not detected, because those transactions record no
+/// dependencies. Read-only snapshots taken with [`BTree::begin_snapshot`] are always serializable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Isolation {
+    /// Serializable snapshot isolation, and the level [`BTree::begin`] uses. Reads see the
+    /// snapshot taken when the transaction began, and each read records a read-write dependency.
+    /// A transaction that becomes a pivot (it has an incoming and an outgoing dependency) is
+    /// refused, so a pivot cannot commit. A write to a key that changed after the transaction
+    /// began also fails.
+    #[default]
+    Serializable,
+    /// Snapshot isolation. Reads see the snapshot taken when the transaction began. No
+    /// dependencies are recorded and no pivot is refused, so write skew is allowed. A write still
+    /// fails with [`Error::Conflict`] if the key changed after the transaction began (first
+    /// committer wins), so lost updates are prevented. That failure dooms the transaction: it
+    /// cannot commit, and its later calls fail with a serialization error.
+    Snapshot,
+    /// Read committed. Each read sees the newest committed version of the key at the moment of
+    /// the read, plus the transaction's own writes. There is no snapshot, no dependency tracking
+    /// and no first-committer check, so non-repeatable reads and lost updates are allowed.
+    ReadCommitted,
 }
 
 /// What a purge reclaimed.
@@ -113,6 +166,49 @@ fn companion_names(path: &str) -> [String; 5] {
     ]
 }
 
+/// Test-only hook points in [`BTree::read_snapshot`], one on each side of the read.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadPoint {
+    /// After the pin check that precedes the read, before the read.
+    BeforeRead,
+    /// After the read, before the pin check that follows it.
+    AfterRead,
+}
+
+/// A hook armed for one read point, to run once.
+#[cfg(test)]
+type ReadHook = (ReadPoint, Box<dyn FnOnce()>);
+
+#[cfg(test)]
+thread_local! {
+    /// The hook armed on this thread. Thread-local, so each test has its own.
+    static READ_HOOK: std::cell::RefCell<Option<ReadHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Arms `hook` to run once, at `point`, during the next snapshot read on this thread.
+#[cfg(test)]
+pub(crate) fn set_read_hook(point: ReadPoint, hook: Box<dyn FnOnce()>) {
+    READ_HOOK.with(|slot| *slot.borrow_mut() = Some((point, hook)));
+}
+
+/// Runs the armed hook if it is for `point`. The cell is released before the hook runs, so the
+/// hook may arm or use other hooks.
+#[cfg(test)]
+fn run_read_hook(point: ReadPoint) {
+    let hook = READ_HOOK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|(p, _)| *p == point) {
+            slot.take().map(|(_, hook)| hook)
+        } else {
+            None
+        }
+    });
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// The error for a transaction that serializability ruled out.
 fn serialization_failure(txn: TxnId) -> Error {
     Error::Conflict(format!(
@@ -127,6 +223,15 @@ const COMMIT_TABLE_LIMIT: usize = 4096;
 /// How long a reader may hold a snapshot before the writer expires it, unless the
 /// database was created with another limit: ten minutes, in nanoseconds.
 pub const DEFAULT_MAX_TRANSACTION_AGE_NANOS: u64 = 10 * 60 * 1_000_000_000;
+
+/// Undo size in bytes above which an alert is raised, unless the database was created with
+/// another limit: 1 GiB.
+pub const DEFAULT_UNDO_ALERT_BYTES: u64 = 1 << 30;
+
+/// Undo size in bytes above which the writer purges on its own, unless the database was created
+/// with another limit: 512 MiB, half the alert. Purge scans the whole tree, so it runs well before
+/// the alert, and the alert fires only when purge cannot keep up, such as while a reader holds old versions.
+pub const DEFAULT_UNDO_PURGE_BYTES: u64 = 1 << 29;
 
 impl<V: Vfs> BTree<V> {
     /// Creates a new database with the default transaction age limit. Fails if any of its
@@ -151,10 +256,41 @@ impl<V: Vfs> BTree<V> {
         cache_pages: usize,
         max_transaction_age_nanos: u64,
     ) -> Result<Self> {
+        Self::create_with_undo_limits(
+            vfs,
+            path,
+            page_size,
+            cache_pages,
+            max_transaction_age_nanos,
+            DEFAULT_UNDO_ALERT_BYTES,
+            DEFAULT_UNDO_PURGE_BYTES,
+        )
+    }
+
+    /// Creates a new database with its undo alert and automatic purge thresholds, in bytes.
+    /// Both are stored in the file, so every process agrees on them. Fails if either is zero,
+    /// or if any of the files already exists.
+    pub fn create_with_undo_limits(
+        vfs: &V,
+        path: &str,
+        page_size: u32,
+        cache_pages: usize,
+        max_transaction_age_nanos: u64,
+        undo_alert_bytes: u64,
+        undo_purge_bytes: u64,
+    ) -> Result<Self> {
         let size = check_page_size(page_size)?;
         if max_transaction_age_nanos == 0 {
             return Err(Error::BadTransactionAge);
         }
+        if undo_alert_bytes == 0 || undo_purge_bytes == 0 {
+            return Err(Error::BadUndoThreshold);
+        }
+        let limits = Limits {
+            max_transaction_age: max_transaction_age_nanos,
+            undo_alert_bytes,
+            undo_purge_bytes,
+        };
         let [data, wal, wal_b, ctl, lock] = companion_names(path);
         let mut lease = vfs.create(&lock)?;
         lease.lock(LockMode::Exclusive).map_err(lock_error)?;
@@ -164,27 +300,36 @@ impl<V: Vfs> BTree<V> {
         let ctl = vfs.create(&ctl)?;
         let coord = Coord::attach(vfs, path, max_transaction_age_nanos)?;
         vfs.sync_dir(parent_dir(path))?;
-        let eng = Engine::create(
-            data,
-            [wal_a, wal_b],
-            ctl,
-            size,
-            cache_pages,
-            max_transaction_age_nanos,
-        )?;
-        coord.set_stable(eng.log_end());
-        Ok(Self {
+        let eng = Engine::create(data, [wal_a, wal_b], ctl, size, cache_pages, limits)?;
+        // No transaction is open yet, so the safe LSN is the stable LSN.
+        let at = eng.log_end();
+        coord.set_stable(at);
+        coord.set_safe(at);
+        Ok(Self::with_parts(eng, Some(lease), coord))
+    }
+
+    /// The handle's state around an engine and a coordination attachment, with nothing open.
+    fn with_parts(eng: Engine<V::File>, lease: Option<V::File>, coord: Coord<V>) -> Self {
+        Self {
             eng,
-            _lease: Some(lease),
+            _lease: lease,
             locks: BTreeMap::new(),
             held: BTreeMap::new(),
             read_only: BTreeSet::new(),
             started: BTreeMap::new(),
             expired: BTreeSet::new(),
             checkpointing: false,
+            purging: false,
+            purge_gate: 0,
+            put_purge_gate: 0,
             ssi: Ssi::default(),
+            levels: BTreeMap::new(),
             coord,
-        })
+            writers: BTreeSet::new(),
+            expired_snapshots: BTreeMap::new(),
+            pinned_since: BTreeMap::new(),
+            published: None,
+        }
     }
 
     /// Opens a database. If the last run ended with transactions still open, they
@@ -200,18 +345,7 @@ impl<V: Vfs> BTree<V> {
         let ctl = vfs.open(&ctl)?;
         let eng = Engine::open(data, [wal_a, wal_b], ctl, cache_pages)?;
         let coord = Coord::attach(vfs, path, eng.max_transaction_age())?;
-        let mut tree = Self {
-            eng,
-            _lease: Some(lease),
-            locks: BTreeMap::new(),
-            held: BTreeMap::new(),
-            read_only: BTreeSet::new(),
-            started: BTreeMap::new(),
-            expired: BTreeSet::new(),
-            checkpointing: false,
-            ssi: Ssi::default(),
-            coord,
-        };
+        let mut tree = Self::with_parts(eng, Some(lease), coord);
         let mut losers = tree.eng.open_txns();
         losers.sort_by_key(|&(_, last)| std::cmp::Reverse(last));
         for (txn, _) in losers {
@@ -231,18 +365,8 @@ impl<V: Vfs> BTree<V> {
         let wal_b = vfs.open(&wal_b)?;
         let ctl = vfs.open(&ctl)?;
         let coord = Coord::attach_reader(vfs, path)?;
-        Ok(Self {
-            eng: Engine::open_reader(data, [wal_a, wal_b], ctl, cache_pages)?,
-            _lease: None,
-            locks: BTreeMap::new(),
-            held: BTreeMap::new(),
-            read_only: BTreeSet::new(),
-            started: BTreeMap::new(),
-            expired: BTreeSet::new(),
-            checkpointing: false,
-            ssi: Ssi::default(),
-            coord,
-        })
+        let eng = Engine::open_reader(data, [wal_a, wal_b], ctl, cache_pages)?;
+        Ok(Self::with_parts(eng, None, coord))
     }
 
     /// How long a reader may hold a snapshot before it is expired, in nanoseconds.
@@ -264,14 +388,36 @@ impl<V: Vfs> BTree<V> {
         }
     }
 
-    /// Starts a transaction and returns its id.
+    /// Starts a serializable transaction and returns its id. Same as
+    /// [`BTree::begin_with`] with [`Isolation::Serializable`].
     pub fn begin(&mut self) -> Result<TxnId> {
+        self.begin_with(Isolation::Serializable)
+    }
+
+    /// Starts a read-write transaction at `level` and returns its id. The level is fixed for the
+    /// transaction's life. See [`Isolation`] for what each level guarantees.
+    pub fn begin_with(&mut self, level: Isolation) -> Result<TxnId> {
         self.writable()?;
         self.expire_transactions()?;
+        // No snapshot may be taken in other processes while this transaction is open.
+        self.coord.set_safe(0);
         let txn = self.eng.begin()?;
+        self.writers.insert(txn);
         self.started.insert(txn, self.coord.now());
         self.ssi.begin(txn);
+        if level != Isolation::Serializable {
+            self.levels.insert(txn, level);
+        }
         Ok(txn)
+    }
+
+    /// The isolation level of an open transaction. Snapshot transactions from
+    /// [`BTree::begin_snapshot`] are serializable.
+    fn isolation_of(&self, txn: TxnId) -> Isolation {
+        self.levels
+            .get(&txn)
+            .copied()
+            .unwrap_or(Isolation::Serializable)
     }
 
     /// Number of commit-status entries held. Checkpoints purge once it passes a limit.
@@ -297,25 +443,21 @@ impl<V: Vfs> BTree<V> {
         self.eng.log_end()
     }
 
+    /// The purge horizon this process computes now. Tests check what a pinned reader holds it to.
+    #[cfg(test)]
+    pub(crate) fn purge_horizon(&mut self) -> Result<u64> {
+        self.coord.purge_horizon()
+    }
+
     /// Starts a read-only snapshot transaction. Its reads see exactly the data
     /// committed before it began, and never wait for or conflict with writers.
+    ///
+    /// On a read-only handle the snapshot is taken at the safe LSN, which exists only while no
+    /// read-write transaction is open in any process. Otherwise this fails with
+    /// [`Error::Conflict`], and the caller retries. Several snapshots may be open at once.
     pub fn begin_snapshot(&mut self) -> Result<TxnId> {
         if self.is_read_only() {
-            // One snapshot at a time: the pin is a single slot.
-            if !self.read_only.is_empty() {
-                return Err(Error::TransactionActive);
-            }
-            let at = self.coord.pin_snapshot();
-            return match self.eng.begin_snapshot(at) {
-                Ok(txn) => {
-                    self.read_only.insert(txn);
-                    Ok(txn)
-                }
-                Err(e) => {
-                    self.coord.clear_snapshot();
-                    Err(e)
-                }
-            };
+            return self.begin_reader_snapshot();
         }
         self.expire_transactions()?;
         let txn = self.eng.begin()?;
@@ -330,20 +472,25 @@ impl<V: Vfs> BTree<V> {
     /// handle, ends a snapshot instead.
     pub fn commit(&mut self, txn: TxnId) -> Result<()> {
         if self.is_read_only() {
-            return self.end_reader_snapshot(txn);
+            return self.end_reader_snapshot(txn, true);
         }
         self.expire_transactions()?;
         if self.expired.remove(&txn) {
             return Err(Error::TransactionTooOld);
         }
-        // A pivot cannot commit: the dependency cycle it closes would not be serializable.
-        if self.ssi.is_doomed(txn) || self.ssi.is_pivot(txn) {
+        // A doomed transaction cannot commit at any level. A pivot cannot commit either, but
+        // only a serializable transaction can be a pivot: non-serializable ones never gain an
+        // outgoing dependency (see `ssi`).
+        let serializable = self.isolation_of(txn) == Isolation::Serializable;
+        if self.ssi.is_doomed(txn) || (serializable && self.ssi.is_pivot(txn)) {
             self.started.remove(&txn);
             self.rollback_writer(txn)?;
             return Err(serialization_failure(txn));
         }
         self.started.remove(&txn);
         self.eng.commit(txn)?;
+        self.writers.remove(&txn);
+        self.levels.remove(&txn);
         if let Some(lsn) = self.eng.commit_lsn(txn) {
             self.ssi.committed(txn, lsn);
         }
@@ -355,7 +502,7 @@ impl<V: Vfs> BTree<V> {
     /// Undoes a transaction's changes and ends it. On a read-only handle, ends a snapshot.
     pub fn rollback(&mut self, txn: TxnId) -> Result<()> {
         if self.is_read_only() {
-            return self.end_reader_snapshot(txn);
+            return self.end_reader_snapshot(txn, false);
         }
         self.expire_transactions()?;
         if self.expired.remove(&txn) {
@@ -370,6 +517,8 @@ impl<V: Vfs> BTree<V> {
         let last = self.eng.last_of(txn)?;
         self.undo_chain(txn, last, 0)?;
         self.eng.abort(txn)?;
+        self.writers.remove(&txn);
+        self.levels.remove(&txn);
         self.eng.reload_header()?;
         self.ssi.forget(txn);
         self.read_only.remove(&txn);
@@ -410,21 +559,135 @@ impl<V: Vfs> BTree<V> {
         }
     }
 
-    /// Ends a snapshot taken on a read-only handle and lets the writer move on.
-    fn end_reader_snapshot(&mut self, txn: TxnId) -> Result<()> {
-        if !self.read_only.remove(&txn) {
+    /// Takes a snapshot on a read-only handle at the safe LSN. The first snapshot pins it. Later
+    /// ones share the pin, which stays at the oldest snapshot held.
+    fn begin_reader_snapshot(&mut self) -> Result<TxnId> {
+        let now = self.coord.now();
+        match self.published {
+            Some(held) if !self.coord.pin_valid(held) => self.expire_pins(),
+            _ => {}
+        }
+        let fresh = self.published.is_none();
+        let at = self.coord.pin_safe(self.published, now)?;
+        if fresh {
+            self.published = Some(at);
+        }
+        match self.hold_at(at, now) {
+            Ok(txn) => Ok(txn),
+            Err(e) => {
+                // Withdraws a fresh pin that nothing holds, and any pin left over from `hold_at`.
+                self.publish_pin();
+                Err(e)
+            }
+        }
+    }
+
+    /// Adds a holder to the snapshot at `at` and publishes the pin for the oldest snapshot.
+    fn hold_at(&mut self, at: TxnId, now: u64) -> Result<TxnId> {
+        if self.expired_snapshots.contains_key(&at) {
+            // The old holders of this LSN are still open. A new holder would share their id.
+            return Err(Error::SnapshotTooOld);
+        }
+        self.pinned_since.entry(at).or_insert(now);
+        if !self.publish_pin() {
+            return Err(Error::SnapshotTooOld);
+        }
+        match self.eng.begin_snapshot(at) {
+            Ok(txn) => {
+                self.read_only.insert(txn);
+                Ok(txn)
+            }
+            Err(e) => {
+                if !self.read_only.contains(&at) {
+                    self.pinned_since.remove(&at);
+                }
+                self.publish_pin();
+                Err(e)
+            }
+        }
+    }
+
+    /// Makes the words this process publishes match its oldest open snapshot. Raising the pin
+    /// is the only change ever made to it, and it is made by compare-and-swap. Returns false
+    /// when the writer expired the pin: every snapshot then ends in `expire_pins`.
+    fn publish_pin(&mut self) -> bool {
+        let target = self
+            .pinned_since
+            .first_key_value()
+            .map(|(&lsn, &since)| (lsn, since));
+        match (self.published, target) {
+            (Some(published), Some((lsn, since))) if published != lsn => {
+                if self.coord.move_pin(published, lsn, since) {
+                    self.published = Some(lsn);
+                    true
+                } else {
+                    self.expire_pins();
+                    false
+                }
+            }
+            (Some(_), None) => {
+                self.published = None;
+                self.coord.clear_snapshot();
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Ends every snapshot this handle holds, because the writer expired the shared pin. Their
+    /// holders learn so on their next call, and end them as usual.
+    fn expire_pins(&mut self) {
+        for (at, holders) in self.eng.drop_snapshots() {
+            if self.read_only.contains(&at) {
+                self.expired_snapshots.insert(at, holders);
+            }
+        }
+        self.read_only.clear();
+        self.pinned_since.clear();
+        self.published = None;
+        self.coord.clear_snapshot();
+    }
+
+    /// Ends one holder of a snapshot on a read-only handle. Committing an expired snapshot
+    /// reports that it expired. Rolling it back is quiet.
+    fn end_reader_snapshot(&mut self, txn: TxnId, commit: bool) -> Result<()> {
+        if let Some(holders) = self.expired_snapshots.get_mut(&txn) {
+            *holders -= 1;
+            if *holders == 0 {
+                self.expired_snapshots.remove(&txn);
+            }
+            return if commit {
+                Err(Error::SnapshotTooOld)
+            } else {
+                Ok(())
+            };
+        }
+        if !self.read_only.contains(&txn) {
             return Err(Error::NoTransaction);
         }
-        self.eng.end_snapshot(txn);
-        self.coord.clear_snapshot();
+        if self.eng.end_snapshot(txn) {
+            self.read_only.remove(&txn);
+            self.pinned_since.remove(&txn);
+        }
+        self.publish_pin();
         Ok(())
+    }
+
+    /// Publishes the stable LSN and the safe LSN. The safe LSN is `at` only when no read-write
+    /// transaction is open, and zero otherwise. The stable LSN is set first, so a reader that
+    /// sees a safe LSN also sees a stable LSN at least as new.
+    fn publish_stable(&self, at: Lsn) {
+        self.coord.set_stable(at);
+        self.coord
+            .set_safe(if self.writers.is_empty() { at } else { 0 });
     }
 
     /// Called when a transaction ends: the log is at an operation boundary, so readers
     /// may take their snapshot here, and the oldest live snapshot is republished.
     fn end_operation(&mut self) -> Result<()> {
-        self.coord.set_stable(self.eng.log_end());
+        self.publish_stable(self.eng.log_end());
         self.publish_snapshots();
+        self.maybe_purge(true)?;
         self.maybe_checkpoint()
     }
 
@@ -436,6 +699,62 @@ impl<V: Vfs> BTree<V> {
         } else {
             Ok(())
         }
+    }
+
+    /// Purges once undo passes the purge threshold. Called at operation boundaries, like
+    /// [`BTree::maybe_checkpoint`]. `at_end` is true when a transaction has just ended and
+    /// released its keys, the only time that transaction's own old versions can be reclaimed.
+    ///
+    /// A purge that cannot get undo below the threshold (a reader holds old versions back) is
+    /// not retried until undo has grown by another threshold. Otherwise a long reader would make
+    /// every write scan the whole tree. The gate resets once undo is back under the threshold.
+    fn maybe_purge(&mut self, at_end: bool) -> Result<()> {
+        if self.purging {
+            return Ok(());
+        }
+        let limit = self.eng.header().undo_purge_bytes;
+        let bytes = self.undo_bytes()?;
+        if bytes <= limit {
+            self.purge_gate = 0;
+            self.put_purge_gate = 0;
+            return Ok(());
+        }
+        let gate = if at_end {
+            self.purge_gate
+        } else {
+            self.put_purge_gate
+        };
+        if bytes <= gate {
+            return Ok(());
+        }
+        self.purge()?;
+        let after = self.undo_bytes()?;
+        let next = if after > limit {
+            after.saturating_add(limit)
+        } else {
+            0
+        };
+        if at_end {
+            self.purge_gate = next;
+        } else {
+            self.put_purge_gate = next;
+        }
+        Ok(())
+    }
+
+    /// Bytes held by undo pages: superseded versions kept for readers and for rollback. Read
+    /// from the header, so it costs no I/O beyond the header page. Purge frees pages it no
+    /// longer needs, except the tail page, and freed pages are not returned to the OS.
+    pub fn undo_bytes(&self) -> Result<u64> {
+        self.writable()?;
+        let pages = self.eng.header().undo_pages;
+        Ok(pages.saturating_mul(self.page_size() as u64))
+    }
+
+    /// Whether undo is above the alert threshold stored in the file. Nothing is blocked or
+    /// logged when it is: the caller decides what to do.
+    pub fn undo_over_alert(&self) -> Result<bool> {
+        Ok(self.undo_bytes()? > self.eng.header().undo_alert_bytes)
     }
 
     /// Publishes this process's oldest live snapshot to the coordination file, or
@@ -471,9 +790,10 @@ impl<V: Vfs> BTree<V> {
         if self.commit_table_len() > COMMIT_TABLE_LIMIT {
             self.purge()?;
         }
-        // Between operations, so the log end is a consistent point for readers.
+        // Between operations, so the log end is a consistent point for readers. Published
+        // before the horizon check, so a held-back checkpoint still publishes the safe LSN.
         let at = self.eng.log_end();
-        self.coord.set_stable(at);
+        self.publish_stable(at);
         if self.coord.read_horizon()? < at {
             return Ok(());
         }
@@ -501,58 +821,93 @@ impl<V: Vfs> BTree<V> {
         self.page_size() / 4
     }
 
-    /// Returns the value stored under `key`, if any. Locks the key for `txn`.
+    /// Returns the value stored under `key`, if any, as `txn` sees it. Takes no lock. The level
+    /// decides the version: the snapshot for serializable and snapshot transactions, and the
+    /// newest committed version for read committed. The transaction's own writes are always seen.
     pub fn get(&mut self, txn: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if self.is_read_only() {
+            if self.expired_snapshots.contains_key(&txn) {
+                return Err(Error::SnapshotTooOld);
+            }
+            if self.read_only.contains(&txn) {
+                return self.read_snapshot(txn, key);
+            }
+            // A read-only handle has no transactions of its own, only snapshots.
+            return Err(Error::NoTransaction);
+        }
         self.check_alive(txn)?;
         if self.read_only.contains(&txn) {
             return self.read_snapshot(txn, key);
         }
-        if self.is_read_only() {
-            // A read-only handle has no transactions of its own, only snapshots.
-            return Err(Error::NoTransaction);
+        // Reads take no lock. The level decides which version is visible.
+        self.check_not_doomed(txn)?;
+        match self.isolation_of(txn) {
+            Isolation::Serializable => self.snapshot_get(txn, key),
+            level => Ok(self.read_at(txn, key, level)?.0),
         }
-        // Reads take no lock: they see the snapshot taken when the transaction began.
-        self.check_serializable(txn)?;
-        self.snapshot_get(txn, key)
     }
 
-    /// Reads `key` in a snapshot. On a read-only handle the pin must hold before and
-    /// after the read. If the writer expired it, the snapshot ends and the read fails,
-    /// so a page the checkpoint overwrote is never returned.
+    /// Reads `key` in a snapshot. On a read-only handle the shared pin must hold before and
+    /// after the read. If the writer expired it, every snapshot of the handle ends and the read
+    /// fails, so a page the checkpoint overwrote is never returned.
     fn read_snapshot(&mut self, txn: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
         if !self.is_read_only() {
-            self.check_serializable(txn)?;
+            self.check_not_doomed(txn)?;
             return self.snapshot_get(txn, key);
         }
-        if !self.coord.pin_valid(txn) {
-            return self.expire_snapshot(txn);
+        let Some(held) = self.published else {
+            return Err(Error::SnapshotTooOld);
+        };
+        if !self.coord.pin_valid(held) {
+            self.expire_pins();
+            return Err(Error::SnapshotTooOld);
         }
+        #[cfg(test)]
+        run_read_hook(ReadPoint::BeforeRead);
+        // Each snapshot's pages and header are rebuilt for its own LSN, so the engine is
+        // pointed at this one before it reads.
+        self.eng.use_snapshot(txn)?;
         let value = self.snapshot_get(txn, key);
-        if !self.coord.pin_valid(txn) {
-            return self.expire_snapshot(txn);
+        #[cfg(test)]
+        run_read_hook(ReadPoint::AfterRead);
+        if !self.coord.pin_valid(held) {
+            self.expire_pins();
+            return Err(Error::SnapshotTooOld);
         }
         value
     }
 
-    /// Ends a snapshot whose pin the writer expired, so this handle can begin another.
-    fn expire_snapshot(&mut self, txn: TxnId) -> Result<Option<Vec<u8>>> {
-        self.end_reader_snapshot(txn)?;
-        Err(Error::SnapshotTooOld)
-    }
-
-    /// The value of `key` as of the snapshot `reader` began with. Walks the versions
-    /// from newest to oldest and returns the first one that is visible to it.
+    /// The value of `key` for a serializable transaction, which records its read as a dependency
+    /// and refuses it if the dependency makes a pivot. See [`Isolation::Serializable`].
     fn snapshot_get(&mut self, reader: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.eng.last_of(reader)?;
         self.ssi.read(reader, key);
         // Versions the reader cannot see were written after it began: they are the
         // dependencies its read creates.
+        let (value, skipped) = self.read_at(reader, key, Isolation::Serializable)?;
+        let pivots = self.ssi.overwritten(reader, &skipped);
+        if self.ssi.resolve(reader, &pivots) {
+            self.ssi.doom(reader);
+            return Err(serialization_failure(reader));
+        }
+        Ok(value)
+    }
+
+    /// The value of `key` that `reader` sees at `level`, and the writers of the versions it
+    /// skipped. Walks the versions from newest to oldest and returns the first visible one.
+    fn read_at(
+        &mut self,
+        reader: TxnId,
+        key: &[u8],
+        level: Isolation,
+    ) -> Result<(Option<Vec<u8>>, Vec<TxnId>)> {
+        self.eng.last_of(reader)?;
         let mut skipped = Vec::new();
         let mut value = None;
         if let Some(mut stored) = self.stored_of(key)? {
             loop {
                 let (header, payload) = tuple::decode(&stored)?;
-                if self.eng.visible_to(reader, header.writer) {
+                if self.is_visible(reader, header.writer, level) {
                     value = Some(if header.tombstone {
                         None
                     } else {
@@ -567,16 +922,24 @@ impl<V: Vfs> BTree<V> {
                 stored = self.eng.read_undo(header.undo)?;
             }
         }
-        let pivots = self.ssi.overwritten(reader, &skipped);
-        if self.ssi.resolve(reader, &pivots) {
-            self.ssi.doom(reader);
-            return Err(serialization_failure(reader));
-        }
-        Ok(value.flatten())
+        Ok((value.flatten(), skipped))
     }
 
-    /// Fails if the serializability check doomed this transaction. It must roll back.
-    fn check_serializable(&self, txn: TxnId) -> Result<()> {
+    /// Whether a version written by `writer` is visible to `reader` at `level`. The snapshot
+    /// levels see the versions committed before the reader began. Read committed sees every
+    /// version committed by now. Either way the reader sees its own writes.
+    fn is_visible(&self, reader: TxnId, writer: TxnId, level: Isolation) -> bool {
+        match level {
+            Isolation::ReadCommitted => {
+                writer == reader || self.eng.committed_before(writer, u64::MAX)
+            }
+            Isolation::Serializable | Isolation::Snapshot => self.eng.visible_to(reader, writer),
+        }
+    }
+
+    /// Fails if the transaction was doomed. It must roll back. Doom comes from the serializability
+    /// check, and from the first-committer check at the snapshot level.
+    fn check_not_doomed(&self, txn: TxnId) -> Result<()> {
         if self.ssi.is_doomed(txn) {
             Err(serialization_failure(txn))
         } else {
@@ -585,8 +948,12 @@ impl<V: Vfs> BTree<V> {
     }
 
     /// Snapshot isolation's rule: a write fails if the key's current version was written by a
-    /// transaction this one cannot see, which means it changed after this one began.
+    /// transaction this one cannot see, which means it changed after this one began. Read
+    /// committed has no such rule. A failure dooms the transaction, so it cannot commit later.
     fn check_first_committer(&mut self, txn: TxnId, key: &[u8]) -> Result<()> {
+        if self.isolation_of(txn) == Isolation::ReadCommitted {
+            return Ok(());
+        }
         let Some(stored) = self.stored_of(key)? else {
             return Ok(());
         };
@@ -601,8 +968,11 @@ impl<V: Vfs> BTree<V> {
     }
 
     /// Records a write for the serializability check. If it completes a pivot, the
-    /// transaction is doomed.
+    /// transaction is doomed. Only serializable transactions record writes.
     fn note_write(&mut self, txn: TxnId, key: &[u8]) -> Result<()> {
+        if self.isolation_of(txn) != Isolation::Serializable {
+            return Ok(());
+        }
         let pivots = self.ssi.wrote(txn, key);
         if self.ssi.resolve(txn, &pivots) {
             self.ssi.doom(txn);
@@ -630,7 +1000,7 @@ impl<V: Vfs> BTree<V> {
                 max: self.max_value_len(),
             });
         }
-        self.check_serializable(txn)?;
+        self.check_not_doomed(txn)?;
         self.lock(txn, key)?;
         self.check_first_committer(txn, key)?;
         let old = self.stored_of(key)?;
@@ -641,6 +1011,7 @@ impl<V: Vfs> BTree<V> {
         }
         self.eng.log_op(txn, key, old, start)?;
         self.note_write(txn, key)?;
+        self.maybe_purge(false)?;
         self.maybe_checkpoint()
     }
 
@@ -654,8 +1025,10 @@ impl<V: Vfs> BTree<V> {
         if self.read_only.contains(&txn) {
             return Err(Error::ReadOnlyTransaction);
         }
-        self.check_serializable(txn)?;
-        self.ssi.read(txn, key);
+        self.check_not_doomed(txn)?;
+        if self.isolation_of(txn) == Isolation::Serializable {
+            self.ssi.read(txn, key);
+        }
         self.lock(txn, key)?;
         self.check_first_committer(txn, key)?;
         let old = self.stored_of(key)?;
@@ -671,6 +1044,7 @@ impl<V: Vfs> BTree<V> {
         }
         self.eng.log_op(txn, key, old, start)?;
         self.note_write(txn, key)?;
+        self.maybe_purge(false)?;
         self.maybe_checkpoint()?;
         Ok(true)
     }
@@ -699,7 +1073,15 @@ impl<V: Vfs> BTree<V> {
                 )));
             }
         }
-        for id in self.eng.undo_pages()? {
+        let undo = self.eng.undo_pages()?;
+        if undo.len() as u64 != self.eng.header().undo_pages {
+            return Err(Error::Corrupt(format!(
+                "header counts {} undo pages but the chain holds {}",
+                self.eng.header().undo_pages,
+                undo.len()
+            )));
+        }
+        for id in undo {
             if !seen.insert(id) {
                 return Err(Error::Corrupt(format!("undo page {id} is also in use")));
             }
@@ -753,8 +1135,23 @@ impl<V: Vfs> BTree<V> {
     /// undoes it cleanly.
     pub fn purge(&mut self) -> Result<PurgeStats> {
         self.writable()?;
+        // Expiring a transaction below ends it, which can ask for another purge. That one would
+        // only repeat this one, so it is skipped.
+        if self.purging {
+            return Ok(PurgeStats::default());
+        }
+        self.purging = true;
+        let stats = self.reclaim();
+        self.purging = false;
+        stats
+    }
+
+    fn reclaim(&mut self) -> Result<PurgeStats> {
         self.expire_transactions()?;
-        // Every running transaction may read an old version, snapshot or not.
+        // Every running transaction may read an old version, snapshot or not. This includes
+        // read-committed transactions, which never need a version older than the newest
+        // committed one. Keeping extra versions for them is conservative, not a correctness
+        // issue: a key they could read is either locked (and skipped below) or has a committed head.
         let readers: Vec<TxnId> = self.ssi.active();
         let horizon = self.coord.purge_horizon()?;
         let mut stats = PurgeStats::default();
@@ -840,6 +1237,7 @@ impl<V: Vfs> BTree<V> {
                 self.eng.free(txn, page)?;
                 stats.undo_pages_freed += 1;
             }
+            self.eng.set_undo_page_count(txn, kept.len() as u64)?;
         }
 
         self.eng.commit(txn)?;

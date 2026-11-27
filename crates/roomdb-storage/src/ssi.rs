@@ -15,6 +15,15 @@
 //!
 //! Only transactions in this process are tracked. Readers in other processes have no entries,
 //! and their reads cannot create edges; that is a known gap for read-only transactions.
+//!
+//! Only serializable transactions record reads and writes (see `Isolation` in `btree`). Snapshot
+//! and read-committed transactions are still registered with [`Ssi::begin`], so they count as
+//! active and their commits are pruned like any other, and they can be the target of an edge
+//! when a serializable transaction skips a version they wrote. They never gain an outgoing edge,
+//! because edges start only at a serializable reader. So they are never pivots, and a pivot check
+//! never dooms or refuses them. An edge into one of them can make the serializable reader a pivot,
+//! which refuses that reader. That is the conservative outcome described above, not a failure of
+//! the non-serializable transaction.
 
 use std::collections::{BTreeMap, BTreeSet};
 

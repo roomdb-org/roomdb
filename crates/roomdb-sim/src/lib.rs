@@ -95,6 +95,26 @@ struct DiskState {
     shm: BTreeMap<String, Arc<Vec<AtomicU64>>>,
     /// The simulated monotonic clock. Moves only when a test advances it.
     clock_nanos: u64,
+    /// Mutating operations that have succeeded. See [`SimVfs::mutating_ops`].
+    mutating_ops: u64,
+    /// Armed fault: how many more mutating operations may succeed before the next one fails.
+    /// `None` when no fault is armed. See [`SimVfs::fail_after`].
+    fail_budget: Option<u64>,
+}
+
+/// Counts one mutating operation against an armed fault. Fails once the budget is spent, and
+/// the failing operation then changes nothing.
+fn charge(disk: &mut DiskState) -> io::Result<()> {
+    if let Some(left) = disk.fail_budget.as_mut() {
+        if *left == 0 {
+            return Err(io::Error::other(
+                "injected fault: operation after the power cut",
+            ));
+        }
+        *left -= 1;
+    }
+    disk.mutating_ops += 1;
+    Ok(())
 }
 
 /// In-memory disk. Cloning shares the same disk.
@@ -115,6 +135,27 @@ impl SimVfs {
         disk.clock_nanos += nanos;
     }
 
+    /// Test-only fault injection. The next `n` mutating operations succeed, and the one after
+    /// them fails with an injected I/O error and changes nothing. Every later mutating operation
+    /// fails too, so code that ignores one error cannot carry on as if the disk had kept it.
+    /// Mutating operations are `create`, `remove`, `sync_dir`, `write_at`, `set_len` and `sync`.
+    /// [`SimVfs::crash`] disarms the fault, because a power cut ends the process that armed it.
+    pub fn fail_after(&self, n: u64) {
+        self.lock().fail_budget = Some(n);
+    }
+
+    /// Disarms any armed fault without crashing.
+    pub fn clear_fault(&self) {
+        self.lock().fail_budget = None;
+    }
+
+    /// How many mutating operations have succeeded since this disk was created. A test runs an
+    /// operation once with no fault armed and reads the difference, to learn how many operations
+    /// it takes.
+    pub fn mutating_ops(&self) -> u64 {
+        self.lock().mutating_ops
+    }
+
     fn lock(&self) -> MutexGuard<'_, DiskState> {
         self.disk
             .lock()
@@ -128,6 +169,8 @@ impl SimVfs {
         // durable: after a crash it reads back as zeros, so the next mapping starts fresh.
         disk.locks.clear();
         disk.shm.clear();
+        // The process that armed an injected fault is gone too.
+        disk.fail_budget = None;
         let created = std::mem::take(&mut disk.created_unsynced);
         for name in created {
             disk.files.remove(&name);
@@ -192,6 +235,20 @@ impl SimFile {
             None => Err(io::Error::new(io::ErrorKind::NotFound, "file was removed")),
         }
     }
+
+    /// Like `with_state`, for a mutating operation: the operation is charged against any armed
+    /// fault before it touches the file, under the same lock.
+    fn with_state_mut<T>(&self, f: impl FnOnce(&mut FileState) -> T) -> io::Result<T> {
+        let mut disk = self
+            .disk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        charge(&mut disk)?;
+        match disk.files.get_mut(&self.name) {
+            Some(state) => Ok(f(state)),
+            None => Err(io::Error::new(io::ErrorKind::NotFound, "file was removed")),
+        }
+    }
 }
 
 impl Vfs for SimVfs {
@@ -205,6 +262,7 @@ impl Vfs for SimVfs {
                 path.to_owned(),
             ));
         }
+        charge(&mut disk)?;
         disk.files.insert(path.to_owned(), FileState::default());
         disk.created_unsynced.insert(path.to_owned());
         let owner = disk.next_owner;
@@ -236,6 +294,10 @@ impl Vfs for SimVfs {
 
     fn remove(&self, path: &str) -> io::Result<()> {
         let mut disk = self.lock();
+        if !disk.files.contains_key(path) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, path.to_owned()));
+        }
+        charge(&mut disk)?;
         let state = disk
             .files
             .remove(path)
@@ -249,6 +311,7 @@ impl Vfs for SimVfs {
     fn sync_dir(&self, _dir: &str) -> io::Result<()> {
         // The simulator has one flat namespace, so every directory is the same.
         let mut disk = self.lock();
+        charge(&mut disk)?;
         disk.created_unsynced.clear();
         disk.removed_unsynced.clear();
         Ok(())
@@ -278,7 +341,7 @@ impl VfsFile for SimFile {
     }
 
     fn write_at(&mut self, buf: &[u8], offset: u64) -> io::Result<()> {
-        self.with_state(|s| {
+        self.with_state_mut(|s| {
             let op = Op::Write {
                 offset,
                 data: buf.to_vec(),
@@ -289,7 +352,7 @@ impl VfsFile for SimFile {
     }
 
     fn set_len(&mut self, len: u64) -> io::Result<()> {
-        self.with_state(|s| {
+        self.with_state_mut(|s| {
             let op = Op::SetLen(len);
             FileState::apply(&mut s.live, &op);
             s.pending.push(op);
@@ -299,7 +362,7 @@ impl VfsFile for SimFile {
     fn sync(&mut self) -> io::Result<()> {
         // Applying only the pending operations keeps sync proportional to the
         // data written, not to the file size.
-        self.with_state(|s| {
+        self.with_state_mut(|s| {
             let FileState {
                 durable, pending, ..
             } = s;
@@ -552,6 +615,33 @@ mod tests {
             });
             assert!(explained, "seed {seed} produced {result:?}");
         }
+    }
+
+    #[test]
+    fn armed_fault_fails_every_mutation_after_n_and_crash_disarms_it() {
+        let vfs = SimVfs::new();
+        let mut f = vfs.create("a").unwrap();
+        vfs.sync_dir(".").unwrap();
+        let before = vfs.mutating_ops();
+        vfs.fail_after(2);
+        f.write_at(b"ok", 0).unwrap();
+        f.sync().unwrap();
+        assert_eq!(vfs.mutating_ops() - before, 2);
+        assert!(
+            f.write_at(b"no", 2).is_err(),
+            "the third mutation must fail"
+        );
+        assert!(f.sync().is_err(), "a failure is sticky");
+        assert_eq!(read_all(&f), b"ok", "a failed write changes nothing");
+        assert_eq!(
+            vfs.mutating_ops() - before,
+            2,
+            "failed operations are not counted"
+        );
+        vfs.crash(CrashMode::DropUnsynced);
+        let mut f = vfs.open("a").unwrap();
+        f.write_at(b"fine", 0).unwrap();
+        assert_eq!(vfs.mutating_ops() - before, 3);
     }
 
     #[test]

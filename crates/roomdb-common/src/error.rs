@@ -63,6 +63,10 @@ pub enum Error {
     #[error("transaction age limit must be at least one nanosecond")]
     BadTransactionAge,
 
+    /// An undo threshold (the alert or the automatic purge) must be at least one byte.
+    #[error("undo thresholds must be at least one byte")]
+    BadUndoThreshold,
+
     /// The transaction was older than the database's age limit, so it was rolled back.
     /// Begin a new one to continue.
     #[error("transaction is older than the age limit and has been rolled back")]

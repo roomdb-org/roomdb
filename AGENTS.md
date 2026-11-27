@@ -14,8 +14,9 @@ These come from the design doc. Where the code does not yet match, [Status](#sta
 - **Public API.** Rust only for v1. Public types stay handle-shaped so a C API can be added later.
 - **Multi-process access.** Several processes may open one database file. All of them read
   concurrently. One process at a time holds the write lease and may run many write transactions.
-- **Isolation.** The default is serializable (SSI). Snapshot and read committed can be chosen
-  per transaction. SSI is built for transactions in one process. Read committed is not built.
+- **Isolation.** Each read-write transaction picks serializable (SSI, the default), snapshot, or
+  read committed. SSI is built for transactions in one process. See
+  `docs/serializable-isolation.md` for the guarantees of each level.
 - **Page size.** Set at creation, a power of two from 4 KiB to 64 KiB, stored in the file header.
   Default 8 KiB.
 - **Platforms.** Linux is tier 1, and macOS is supported for v1. Windows comes later, behind the
@@ -55,8 +56,10 @@ Mechanisms the code relies on:
 - The control file has two alternating slots, each with a checksum.
 - Locks are whole-file `flock`. The lease is `path-lock`, and each slot has its own file. The
   kernel frees a lock when its process dies.
-- The coordination region holds the stable LSN, two horizons, and per-slot snapshot words, all
-  as atomics.
+- The coordination region holds the stable LSN, the safe LSN, two horizons, and per-slot snapshot
+  words, all as atomics. A read-only handle in another process takes its snapshots only at the
+  safe LSN, which is zero while any read-write transaction is open. See
+  `docs/reader-age-limit.md`, "Safe snapshots".
 - The data file changes only at checkpoints (no steal). A checkpoint writes nothing while a
   reader in another process is older than it.
 - A checkpoint copies the live log tail into the inactive log file, then the control file names
@@ -110,32 +113,48 @@ Mechanisms the code relies on:
 
 **Built** (storage unless noted): pager with checksums; WAL with ARIES-style recovery; control
 file; clustered B+tree with keys up to page/8 and inline values up to page/4; exclusive key locks for writes with no-wait conflicts; serializable snapshot isolation for
-in-process transactions (`Error::Conflict` on refusal); tuple headers and an undo store; snapshot reads
+in-process transactions, with snapshot and read committed levels chosen per transaction by
+`begin_with` (`Error::Conflict` on refusal); tuple headers and an undo store; snapshot reads
 that walk undo chains; purge; the write lease; the coordination region with per-slot liveness;
-read-only handles that rebuild pages from the data file and the log; a no-steal data file
+read-only handles that rebuild pages from the data file and the log, with safe snapshots and
+several open snapshots per handle; a no-steal data file
 written at checkpoints; a reader and transaction age limit stored in the header (format version
-2); log truncation by copy-forward; the commit table carried in checkpoint records; the facade
+3); an undo size counter with a 1 GiB alert (`Database::undo_over_alert`, pull-based) and automatic purge at 512 MiB; log truncation by copy-forward; the commit table carried in checkpoint records; the facade
 (`Database`, `Transaction`, `Snapshot`, `ReadOnly`).
 
 **Not built:**
 
-- Read committed isolation.
-- Serializability for read-only transactions in other processes. The writer cannot see their
-  reads, so the read-only anomaly is not refused for them.
+- Serializability across isolation levels. A serializable transaction is serializable only
+  against other serializable transactions: write skew with a snapshot or read-committed
+  transaction is allowed.
+- Serializability across processes for write skew. The safe-snapshot gate is tested for readers,
+  but no test shows write skew refused across two processes.
 - Predicate and range reads. The tree has only key reads, so phantoms are not tracked.
+- Freeing the data file's space: freed pages are not returned to the OS, and the data file is
+  never truncated.
+- A reader's snapshot has no cross-process write-skew protection beyond the safe-snapshot gate.
+- Read-only handles report no undo size and never raise the undo alert.
 - The SQL layer, including the sqlparser-rs integration.
 - The v2 wire protocol and the C API.
 - Overflow pages. Values above page/4 are rejected.
-- Vacuum beyond purge.
-- The 1 GiB undo alert.
-- A standing test for a crash during recovery.
-- Automated testing on Linux. The code compiles for Linux, but only macOS has been exercised.
 - Continuous integration. There is no CI configuration.
+- Automated testing on Linux. The code compiles for Linux, but only macOS has been exercised.
+- Loom or shuttle testing of latches. The facade uses one mutex and the tree has no latch code yet.
+
+Read-only snapshots in other processes are refused with `Error::Conflict` while any read-write
+transaction is open, so a long writer transaction starves them by design. A writer that exits
+with a transaction open keeps the safe LSN at zero until the next open.
 
 **Tested only in part:**
 
-- Multi-process behaviour is simulated in one thread. The memory-ordering argument for the
-  coordination region is reasoned, not exercised.
-- The reader's expiry check between its first and last read has no test.
+- Multi-process behaviour is tested with real processes (`crates/roomdb/tests/multiprocess.rs`),
+  but power loss is covered only by the simulator, and the bank test does not detect a broken
+  safe-LSN gate.
+- The coordination region's memory-ordering argument is reasoned, not exercised.
+- The reader's expiry check is tested before and after the read through a test hook, not under
+  a real race.
 - A crash between the log copy and the control-file write is tested with injected failure.
 - The copy-cost rule for log truncation is not distinguished by any test.
+- The proptest model tests cover serializable transactions only.
+- Undo: a write can leave undo one page over the threshold while it holds keys whose chains
+  cannot be purged.

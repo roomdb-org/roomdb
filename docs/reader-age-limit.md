@@ -62,7 +62,8 @@ bytes, which holds 64 slots at 32 bytes plus the header.
 ## Pin and expiry protocol
 
 **Pin (reader).** Store `started` first, then the purge and read words, then check both
-horizons as now. Readers never write `EXPIRED`.
+horizons as now. Readers never write `EXPIRED`. A reader takes its pin only at the safe LSN,
+and once it holds one, later snapshots share it (see "Safe snapshots" below).
 
 **Expire (writer).** For each slot whose read word is a snapshot older than the limit:
 
@@ -93,10 +94,52 @@ checkpoint is delayed by at most the limit, plus the time since the last sweep.
 
 - `Error::SnapshotTooOld`: a new variant. Its message says the snapshot passed its
   age limit and must be begun again.
-- After it fires, the reader's handle is still open. Its next `begin_snapshot` pins a
-  new snapshot.
+- After it fires, the reader's handle is still open. Every snapshot the handle holds fails
+  with `SnapshotTooOld` until each one is ended. A new snapshot is refused with the same error
+  while an expired holder still has its LSN open, and succeeds otherwise.
 - Undo and purge: the expired reader's pin goes, so purge can reclaim versions only it
   needed. Its reads fail, so nothing reads a reclaimed version.
+
+## Safe snapshots
+
+Status: implemented. Tests are in the `safe_snapshots` module of `roomdb-storage` and in the
+facade's `ReadOnly` tests.
+
+**Safe LSN.** The writer publishes a safe LSN at header offset 32 of the coordination
+region. It is the stable LSN while no read-write transaction is open, and zero while one is.
+Attach zeroes it, so a writer that exits with a transaction open leaves zero until the next
+open publishes a value. A read-write transaction is one begun with `BTree::begin`. Snapshots
+taken on the writer's own handle do not count.
+
+**Why.** The dependency tracker in `ssi` sees only transactions in the writer's process. Take
+Fekete's schedule: T2 reads x and writes y and stays open, T3 writes x and commits, and a reader
+then snapshots. The reader sees T3's x and the old y. No serial order of T2 and T3 gives that.
+So a reader in another process takes a snapshot only at a safe LSN, where every transaction
+before it has ended.
+
+**First pin.** `pin_safe` reads the safe LSN S. Zero means refuse. Otherwise it stores S into
+the started, purge and read words, then checks both horizons are at or below S. If one is
+above S, it clears the words and refuses. The refusal is `Error::Conflict`, and the caller
+retries.
+
+**Several snapshots.** A read-only handle keeps a table of its open snapshots, keyed by LSN.
+Each LSN has a holder count and the header as of that LSN. Two snapshots at one LSN share an
+id, and the entry goes when the last holder ends. The published pin is the oldest open LSN,
+with that LSN's start time. Ending the oldest raises the pin by compare-and-swap. A later
+snapshot needs only S at or above the held pin, and publishes nothing. Before each read, the
+engine is pointed at the read's snapshot, which selects that snapshot's LSN and header. A
+checkpoint is held back by the oldest snapshot, so newer ones need no pin of their own.
+
+**Expiry.** The writer expires the shared pin, so all snapshots on the handle expire together.
+The age is measured from the oldest snapshot's start. A snapshot younger than the limit can
+therefore expire with an older one on the same handle. That is the cost of one pin per handle.
+
+**Limits.**
+
+- While any read-write transaction is open in any process, every new snapshot in another
+  process is refused. A long writer transaction starves readers by design.
+- A writer that exits with a read-write transaction open leaves the safe LSN at zero until
+  the next open.
 
 ## Not covered by this design
 
