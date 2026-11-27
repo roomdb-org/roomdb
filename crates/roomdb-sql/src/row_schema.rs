@@ -4,6 +4,7 @@ use roomdb_common::Vfs;
 use roomdb_storage::{BTree, TxnId};
 
 use crate::ast::DataType;
+use crate::bound_constraint::BoundConstraint;
 use crate::catalog_ops::{load_index, load_table};
 use crate::column::Column;
 use crate::column_value::{check_not_null, coerce_typed, storable};
@@ -32,6 +33,11 @@ pub(crate) struct RowSchema {
     pub(crate) non_key: Vec<usize>,
     /// The indexes on the table, in creation order.
     pub(crate) indexes: Vec<RowIndex>,
+    /// The UNIQUE, FOREIGN KEY and CHECK constraints of the table, in declaration order.
+    pub(crate) constraints: Vec<BoundConstraint>,
+    /// The tables whose foreign keys reference this table, including this table when it references
+    /// itself.
+    pub(crate) referenced_by: Vec<String>,
 }
 
 impl RowSchema {
@@ -79,6 +85,8 @@ impl RowSchema {
             pk,
             non_key,
             indexes,
+            constraints: stored.constraints,
+            referenced_by: stored.referenced_by,
         })
     }
 

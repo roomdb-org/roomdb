@@ -6,11 +6,12 @@ use roomdb_storage::{BTree, TxnId};
 use crate::bound_delete::BoundDelete;
 use crate::exec_error::ExecResult;
 use crate::exec_scan::{matching_rows, primary_key_of};
+use crate::row_change::RowChange;
 use crate::row_error::RowError;
 use crate::row_ops::delete_row;
-use crate::value::Value;
 
-/// Runs a DELETE inside `txn` and returns the number of rows it removed.
+/// Runs a DELETE inside `txn` and returns the number of rows it removed. Each removed row is added to
+/// `changes`.
 ///
 /// The matching rows are read first, using the table as the statement began, and WHERE is evaluated
 /// for every row before the first delete. A run-time error in WHERE therefore leaves nothing
@@ -20,22 +21,25 @@ pub(crate) fn delete<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,
     delete: &BoundDelete,
+    changes: &mut Vec<RowChange>,
 ) -> ExecResult<u64> {
     let table = &delete.table;
     let matched = matching_rows(tree, txn, table, delete.filter.as_ref())?;
-    let keys: Vec<Vec<Value>> = matched
-        .iter()
-        .map(|row| primary_key_of(table, row))
-        .collect();
 
-    for key in &keys {
-        if !delete_row(tree, txn, &table.name, key)? {
+    for row in &matched {
+        let key = primary_key_of(table, row);
+        if !delete_row(tree, txn, &table.name, &key)? {
             return Err(RowError::corrupt(format!(
                 "a row of `{}` read by DELETE is missing when removed",
                 table.name
             ))
             .into());
         }
+        changes.push(RowChange {
+            table: table.name.clone(),
+            old: Some(row.clone()),
+            new: None,
+        });
     }
-    Ok(keys.len() as u64)
+    Ok(matched.len() as u64)
 }

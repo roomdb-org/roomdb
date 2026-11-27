@@ -5,6 +5,7 @@ mod common;
 use common::one;
 use proptest::prelude::*;
 use roomdb_sql::ast::{DataType, JoinKind, ReferentialAction};
+use roomdb_sql::bound::BoundForeignKey;
 use roomdb_sql::bound::{
     BoundConstraint, BoundExpr, BoundExprKind, BoundLimit, BoundOrderByItem, BoundStatement,
 };
@@ -987,10 +988,8 @@ fn create_table_with_primary_key_makes_the_key_not_null() {
         table.columns[2],
         column("balance", DataType::Integer, true, false)
     );
-    assert_eq!(
-        create.constraints,
-        vec![BoundConstraint::PrimaryKey(vec![0])]
-    );
+    assert!(create.constraints.is_empty());
+    assert!(create.implicit_indexes.is_empty());
 }
 
 #[test]
@@ -1040,7 +1039,7 @@ fn create_table_constraint_on_unknown_column_is_named() {
 }
 
 #[test]
-fn create_table_unique_resolves_its_columns() {
+fn create_table_unique_resolves_its_columns_and_names_its_index() {
     let BoundStatement::CreateTable(create) =
         bind_ok("CREATE TABLE t (a INTEGER, b INTEGER, UNIQUE (b, a))")
     else {
@@ -1048,8 +1047,15 @@ fn create_table_unique_resolves_its_columns() {
     };
     assert_eq!(
         create.constraints,
-        vec![BoundConstraint::Unique(vec![1, 0])]
+        vec![BoundConstraint::Unique {
+            name: None,
+            index: "t_b_a_key".to_owned(),
+            columns: vec![1, 0],
+        }]
     );
+    assert_eq!(create.implicit_indexes.len(), 1);
+    assert_eq!(create.implicit_indexes[0].name, "t_b_a_key");
+    assert!(create.implicit_indexes[0].unique);
 }
 
 #[test]
@@ -1069,14 +1075,19 @@ fn foreign_key_without_column_list_references_the_parent_primary_key() {
     };
     assert_eq!(
         create.constraints,
-        vec![BoundConstraint::ForeignKey {
+        vec![BoundConstraint::ForeignKey(BoundForeignKey {
+            name: None,
             columns: vec![0],
             ref_table: "users".to_owned(),
             ref_columns: vec![0],
             on_delete: ReferentialAction::NoAction,
             on_update: ReferentialAction::NoAction,
-        }]
+            index: "child_uid_fkey".to_owned(),
+        })]
     );
+    assert_eq!(create.implicit_indexes.len(), 1);
+    assert_eq!(create.implicit_indexes[0].name, "child_uid_fkey");
+    assert!(!create.implicit_indexes[0].unique);
 }
 
 #[test]
@@ -1088,13 +1099,11 @@ fn self_referencing_foreign_key_resolves_against_the_new_table() {
     };
     assert!(create.constraints.iter().any(|c| matches!(
         c,
-        BoundConstraint::ForeignKey {
-            columns,
-            ref_table,
-            ref_columns,
-            on_delete: ReferentialAction::Cascade,
-            ..
-        } if columns == &vec![1] && ref_table == "nodes" && ref_columns == &vec![0]
+        BoundConstraint::ForeignKey(fk)
+            if fk.columns == vec![1]
+                && fk.ref_table == "nodes"
+                && fk.ref_columns == vec![0]
+                && fk.on_delete == ReferentialAction::Cascade
     )));
 }
 
@@ -1107,7 +1116,7 @@ fn self_referencing_foreign_key_without_column_list_uses_the_new_primary_key() {
     };
     assert!(create.constraints.iter().any(|c| matches!(
         c,
-        BoundConstraint::ForeignKey { ref_columns, .. } if ref_columns == &vec![1]
+        BoundConstraint::ForeignKey(fk) if fk.ref_columns == vec![1]
     )));
 }
 
@@ -1120,8 +1129,65 @@ fn foreign_key_without_column_list_to_a_keyless_table_is_an_invalid_definition()
 }
 
 #[test]
-fn foreign_key_with_explicit_columns_to_a_keyless_table_binds() {
-    assert!(bind_sql("CREATE TABLE t (b TEXT REFERENCES tags(label))").is_ok());
+fn foreign_key_to_a_column_that_is_not_a_key_is_refused_by_name() {
+    assert!(matches!(
+        bind_err("CREATE TABLE t (b TEXT REFERENCES tags(label))"),
+        Error::ReferencedKeyMissing { ref table, ref ref_table, .. }
+            if table == "t" && ref_table == "tags"
+    ));
+}
+
+#[test]
+fn foreign_key_to_a_unique_index_of_the_parent_binds() {
+    let mut catalog = catalog();
+    catalog.add_index(Index {
+        name: "users_name_key".to_owned(),
+        table: "users".to_owned(),
+        columns: vec!["name".to_owned()],
+        unique: true,
+    });
+    let statement = one("CREATE TABLE t (n TEXT REFERENCES users(name))");
+    let BoundStatement::CreateTable(create) = bind(&statement, &catalog).unwrap() else {
+        panic!("expected CREATE TABLE");
+    };
+    assert!(matches!(
+        &create.constraints[0],
+        BoundConstraint::ForeignKey(fk) if fk.ref_columns == vec![1] && fk.index == "t_n_fkey"
+    ));
+}
+
+#[test]
+fn foreign_key_to_a_non_unique_index_of_the_parent_is_refused() {
+    // users_name is not unique, so it is no key of users.
+    assert!(matches!(
+        bind_err("CREATE TABLE t (n TEXT REFERENCES users(name))"),
+        Error::ReferencedKeyMissing { .. }
+    ));
+}
+
+#[test]
+fn set_default_action_is_unsupported_and_named() {
+    for clause in ["ON DELETE", "ON UPDATE"] {
+        let sql = format!("CREATE TABLE t (a INTEGER REFERENCES users(id) {clause} SET DEFAULT)");
+        match bind_err(&sql) {
+            Error::Unsupported { construct } => {
+                assert!(construct.contains("SET DEFAULT"), "{construct}");
+                assert!(construct.contains(clause), "{construct}");
+            }
+            other => panic!("`{sql}` should be unsupported, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_composite_foreign_key_must_match_a_composite_key_as_a_set() {
+    // users has only the primary key id, so a two-column reference has no key to match.
+    assert!(matches!(
+        bind_err(
+            "CREATE TABLE t (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES users(id, age))"
+        ),
+        Error::ReferencedKeyMissing { .. }
+    ));
 }
 
 #[test]
@@ -1146,7 +1212,7 @@ fn check_constraint_binds_against_the_new_table() {
     else {
         panic!("expected CREATE TABLE");
     };
-    let [BoundConstraint::Check(expr)] = create.constraints.as_slice() else {
+    let [BoundConstraint::Check { expr, .. }] = create.constraints.as_slice() else {
         panic!("expected one CHECK, got {:?}", create.constraints);
     };
     assert_eq!(expr.data_type, DataType::Boolean);

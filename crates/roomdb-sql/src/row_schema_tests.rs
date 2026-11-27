@@ -26,6 +26,8 @@ fn schema() -> RowSchema {
         non_key: vec![1],
         table,
         indexes: Vec::new(),
+        constraints: Vec::new(),
+        referenced_by: Vec::new(),
     }
 }
 

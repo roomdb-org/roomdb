@@ -22,10 +22,26 @@ impl<'a> CatalogReader<'a> {
         Ok(u32::from_be_bytes(raw))
     }
 
+    pub(crate) fn u64(&mut self) -> CatalogResult<u64> {
+        let raw: [u8; 8] = self.take(8)?.try_into().expect("take(8) returns 8 bytes");
+        Ok(u64::from_be_bytes(raw))
+    }
+
+    /// A count or length, as a `usize`. A count is never larger than the row itself, so the
+    /// conversion always fits.
+    pub(crate) fn count(&mut self) -> CatalogResult<usize> {
+        let count = self.u32()? as usize;
+        Ok(count)
+    }
+
+    pub(crate) fn bytes(&mut self) -> CatalogResult<Vec<u8>> {
+        let len = self.count()?;
+        Ok(self.take(len)?.to_vec())
+    }
+
     pub(crate) fn string(&mut self) -> CatalogResult<String> {
-        let len = self.u32()? as usize;
-        let raw = self.take(len)?;
-        String::from_utf8(raw.to_vec())
+        let raw = self.bytes()?;
+        String::from_utf8(raw)
             .map_err(|_| CatalogError::corrupt("catalog row holds a name that is not UTF-8"))
     }
 

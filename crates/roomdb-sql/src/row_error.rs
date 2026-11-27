@@ -73,6 +73,45 @@ pub enum RowError {
     /// database.
     #[error("no table or index ids are left")]
     IdsExhausted,
+    /// A row of `table` names a parent row through a foreign key, and no parent row has the key.
+    /// Raised at the end of the statement that wrote the row.
+    #[error("foreign key `{constraint}` of `{table}` has no matching row in `{parent}`")]
+    ForeignKeyMissingParent {
+        /// The referencing table.
+        table: String,
+        /// The constraint's name, or a description of its columns.
+        constraint: String,
+        /// The referenced table.
+        parent: String,
+    },
+    /// A parent row is still referenced by a row of `child` through a foreign key with NO ACTION or
+    /// RESTRICT, and the statement leaves the reference dangling.
+    #[error(
+        "row of `{parent}` is still referenced by `{child}` through foreign key `{constraint}`"
+    )]
+    ForeignKeyStillReferenced {
+        /// The referenced table.
+        parent: String,
+        /// The referencing table.
+        child: String,
+        /// The constraint's name, or a description of its columns.
+        constraint: String,
+    },
+    /// A CHECK constraint evaluates to FALSE for a row. NULL passes a CHECK.
+    #[error("CHECK constraint `{constraint}` of `{table}` is false for a row")]
+    CheckViolation {
+        /// The table.
+        table: String,
+        /// The constraint's name, or `CHECK` when it has none.
+        constraint: String,
+    },
+    /// The foreign key actions at the end of one statement do not settle within the round limit.
+    /// This happens only when cascades keep changing keys around a cycle of foreign keys.
+    #[error("foreign key actions of one statement do not settle after {rounds} rounds")]
+    CascadeTooDeep {
+        /// The number of rounds that were run.
+        rounds: usize,
+    },
 }
 
 impl RowError {

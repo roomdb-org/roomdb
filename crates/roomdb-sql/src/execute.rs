@@ -14,6 +14,7 @@ use crate::exec_select;
 use crate::exec_update;
 use crate::output::Output;
 use crate::row_error::RowError;
+use crate::statement_check::StatementCheck;
 use crate::stored_catalog::StoredCatalog;
 
 /// Runs one parsed statement inside transaction `txn` of `tree`.
@@ -58,9 +59,20 @@ use crate::stored_catalog::StoredCatalog;
 ///
 /// # Constraints
 ///
-/// CHECK and FOREIGN KEY constraints in CREATE TABLE are bound but not stored, and the executor
-/// ignores them. A UNIQUE constraint in CREATE TABLE is refused, because it cannot be stored yet.
-/// Use CREATE UNIQUE INDEX instead.
+/// CREATE TABLE stores its UNIQUE, FOREIGN KEY and CHECK constraints in the catalog, and creates
+/// the unique and referencing indexes they need. A write statement then checks them at its end,
+/// after its own writes and before the statement is final (see `statement_check.rs`):
+///
+/// - A foreign key is checked on each row that the statement wrote, with a point read of the parent
+///   key. A NULL in any referencing column satisfies it.
+/// - A changed or removed parent key is checked at the end of the statement. NO ACTION and RESTRICT
+///   refuse it while a row still references the old key. CASCADE deletes or re-keys the referencing
+///   rows in the same statement, and SET NULL sets their columns to NULL. The rows that those
+///   changes write are checked in turn.
+/// - A CHECK is evaluated on each row that the statement wrote and still has. Only FALSE fails it.
+///
+/// A check that fails rolls the statement back to its start, like any other error here. SET DEFAULT
+/// is refused by the binder.
 ///
 /// # Joins
 ///
@@ -81,18 +93,27 @@ pub fn execute<V: Vfs>(
 ) -> ExecResult<Output> {
     match bind_statement(tree, txn, statement)? {
         BoundStatement::Select(select) => exec_select::select(tree, txn, &select).map(Output::Rows),
-        BoundStatement::Insert(insert) => {
-            atomically(tree, txn, |tree| exec_insert::insert(tree, txn, &insert))
-                .map(Output::Affected)
-        }
-        BoundStatement::Update(update) => {
-            atomically(tree, txn, |tree| exec_update::update(tree, txn, &update))
-                .map(Output::Affected)
-        }
-        BoundStatement::Delete(delete) => {
-            atomically(tree, txn, |tree| exec_delete::delete(tree, txn, &delete))
-                .map(Output::Affected)
-        }
+        BoundStatement::Insert(insert) => atomically(tree, txn, |tree| {
+            let mut changes = Vec::new();
+            let affected = exec_insert::insert(tree, txn, &insert, &mut changes)?;
+            StatementCheck::run(tree, txn, changes)?;
+            Ok(affected)
+        })
+        .map(Output::Affected),
+        BoundStatement::Update(update) => atomically(tree, txn, |tree| {
+            let mut changes = Vec::new();
+            let affected = exec_update::update(tree, txn, &update, &mut changes)?;
+            StatementCheck::run(tree, txn, changes)?;
+            Ok(affected)
+        })
+        .map(Output::Affected),
+        BoundStatement::Delete(delete) => atomically(tree, txn, |tree| {
+            let mut changes = Vec::new();
+            let affected = exec_delete::delete(tree, txn, &delete, &mut changes)?;
+            StatementCheck::run(tree, txn, changes)?;
+            Ok(affected)
+        })
+        .map(Output::Affected),
         BoundStatement::CreateTable(create) => {
             atomically(tree, txn, |tree| exec_ddl::create_table(tree, txn, &create))
                 .map(|()| Output::Ddl)

@@ -9,6 +9,7 @@ pub use crate::bound_drop_index::BoundDropIndex;
 pub use crate::bound_drop_table::BoundDropTable;
 pub use crate::bound_expr::BoundExpr;
 pub use crate::bound_expr_kind::BoundExprKind;
+pub use crate::bound_foreign_key::BoundForeignKey;
 pub use crate::bound_from::BoundFrom;
 pub use crate::bound_insert::BoundInsert;
 pub use crate::bound_join::BoundJoin;
