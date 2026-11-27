@@ -1,0 +1,57 @@
+//! Errors from a session: transaction-state refusals, savepoint lookups, and the executor and
+//! storage errors that a statement or a transaction call returns.
+
+use roomdb_common::Error as StorageError;
+
+use crate::exec_error::ExecError;
+
+/// Result type for [`crate::Session`].
+pub type SessionResult<T> = std::result::Result<T, SessionError>;
+
+/// Why a session call failed.
+///
+/// A failed statement inside an explicit transaction leaves that transaction open, except when the
+/// error is a conflict that dooms it. See [`crate::Session`] for what each call leaves behind.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    /// BEGIN was given while a transaction is already open. The open transaction is unchanged.
+    #[error("a transaction is already open; COMMIT or ROLLBACK it first")]
+    TransactionAlreadyOpen,
+    /// COMMIT, ROLLBACK, SAVEPOINT, RELEASE or ROLLBACK TO was given with no transaction open.
+    #[error("no transaction is open")]
+    NoTransaction,
+    /// RELEASE or ROLLBACK TO named a savepoint that is not open in the transaction.
+    #[error("no savepoint named `{name}` is open in this transaction")]
+    SavepointNotFound {
+        /// The name as written.
+        name: String,
+    },
+    /// SET TRANSACTION was given. The isolation level is fixed when the transaction begins, so it
+    /// must be named in BEGIN instead.
+    #[error("SET TRANSACTION is not supported; name the isolation level in BEGIN")]
+    SetTransactionUnsupported,
+    /// The executor refused or failed a statement. See [`ExecError`]. A conflict that dooms the
+    /// transaction is one of these, and then the transaction must be rolled back.
+    #[error(transparent)]
+    Exec(#[from] ExecError),
+    /// The storage layer failed on BEGIN, COMMIT, ROLLBACK, a savepoint mark or a rollback to one.
+    /// A [`roomdb_common::Error::Conflict`] from COMMIT means the transaction was refused and has
+    /// ended.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+impl SessionError {
+    /// Whether this is a write conflict or a doomed transaction, as [`ExecError::is_conflict`]
+    /// reports it.
+    pub fn is_conflict(&self) -> bool {
+        match self {
+            Self::Exec(error) => error.is_conflict(),
+            Self::Storage(error) => matches!(error, StorageError::Conflict(_)),
+            Self::TransactionAlreadyOpen
+            | Self::NoTransaction
+            | Self::SavepointNotFound { .. }
+            | Self::SetTransactionUnsupported => false,
+        }
+    }
+}

@@ -95,8 +95,14 @@ mod row_index;
 mod row_ops;
 mod row_schema;
 mod row_writes;
+mod savepoint_stack;
 mod scope;
+mod script_failure;
 mod select;
+mod session;
+mod session_control;
+mod session_error;
+mod session_output;
 mod stored_catalog;
 mod stored_index;
 mod stored_table;
@@ -122,6 +128,10 @@ pub use row_error::{RowError, RowResult};
 pub use row_ops::{
     create_index, delete_row, get_row, index_scan, insert_row, scan_table, update_row,
 };
+pub use script_failure::ScriptFailure;
+pub use session::Session;
+pub use session_error::{SessionError, SessionResult};
+pub use session_output::SessionOutput;
 pub use stored_catalog::StoredCatalog;
 pub use table::Table;
 pub use value::Value;
