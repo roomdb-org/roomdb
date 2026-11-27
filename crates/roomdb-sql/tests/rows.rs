@@ -69,6 +69,24 @@ fn setup_model(tree: &mut BTree<SimVfs>) {
     tree.commit(txn).unwrap();
 }
 
+/// The UNIQUE index on v, which the model test adds on top of `setup_model`.
+fn by_v() -> Index {
+    Index {
+        name: "by_v".to_owned(),
+        table: "t".to_owned(),
+        columns: vec!["v".to_owned()],
+        unique: true,
+    }
+}
+
+/// `setup_model`, then the unique index `by_v`, committed.
+fn setup_model_with_unique_v(tree: &mut BTree<SimVfs>) {
+    setup_model(tree);
+    let txn = tree.begin().unwrap();
+    create_index(tree, txn, &by_v(), false).unwrap();
+    tree.commit(txn).unwrap();
+}
+
 fn ids(rows: &[Vec<Value>]) -> Vec<i64> {
     rows.iter()
         .map(|r| match r[0] {
@@ -124,8 +142,21 @@ fn index_order(model: &Model) -> Vec<i64> {
     entries.into_iter().map(|(id, _)| id).collect()
 }
 
-/// Checks the table against the model: the primary scan, the full index scan, a bounded index
-/// scan, and that the tree holds exactly one row entry and one index entry per model row.
+/// The index order of `by_v`: by v with NULL first, then by id.
+fn unique_order(model: &Model) -> Vec<i64> {
+    let mut entries: Vec<(i64, Option<String>)> =
+        model.iter().map(|(&id, (_, v))| (id, v.clone())).collect();
+    entries.sort_by(|a, b| {
+        opt_text(&a.1)
+            .key_order(&opt_text(&b.1))
+            .then(a.0.cmp(&b.0))
+    });
+    entries.into_iter().map(|(id, _)| id).collect()
+}
+
+/// Checks the table against the model: the primary scan, the full scan of each index, a bounded
+/// scan of `by_k`, and that the tree holds exactly one row entry and one entry per index for each
+/// model row, with nothing stale.
 fn check_against_model(
     tree: &mut BTree<SimVfs>,
     model: &Model,
@@ -144,6 +175,9 @@ fn check_against_model(
     let expected_index: Vec<i64> = index_order(model);
     assert_eq!(ids(&all), expected_index, "full index scan");
 
+    let unique = index_scan(tree, txn, "t", "by_v", Unbounded, Unbounded).unwrap();
+    assert_eq!(ids(&unique), unique_order(model), "full unique index scan");
+
     if let Some(k) = probe {
         let bound = [Value::Integer(k)];
         let found = index_scan(tree, txn, "t", "by_k", Included(&bound), Included(&bound)).unwrap();
@@ -161,8 +195,8 @@ fn check_against_model(
 
     assert_eq!(
         entry_count(tree),
-        baseline + 2 * model.len(),
-        "one row entry and one index entry per row, and nothing stale"
+        baseline + 3 * model.len(),
+        "one row entry and one entry per index (by_k and by_v) per row, and nothing stale"
     );
 }
 
@@ -171,14 +205,15 @@ proptest! {
 
     /// Random inserts, updates and deletes, each in a transaction that commits or rolls back. A
     /// refused statement is followed by a commit or a rollback as well, and must have written
-    /// nothing. After each step the scans and the entry count match a BTreeMap model.
+    /// nothing. The table has the non-unique index `by_k` and the UNIQUE index `by_v`, whose values
+    /// collide often. After each step the scans and the entry count match a BTreeMap model.
     #[test]
     fn random_statements_match_a_model_and_rollbacks_leave_no_trace(
         steps in proptest::collection::vec(arb_step(), 1..30),
     ) {
         let vfs = SimVfs::new();
         let mut tree = new_tree(&vfs);
-        setup_model(&mut tree);
+        setup_model_with_unique_v(&mut tree);
         let baseline = entry_count(&mut tree);
         let mut model: Model = BTreeMap::new();
 
@@ -188,8 +223,12 @@ proptest! {
             match op.clone() {
                 Op::Insert(id, k, v) => {
                     let result = insert_row(&mut tree, txn, "t", &row(id, k, &v));
+                    // The primary key is checked before the unique value, as in insert_row.
+                    let unique_taken = v.is_some() && model.values().any(|(_, mv)| *mv == v);
                     if model.contains_key(&id) {
                         prop_assert!(matches!(result, Err(RowError::DuplicatePrimaryKey { .. })), "{result:?}");
+                    } else if unique_taken {
+                        prop_assert!(matches!(result, Err(RowError::DuplicateUnique { ref index }) if index == "by_v"), "{result:?}");
                     } else {
                         prop_assert!(result.is_ok(), "{result:?}");
                         next.insert(id, (k, v));
@@ -197,10 +236,15 @@ proptest! {
                 }
                 Op::Update(old, new, k, v) => {
                     let result = update_row(&mut tree, txn, "t", &[Value::Integer(old)], &row(new, k, &v));
+                    // The primary key is checked first, then the unique value against every other row.
+                    let unique_taken = v.is_some()
+                        && model.iter().any(|(&id, (_, mv))| id != old && *mv == v);
                     if !model.contains_key(&old) {
                         prop_assert_eq!(result.unwrap(), false);
                     } else if new != old && model.contains_key(&new) {
                         prop_assert!(matches!(result, Err(RowError::DuplicatePrimaryKey { .. })), "{result:?}");
+                    } else if unique_taken {
+                        prop_assert!(matches!(result, Err(RowError::DuplicateUnique { ref index }) if index == "by_v"), "{result:?}");
                     } else {
                         prop_assert_eq!(result.unwrap(), true);
                         next.remove(&old);
@@ -365,9 +409,10 @@ fn an_index_is_dropped_with_its_entries_through_the_catalog() {
 }
 
 /// Two serializable transactions insert the same unique value under different primary keys. The
-/// second insert reads the index prefix before the first commits, so the two form a dependency
-/// cycle. Returns the number of rows the table holds at the end. `rollback_second_first` picks the
-/// order: the second transaction is rolled back before the first commits, or after.
+/// unique value is the index key, so the second insert finds the key held by the first and is
+/// refused with a conflict before it writes anything. Returns the number of rows the table holds at
+/// the end. `rollback_second_first` picks the order: the second transaction is rolled back before
+/// the first commits, or after.
 fn serializable_race(rollback_second_first: bool) -> usize {
     let vfs = SimVfs::new();
     let mut tree = new_tree(&vfs);
@@ -398,38 +443,26 @@ fn serializable_race(rollback_second_first: bool) -> usize {
     let first = tree.begin().unwrap();
     let second = tree.begin().unwrap();
     insert_row(&mut tree, first, "accounts", &code(1)).unwrap();
-    // The second insert reads the index prefix before the first commits. It sees no entry, since the
-    // first is not committed, and it closes a dependency cycle, so it is refused with a conflict in
-    // either order.
+    // The second insert is refused on the key lock, before anything is written. The second transaction
+    // is still open at the first commit, but it holds no write, so it closes no dependency cycle and
+    // the first commit succeeds. Before the unique value was the key, the second insert read a range,
+    // and the first commit then failed with a cycle, so neither committed.
     let second_insert = insert_row(&mut tree, second, "accounts", &code(2));
     assert!(second_insert.unwrap_err().is_conflict());
-    let first_committed = if rollback_second_first {
+    if rollback_second_first {
         tree.rollback(second).unwrap();
         tree.commit(first).unwrap();
-        true
     } else {
-        // The second transaction is still open, so the first commit closes the cycle and fails.
-        // A failed commit ends the first transaction.
-        let first_commit = tree.commit(first);
-        assert!(
-            matches!(first_commit, Err(roomdb_common::Error::Conflict(_))),
-            "{first_commit:?}"
-        );
+        tree.commit(first).unwrap();
         tree.rollback(second).unwrap();
-        false
-    };
+    }
 
     let check = tree.begin().unwrap();
     let rows = index_scan(
         &mut tree, check, "accounts", "by_code", Unbounded, Unbounded,
     )
     .unwrap();
-    assert!(rows.len() <= 1, "two rows with one unique value");
-    assert_eq!(
-        rows.len() == 1,
-        first_committed,
-        "the table holds what committed"
-    );
+    assert_eq!(ids(&rows), vec![1], "exactly the first insert is committed");
     tree.commit(check).unwrap();
     rows.len()
 }
@@ -440,10 +473,9 @@ fn serializable_race_with_the_second_rolled_back_first_commits_the_first_only() 
 }
 
 #[test]
-fn serializable_race_with_the_second_open_at_the_first_commit_refuses_both() {
-    // The first commit closes the cycle and fails, so neither transaction commits. Both are
-    // retryable conflicts, and no duplicate is committed.
-    assert_eq!(serializable_race(false), 0);
+fn serializable_race_with_the_second_open_at_the_first_commit_commits_the_first_only() {
+    // The second transaction is still open when the first commits, and the first commit succeeds.
+    assert_eq!(serializable_race(false), 1);
 }
 
 #[test]
@@ -469,57 +501,165 @@ fn two_snapshot_transactions_cannot_both_insert_one_primary_key() {
     tree.commit(check).unwrap();
 }
 
-/// Known gap: snapshot and read-committed transactions do not record their range reads, so two of
-/// them can each see no duplicate and both commit. This test records the gap; it should fail once
-/// UNIQUE holds at every isolation level, and then it should be changed.
-#[test]
-fn known_gap_two_snapshot_transactions_can_both_commit_one_unique_value() {
-    for level in [Isolation::Snapshot, Isolation::ReadCommitted] {
-        let vfs = SimVfs::new();
-        let mut tree = new_tree(&vfs);
-        let accounts = Table {
-            name: "accounts".to_owned(),
-            columns: vec![
-                column("id", DataType::Integer, false, true),
-                column("code", DataType::Text, false, false),
-            ],
-        };
-        let setup = tree.begin().unwrap();
-        create_table(&mut tree, setup, &accounts, false).unwrap();
-        create_index(
-            &mut tree,
-            setup,
-            &Index {
-                name: "by_code".to_owned(),
-                table: "accounts".to_owned(),
-                columns: vec!["code".to_owned()],
-                unique: true,
-            },
-            false,
-        )
-        .unwrap();
-        tree.commit(setup).unwrap();
+/// The isolation levels UNIQUE must hold at.
+const LEVELS: [Isolation; 3] = [
+    Isolation::Serializable,
+    Isolation::Snapshot,
+    Isolation::ReadCommitted,
+];
 
-        let code = |id: i64| vec![Value::Integer(id), Value::Text("same".to_owned())];
+/// A tree with `accounts(id PRIMARY KEY, code TEXT NOT NULL)` and the UNIQUE index `by_code` on
+/// `code`, committed.
+fn accounts_tree(vfs: &SimVfs) -> BTree<SimVfs> {
+    let mut tree = new_tree(vfs);
+    let accounts = Table {
+        name: "accounts".to_owned(),
+        columns: vec![
+            column("id", DataType::Integer, false, true),
+            column("code", DataType::Text, false, false),
+        ],
+    };
+    let setup = tree.begin().unwrap();
+    create_table(&mut tree, setup, &accounts, false).unwrap();
+    create_index(
+        &mut tree,
+        setup,
+        &Index {
+            name: "by_code".to_owned(),
+            table: "accounts".to_owned(),
+            columns: vec!["code".to_owned()],
+            unique: true,
+        },
+        false,
+    )
+    .unwrap();
+    tree.commit(setup).unwrap();
+    tree
+}
+
+/// A row of `accounts` whose code is the shared unique value `same`.
+fn same_code(id: i64) -> Vec<Value> {
+    vec![Value::Integer(id), Value::Text("same".to_owned())]
+}
+
+/// The ids of the rows of `accounts` in the `by_code` order, as `txn` sees them.
+fn accounts_ids(tree: &mut BTree<SimVfs>, txn: TxnId) -> Vec<i64> {
+    let rows = index_scan(tree, txn, "accounts", "by_code", Unbounded, Unbounded).unwrap();
+    ids(&rows)
+}
+
+#[test]
+fn two_open_transactions_cannot_both_insert_one_unique_value_at_any_level() {
+    // The first insert holds the key. The second finds no committed entry, so it is the write to the
+    // held key that is refused, with Conflict, and nothing of the second is written.
+    for level in LEVELS {
+        let vfs = SimVfs::new();
+        let mut tree = accounts_tree(&vfs);
         let first: TxnId = tree.begin_with(level).unwrap();
         let second: TxnId = tree.begin_with(level).unwrap();
-        insert_row(&mut tree, first, "accounts", &code(1)).unwrap();
-        insert_row(&mut tree, second, "accounts", &code(2)).unwrap();
+        insert_row(&mut tree, first, "accounts", &same_code(1)).unwrap();
+        let refused = insert_row(&mut tree, second, "accounts", &same_code(2));
+        assert!(refused.unwrap_err().is_conflict(), "{level:?}");
+        tree.rollback(second).unwrap();
         tree.commit(first).unwrap();
-        let both = tree.commit(second);
-        assert!(both.is_ok(), "{level:?}: the gap is that this commits");
 
         let check = tree.begin().unwrap();
-        let rows = index_scan(
-            &mut tree, check, "accounts", "by_code", Unbounded, Unbounded,
+        assert_eq!(accounts_ids(&mut tree, check), vec![1], "{level:?}");
+        tree.commit(check).unwrap();
+    }
+}
+
+#[test]
+fn a_transaction_that_begins_after_the_commit_is_refused_with_duplicate_unique_at_any_level() {
+    for level in LEVELS {
+        let vfs = SimVfs::new();
+        let mut tree = accounts_tree(&vfs);
+        let first: TxnId = tree.begin_with(level).unwrap();
+        insert_row(&mut tree, first, "accounts", &same_code(1)).unwrap();
+        tree.commit(first).unwrap();
+
+        let second: TxnId = tree.begin_with(level).unwrap();
+        let refused = insert_row(&mut tree, second, "accounts", &same_code(2));
+        assert!(
+            matches!(refused, Err(RowError::DuplicateUnique { ref index }) if index == "by_code"),
+            "{level:?}: {refused:?}"
+        );
+        tree.rollback(second).unwrap();
+
+        let check = tree.begin().unwrap();
+        assert_eq!(accounts_ids(&mut tree, check), vec![1], "{level:?}");
+        tree.commit(check).unwrap();
+    }
+}
+
+#[test]
+fn a_transaction_that_began_before_the_commit_is_refused_per_level() {
+    // The commit happens after the second transaction began. A snapshot or serializable transaction
+    // does not see the new entry, so its write fails the first-committer check with Conflict. A read
+    // committed transaction reads the newest committed entry, so its unique check refuses the value.
+    for level in LEVELS {
+        let vfs = SimVfs::new();
+        let mut tree = accounts_tree(&vfs);
+        let first: TxnId = tree.begin_with(level).unwrap();
+        let second: TxnId = tree.begin_with(level).unwrap();
+        insert_row(&mut tree, first, "accounts", &same_code(1)).unwrap();
+        tree.commit(first).unwrap();
+
+        let refused = insert_row(&mut tree, second, "accounts", &same_code(2));
+        if level == Isolation::ReadCommitted {
+            assert!(
+                matches!(refused, Err(RowError::DuplicateUnique { .. })),
+                "{refused:?}"
+            );
+        } else {
+            assert!(refused.unwrap_err().is_conflict(), "{level:?}");
+        }
+        tree.rollback(second).unwrap();
+
+        let check = tree.begin().unwrap();
+        assert_eq!(accounts_ids(&mut tree, check), vec![1], "{level:?}");
+        tree.commit(check).unwrap();
+    }
+}
+
+#[test]
+fn a_committed_unique_value_survives_a_crash_and_still_refuses_a_duplicate() {
+    let modes = [
+        CrashMode::DropUnsynced,
+        CrashMode::KeepRandom(1),
+        CrashMode::Torn(3),
+    ];
+    for (mode, checkpoint) in modes.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+        let vfs = SimVfs::new();
+        let mut tree = accounts_tree(&vfs);
+        let txn = tree.begin().unwrap();
+        insert_row(&mut tree, txn, "accounts", &same_code(1)).unwrap();
+        tree.commit(txn).unwrap();
+        if checkpoint {
+            tree.checkpoint().unwrap();
+        }
+
+        // Work in flight when the power fails: another value, which must not survive.
+        let txn = tree.begin().unwrap();
+        insert_row(
+            &mut tree,
+            txn,
+            "accounts",
+            &[Value::Integer(2), Value::Text("other".to_owned())],
         )
         .unwrap();
-        assert_eq!(
-            ids(&rows),
-            vec![1, 2],
-            "{level:?}: a duplicate is in the table"
+        drop(tree);
+        vfs.crash(mode);
+
+        let mut tree = BTree::open(&vfs, PATH, CACHE).unwrap();
+        let txn = tree.begin().unwrap();
+        assert_eq!(accounts_ids(&mut tree, txn), vec![1], "mode {mode:?}");
+        let refused = insert_row(&mut tree, txn, "accounts", &same_code(3));
+        assert!(
+            matches!(refused, Err(RowError::DuplicateUnique { .. })),
+            "mode {mode:?} checkpoint {checkpoint}: {refused:?}"
         );
-        tree.commit(check).unwrap();
+        tree.rollback(txn).unwrap();
     }
 }
 

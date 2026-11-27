@@ -152,7 +152,13 @@ transaction's visibility. The row layer (`insert_row`, `get_row`, `update_row`, 
 `scan_table`, `index_scan`, `create_index`) keeps a row under its table id and each index entry under
 its index id, in the same transaction. DROP TABLE and DROP INDEX delete those keys in the same
 transaction. Values are INTEGER, REAL, TEXT, BLOB and BOOLEAN. A NULL indexed value is indexed and
-sorts first. UNIQUE and NOT NULL are checked by the row layer on each write.
+sorts first. UNIQUE and NOT NULL are checked by the row layer on each write. UNIQUE holds at every
+isolation level, because a unique value with no NULL is its own index key. The index entry layout
+is in `row_index.rs`: a unique non-NULL entry is keyed by index id and the encoded values, with the
+encoded primary key as its value. Every other entry is keyed by index id, the encoded values and
+the encoded primary key, with an empty value. A unique insert point-reads the key and returns
+`DuplicateUnique` for a visible entry. A key held by another open transaction is refused with
+`Conflict` by the tree's write rules.
 
 **Not built:**
 
@@ -177,9 +183,8 @@ sorts first. UNIQUE and NOT NULL are checked by the row layer on each write.
   memory. There are no savepoints, so the caller rolls back after any error from a write. A key over
   `max_key_len` is refused by name, so long TEXT or BLOB values in a key column are refused. FOREIGN
   KEY and CHECK constraints are not stored or enforced.
-- UNIQUE holds for serializable transactions only. Two snapshot or read-committed transactions can
-  both commit one unique value; `known_gap_two_snapshot_transactions_can_both_commit_one_unique_value`
-  records it. A primary key is one key, so two transactions cannot both insert it at any level.
+- UNIQUE with a NULL in the indexed values is not checked, so two rows with a NULL coexist. That
+  is the SQL rule, not a gap. A unique check on a value with a NULL never refuses.
 - The v2 wire protocol and the C API.
 - Streaming is built on `BTree`, `Transaction`, `Snapshot`, `Database` and `ReadOnly` through
   `get_chunks`. The closure must not call back into the same database, which would deadlock on
@@ -271,10 +276,19 @@ now calls `Engine::sync_log` first.
   data-written word is untested, and the held-pin path in `pin_safe` is unchanged.
 - The row layer (`roomdb-sql`): a model proptest over inserts, updates and deletes with commits,
   rollbacks and refused statements (`random_statements_match_a_model_and_rollbacks_leave_no_trace`),
-  a crash test, snapshot and DROP tests, and the serializable UNIQUE race. Mutation checks, each
-  restored and compared: skipping the index removal on delete, skipping the NOT NULL check, skipping
-  the primary-key duplicate check, skipping the unique check on insert, and skipping the row removal
-  on DROP TABLE. Each mutant failed at least one test. The NOT NULL mutant is caught only by unit
-  tests, not the model test. Multi-process row access is not tested.
+  a crash test, snapshot and DROP tests, and UNIQUE at all three isolation levels (two open
+  transactions, a transaction that begins before or after a commit, a crash). The model proptest
+  covers a UNIQUE index on `v` next to the non-unique one on `k`. The prefix claim (a unique key
+  without NULL is never a prefix of a key with one) is a proptest in `row_index_tests.rs`, and it
+  passes. Mutation checks, each restored and compared with `cmp`: skipping the index removal on
+  delete, skipping the NOT NULL check, skipping the primary-key duplicate check, skipping the unique
+  check on insert, and skipping the row removal on DROP TABLE, each caught by at least one test.
+  Also, with the UNIQUE work: removing the point read in insert (caught by 9 tests, including the
+  committed-duplicate and begin-before-commit ones), putting the primary key back in the unique key
+  (the gap returns: `two_open_transactions_cannot_both_insert_one_unique_value_at_any_level` and the
+  serializable race tests fail), skipping the NULL-layout delete (caught by the unit test and the
+  model proptest), and skipping the put when only the primary key changes under a unique value
+  (caught by its unit test and the model proptest). Not checked: the own-row branch of `check_unique`
+  by mutation. Multi-process row access is not tested.
 - Undo: a write can leave undo one page over the threshold while it holds keys whose chains
   cannot be purged.

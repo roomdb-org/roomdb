@@ -1007,3 +1007,328 @@ fn the_row_codec_refuses_a_damaged_value_on_scan_not_as_a_default() {
     ));
     tree.rollback(txn).unwrap();
 }
+
+/// `people` with `by_name` from `setup`, and the UNIQUE index `by_code` on `code`, committed.
+fn setup_with_unique_code(tree: &mut BTree<SimVfs>) {
+    setup(tree);
+    let txn = tree.begin().unwrap();
+    create_index(tree, txn, &by_code(), false).unwrap();
+    tree.commit(txn).unwrap();
+}
+
+fn code_ids(tree: &mut BTree<SimVfs>, txn: TxnId) -> Vec<i64> {
+    ids(&index_scan(tree, txn, "people", "by_code", Unbounded, Unbounded).unwrap())
+}
+
+fn with_code(id: i64, code: &str) -> Vec<Value> {
+    let mut row = person(id, None, None);
+    row[1] = Value::Text(code.to_owned());
+    row
+}
+
+#[test]
+fn a_later_insert_of_a_committed_unique_value_is_refused_and_writes_nothing() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    setup_with_unique_code(&mut tree);
+    let txn = tree.begin().unwrap();
+    insert_row(&mut tree, txn, "people", &person(1, None, None)).unwrap();
+    tree.commit(txn).unwrap();
+    let before = all_entries(&mut tree);
+
+    let txn = tree.begin().unwrap();
+    let error = insert_row(&mut tree, txn, "people", &with_code(2, "c1")).unwrap_err();
+    assert!(
+        matches!(error, RowError::DuplicateUnique { ref index } if index == "by_code"),
+        "{error:?}"
+    );
+    assert!(!error.is_conflict());
+    tree.rollback(txn).unwrap();
+    assert_eq!(all_entries(&mut tree), before, "nothing was written");
+}
+
+#[test]
+fn changing_the_primary_key_and_keeping_the_unique_value_moves_the_entry() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    setup_with_unique_code(&mut tree);
+    let txn = tree.begin().unwrap();
+    insert_row(&mut tree, txn, "people", &person(1, None, None)).unwrap();
+    tree.commit(txn).unwrap();
+    let before = all_entries(&mut tree).len();
+
+    // The code stays "c1" and the primary key changes from 1 to 5. The entry must now name row 5.
+    let txn = tree.begin().unwrap();
+    assert!(update_row(&mut tree, txn, "people", &int(1), &with_code(5, "c1")).unwrap());
+    assert_eq!(
+        code_ids(&mut tree, txn),
+        vec![5],
+        "the entry names the new key"
+    );
+    tree.commit(txn).unwrap();
+    assert_eq!(
+        all_entries(&mut tree).len(),
+        before,
+        "one row, no stale entry"
+    );
+
+    let txn = tree.begin().unwrap();
+    assert_eq!(get_row(&mut tree, txn, "people", &int(1)).unwrap(), None);
+    let error = insert_row(&mut tree, txn, "people", &with_code(7, "c1")).unwrap_err();
+    assert!(
+        matches!(error, RowError::DuplicateUnique { .. }),
+        "{error:?}"
+    );
+    tree.rollback(txn).unwrap();
+}
+
+#[test]
+fn a_unique_value_moves_between_rows_across_transactions() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    setup_with_unique_code(&mut tree);
+    let txn = tree.begin().unwrap();
+    insert_row(&mut tree, txn, "people", &person(1, None, None)).unwrap();
+    insert_row(&mut tree, txn, "people", &person(2, None, None)).unwrap();
+    tree.commit(txn).unwrap();
+
+    // Row 1 gives up "c1" for "c9", which frees "c1" for row 2 to take in a later transaction.
+    let txn = tree.begin().unwrap();
+    assert!(update_row(&mut tree, txn, "people", &int(1), &with_code(1, "c9")).unwrap());
+    tree.commit(txn).unwrap();
+
+    let txn = tree.begin().unwrap();
+    // Row 2 cannot take "c9", which row 1 holds.
+    let error = update_row(&mut tree, txn, "people", &int(2), &with_code(2, "c9")).unwrap_err();
+    assert!(
+        matches!(error, RowError::DuplicateUnique { .. }),
+        "{error:?}"
+    );
+    assert!(update_row(&mut tree, txn, "people", &int(2), &with_code(2, "c1")).unwrap());
+    tree.commit(txn).unwrap();
+
+    let txn = tree.begin().unwrap();
+    assert_eq!(
+        code_ids(&mut tree, txn),
+        vec![2, 1],
+        "codes c1 (row 2) and c9 (row 1) in order"
+    );
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn deleting_a_row_frees_its_unique_value_for_a_later_transaction() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    setup_with_unique_code(&mut tree);
+    let baseline = all_entries(&mut tree).len();
+    let txn = tree.begin().unwrap();
+    insert_row(&mut tree, txn, "people", &person(1, None, None)).unwrap();
+    tree.commit(txn).unwrap();
+
+    let txn = tree.begin().unwrap();
+    assert!(delete_row(&mut tree, txn, "people", &int(1)).unwrap());
+    tree.commit(txn).unwrap();
+    assert_eq!(
+        all_entries(&mut tree).len(),
+        baseline,
+        "no entry is left behind"
+    );
+
+    // Row 2 takes the value that row 1 gave up.
+    let txn = tree.begin().unwrap();
+    insert_row(&mut tree, txn, "people", &with_code(2, "c1")).unwrap();
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn deleting_a_row_with_a_null_unique_value_removes_its_entry() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    setup(&mut tree);
+    let nullable_unique = Index {
+        name: "by_name_unique".to_owned(),
+        table: "people".to_owned(),
+        columns: vec!["name".to_owned()],
+        unique: true,
+    };
+    let txn = tree.begin().unwrap();
+    create_index(&mut tree, txn, &nullable_unique, false).unwrap();
+    insert_row(&mut tree, txn, "people", &person(1, None, None)).unwrap();
+    insert_row(&mut tree, txn, "people", &person(2, None, None)).unwrap();
+    tree.commit(txn).unwrap();
+    let before = all_entries(&mut tree).len();
+
+    // Row 1 has a NULL in the unique column, so its entry is keyed with the primary key. The delete
+    // must rebuild that key to remove it: the row, by_name and by_name_unique entries all go.
+    let txn = tree.begin().unwrap();
+    assert!(delete_row(&mut tree, txn, "people", &int(1)).unwrap());
+    tree.commit(txn).unwrap();
+    assert_eq!(
+        all_entries(&mut tree).len(),
+        before - 3,
+        "row 1's three keys are gone"
+    );
+
+    let txn = tree.begin().unwrap();
+    let rows = index_scan(
+        &mut tree,
+        txn,
+        "people",
+        "by_name_unique",
+        Unbounded,
+        Unbounded,
+    )
+    .unwrap();
+    assert_eq!(ids(&rows), vec![2]);
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn a_composite_unique_index_refuses_only_an_equal_pair() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let table = Table {
+        name: "pairs".to_owned(),
+        columns: vec![
+            column("id", DataType::Integer, false, true),
+            column("a", DataType::Integer, false, false),
+            column("b", DataType::Text, false, false),
+        ],
+    };
+    let pair = |id: i64, a: i64, b: &str| {
+        vec![
+            Value::Integer(id),
+            Value::Integer(a),
+            Value::Text(b.to_owned()),
+        ]
+    };
+    let txn = tree.begin().unwrap();
+    catalog_ops::create_table(&mut tree, txn, &table, false).unwrap();
+    create_index(
+        &mut tree,
+        txn,
+        &Index {
+            name: "by_ab".to_owned(),
+            table: "pairs".to_owned(),
+            columns: vec!["a".to_owned(), "b".to_owned()],
+            unique: true,
+        },
+        false,
+    )
+    .unwrap();
+    insert_row(&mut tree, txn, "pairs", &pair(1, 1, "x")).unwrap();
+    insert_row(&mut tree, txn, "pairs", &pair(2, 1, "y")).unwrap();
+    insert_row(&mut tree, txn, "pairs", &pair(3, 2, "x")).unwrap();
+    let error = insert_row(&mut tree, txn, "pairs", &pair(4, 1, "x")).unwrap_err();
+    assert!(
+        matches!(error, RowError::DuplicateUnique { .. }),
+        "{error:?}"
+    );
+    tree.commit(txn).unwrap();
+
+    let txn = tree.begin().unwrap();
+    let rows = index_scan(&mut tree, txn, "pairs", "by_ab", Unbounded, Unbounded).unwrap();
+    assert_eq!(ids(&rows), vec![1, 2, 3]);
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn index_scan_returns_the_same_rows_in_the_same_order_for_a_unique_and_a_non_unique_index() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let table = Table {
+        name: "t".to_owned(),
+        columns: vec![
+            column("id", DataType::Integer, false, true),
+            column("c", DataType::Integer, true, false),
+        ],
+    };
+    let index = |name: &str, unique: bool| Index {
+        name: name.to_owned(),
+        table: "t".to_owned(),
+        columns: vec!["c".to_owned()],
+        unique,
+    };
+    let txn = tree.begin().unwrap();
+    catalog_ops::create_table(&mut tree, txn, &table, false).unwrap();
+    create_index(&mut tree, txn, &index("uniq", true), false).unwrap();
+    create_index(&mut tree, txn, &index("plain", false), false).unwrap();
+    // Distinct values for the unique index, with NULLs that take the NULL layout.
+    let data = [
+        (1, Some(5)),
+        (2, None),
+        (3, Some(2)),
+        (4, None),
+        (5, Some(9)),
+    ];
+    for (id, c) in data {
+        let c = c.map_or(Value::Null, Value::Integer);
+        insert_row(&mut tree, txn, "t", &[Value::Integer(id), c]).unwrap();
+    }
+    tree.commit(txn).unwrap();
+
+    let txn = tree.begin().unwrap();
+    let uniq = index_scan(&mut tree, txn, "t", "uniq", Unbounded, Unbounded).unwrap();
+    let plain = index_scan(&mut tree, txn, "t", "plain", Unbounded, Unbounded).unwrap();
+    assert_eq!(uniq, plain, "same rows in the same order");
+    assert_eq!(
+        ids(&uniq),
+        vec![2, 4, 3, 1, 5],
+        "NULLs first by id, then by value"
+    );
+    let five = [Value::Integer(5)];
+    let bounded = index_scan(
+        &mut tree,
+        txn,
+        "t",
+        "uniq",
+        Included(&five),
+        Included(&five),
+    )
+    .unwrap();
+    assert_eq!(ids(&bounded), vec![1]);
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn a_rolled_back_unique_insert_leaves_no_entry() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    setup_with_unique_code(&mut tree);
+    let before = all_entries(&mut tree);
+
+    let txn = tree.begin().unwrap();
+    insert_row(&mut tree, txn, "people", &person(1, None, None)).unwrap();
+    tree.rollback(txn).unwrap();
+    assert_eq!(all_entries(&mut tree), before, "no row and no entry");
+
+    let txn = tree.begin().unwrap();
+    insert_row(&mut tree, txn, "people", &person(1, None, None)).unwrap();
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn a_unique_index_created_over_existing_duplicates_is_refused_and_leaves_no_entry() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    setup(&mut tree);
+    let txn = tree.begin().unwrap();
+    insert_row(&mut tree, txn, "people", &person(1, None, None)).unwrap();
+    insert_row(&mut tree, txn, "people", &with_code(2, "c1")).unwrap();
+    tree.commit(txn).unwrap();
+    let before = all_entries(&mut tree);
+
+    let txn = tree.begin().unwrap();
+    let error = create_index(&mut tree, txn, &by_code(), false).unwrap_err();
+    assert!(
+        matches!(error, RowError::DuplicateUnique { .. }),
+        "{error:?}"
+    );
+    tree.rollback(txn).unwrap();
+    assert_eq!(
+        all_entries(&mut tree),
+        before,
+        "the catalog row and every entry roll back"
+    );
+}

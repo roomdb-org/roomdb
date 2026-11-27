@@ -6,10 +6,12 @@
 //! example with a conflict on a later key, and there are no savepoints. After any error from a
 //! write, the caller must roll back the transaction.
 //!
-//! A serializable transaction records each range it reads, so a unique check that reads an index
-//! prefix is recorded as a dependency. A snapshot or read committed transaction records no such
-//! range, so two of them can each pass the check and both commit a duplicate unique value. See the
-//! report on `create_index` and the tests in `row_ops_tests.rs`.
+//! UNIQUE holds at every isolation level because a unique value with no NULL is the key of its
+//! index entry (see `row_index.rs`). A unique insert first point-reads that key. A visible entry
+//! there is a duplicate and the insert fails with `DuplicateUnique`, before anything is written.
+//! When the read shows no entry but another open transaction holds the key, the write to it fails
+//! with `Conflict` from the tree's key lock or first-committer check. Both paths are tested in
+//! `tests/rows.rs` and `row_ops_tests.rs`.
 
 use std::ops::Bound;
 
@@ -56,7 +58,8 @@ pub fn insert_row<V: Vfs>(
     let mut writes = RowWrites::new();
     for index in &schema.indexes {
         check_unique(tree, txn, index, &index.values_of(&row), None)?;
-        writes.put(index.entry_key(&row, &pk_bytes), Vec::new());
+        let (entry_key, entry_value) = index.entry(&row, &pk_bytes);
+        writes.put(entry_key, entry_value);
     }
     writes.put(key, schema.encode_non_key(&row));
     writes.apply(tree, txn)
@@ -133,11 +136,16 @@ pub fn update_row<V: Vfs>(
             &index.values_of(&new_row),
             Some(old_pk_bytes.as_slice()),
         )?;
-        let old_entry = index.entry_key(&old_row, &old_pk_bytes);
-        let new_entry = index.entry_key(&new_row, &new_pk_bytes);
-        if old_entry != new_entry {
-            writes.delete(old_entry);
-            writes.put(new_entry, Vec::new());
+        let (old_key, old_value) = index.entry(&old_row, &old_pk_bytes);
+        let (new_key, new_value) = index.entry(&new_row, &new_pk_bytes);
+        // A unique entry's key is the value alone. When the value stays and only the primary key
+        // changes, the key is the same and the put overwrites the value with the new primary key.
+        let same_key = old_key == new_key;
+        if !same_key {
+            writes.delete(old_key);
+        }
+        if !same_key || old_value != new_value {
+            writes.put(new_key, new_value);
         }
     }
     if new_key != old_key {
@@ -173,7 +181,8 @@ pub fn delete_row<V: Vfs>(
     let row = schema.materialize(&pk_bytes, &value)?;
     let mut writes = RowWrites::new();
     for index in &schema.indexes {
-        writes.delete(index.entry_key(&row, &pk_bytes));
+        let (entry_key, _) = index.entry(&row, &pk_bytes);
+        writes.delete(entry_key);
     }
     writes.delete(key);
     writes.apply(tree, txn)?;
@@ -248,19 +257,19 @@ pub fn index_scan<V: Vfs>(
 
     let types = index_def.key_types();
     let mut rows = Vec::with_capacity(entries.len());
-    for (key, _) in entries {
+    for (key, entry_value) in entries {
         let values_part = key.get(base.len()..).unwrap_or_default();
-        let (_, used) = decode_key_values(&types, values_part).ok_or_else(|| {
+        let (values, used) = decode_key_values(&types, values_part).ok_or_else(|| {
             RowError::corrupt(format!("index `{index}` has an entry that does not decode"))
         })?;
-        let pk_bytes = &values_part[used..];
-        let row_key = schema.row_key(pk_bytes);
+        let pk_bytes = index_def.pk_of_entry(&values, &values_part[used..], &entry_value)?;
+        let row_key = schema.row_key(&pk_bytes);
         let Some(value) = tree.get(txn, &row_key)? else {
             return Err(RowError::corrupt(format!(
                 "index `{index}` has an entry with no row in `{table}`"
             )));
         };
-        rows.push(schema.materialize(pk_bytes, &value)?);
+        rows.push(schema.materialize(&pk_bytes, &value)?);
     }
     Ok(rows)
 }
@@ -307,8 +316,9 @@ pub fn create_index<V: Vfs>(
         let pk_bytes = schema.encode_pk(&schema.key_values(&row));
         let values = index_def.values_of(&row);
         check_unique(tree, txn, index_def, &values, None)?;
+        let (entry_key, entry_value) = index_def.entry(&row, &pk_bytes);
         let mut writes = RowWrites::new();
-        writes.put(index_def.entry_key(&row, &pk_bytes), Vec::new());
+        writes.put(entry_key, entry_value);
         writes.apply(tree, txn)?;
     }
     Ok(true)
@@ -316,9 +326,19 @@ pub fn create_index<V: Vfs>(
 
 /// Refuses a unique index value that another row already has.
 ///
-/// The check reads the index prefix of `values`. Any entry under it is a duplicate, except the
-/// entry of the row being updated, which is passed as `own_pk`. A value with a NULL is never a
-/// duplicate.
+/// A unique value with no NULL is its own key (see `row_index.rs`), so the check is one point read.
+/// The three outcomes:
+///
+/// - No entry is visible. The value is free as far as this transaction can see. A concurrent
+///   transaction may still hold the key. That is not seen here, and the write to the key then fails
+///   with `Conflict`: the key lock if the other transaction is open, or the first-committer check
+///   under snapshot and serializable when the other one committed after this one began. Under
+///   read committed there is no first-committer check, but the read and the write run under one
+///   `&mut BTree`, so no other transaction can commit between them.
+/// - The entry is `own_pk`, the row being updated. Its value stays, so the check passes.
+/// - Any other entry is a duplicate, and the check returns `DuplicateUnique`.
+///
+/// A value with a NULL is never checked.
 fn check_unique<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,
@@ -329,16 +349,13 @@ fn check_unique<V: Vfs>(
     if !index.enforces_unique_for(values) {
         return Ok(());
     }
-    let prefix = index.prefix(values);
-    for (key, _) in entries_with_prefix(tree, txn, &prefix)? {
-        let pk_part = &key[prefix.len()..];
-        if own_pk != Some(pk_part) {
-            return Err(RowError::DuplicateUnique {
-                index: index.name.clone(),
-            });
-        }
+    match tree.get(txn, &index.prefix(values))? {
+        None => Ok(()),
+        Some(pk) if own_pk == Some(pk.as_slice()) => Ok(()),
+        Some(_) => Err(RowError::DuplicateUnique {
+            index: index.name.clone(),
+        }),
     }
-    Ok(())
 }
 
 #[cfg(test)]
