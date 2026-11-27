@@ -186,7 +186,12 @@ now calls `Engine::sync_log` first.
   before publishing fails four of the five power tests; the cross-process test
   `reader_in_another_process_gets_no_snapshot_while_a_transaction_is_open` fails when the writer
   stops withdrawing the safe LSN at open.
-- The coordination region's memory-ordering argument is reasoned, not exercised.
+- The coordination region's memory ordering is not tested. The two-process test
+  `snapshot_in_another_process_shows_whole_rounds_while_the_writer_holds_two_transactions_open`
+  checks snapshot visibility and the open-transaction refusal, and it catches a safe LSN published
+  while a transaction is open. It does not catch swapping the stable and safe stores, or relaxing
+  every coordination atomic: both survive on arm64, and neither is tested on x86. No other process
+  reads the stable word, so the store order has no cross-process consumer to test.
 - The reader's expiry check is tested before and after the read through a test hook, not under
   a real race.
 - A crash between the log copy and the control-file write is tested with injected failure.
