@@ -1,0 +1,1023 @@
+//! Binder tests: names are resolved against a catalog, and the supported subset is type-checked.
+
+mod common;
+
+use common::one;
+use proptest::prelude::*;
+use roomdb_sql::ast::{DataType, JoinKind, ReferentialAction};
+use roomdb_sql::bound::{BoundConstraint, BoundExpr, BoundExprKind, BoundStatement};
+use roomdb_sql::{Column, Error, InMemoryCatalog, Index, Table, bind};
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+fn column(name: &str, data_type: DataType, nullable: bool, primary_key: bool) -> Column {
+    Column {
+        name: name.to_owned(),
+        data_type,
+        nullable,
+        primary_key,
+    }
+}
+
+/// `users(id INTEGER PK, name TEXT, age INTEGER, active BOOLEAN, score REAL)` and
+/// `orders(id INTEGER PK, user_id INTEGER, amount INTEGER, note TEXT)`, with one index.
+fn catalog() -> InMemoryCatalog {
+    let mut catalog = InMemoryCatalog::new();
+    catalog.add_table(Table {
+        name: "users".to_owned(),
+        columns: vec![
+            column("id", DataType::Integer, false, true),
+            column("name", DataType::Text, true, false),
+            column("age", DataType::Integer, true, false),
+            column("active", DataType::Boolean, true, false),
+            column("score", DataType::Real, true, false),
+        ],
+    });
+    catalog.add_table(Table {
+        name: "orders".to_owned(),
+        columns: vec![
+            column("id", DataType::Integer, false, true),
+            column("user_id", DataType::Integer, true, false),
+            column("amount", DataType::Integer, true, false),
+            column("note", DataType::Text, true, false),
+        ],
+    });
+    catalog.add_table(Table {
+        name: "tags".to_owned(),
+        columns: vec![column("label", DataType::Text, true, false)],
+    });
+    catalog.add_index(Index {
+        name: "users_name".to_owned(),
+        table: "users".to_owned(),
+        columns: vec!["name".to_owned()],
+        unique: false,
+    });
+    catalog
+}
+
+fn bind_sql(sql: &str) -> Result<BoundStatement, Error> {
+    bind(&one(sql), &catalog())
+}
+
+fn bind_ok(sql: &str) -> BoundStatement {
+    bind_sql(sql).unwrap_or_else(|e| panic!("`{sql}` should bind: {e}"))
+}
+
+fn bind_err(sql: &str) -> Error {
+    match bind_sql(sql) {
+        Ok(statement) => panic!("`{sql}` should fail to bind, got {statement:?}"),
+        Err(e) => e,
+    }
+}
+
+fn col_ref(relation: usize, column: usize, data_type: DataType) -> BoundExpr {
+    BoundExpr {
+        kind: BoundExprKind::Column { relation, column },
+        data_type,
+    }
+}
+
+fn select_of(statement: BoundStatement) -> roomdb_sql::bound::BoundSelect {
+    match statement {
+        BoundStatement::Select(select) => select,
+        other => panic!("expected a SELECT, got {other:?}"),
+    }
+}
+
+fn unknown_column(table: Option<&str>, name: &str) -> Error {
+    Error::UnknownColumn {
+        table: table.map(str::to_owned),
+        name: name.to_owned(),
+    }
+}
+
+fn unknown_table(name: &str) -> Error {
+    Error::UnknownTable {
+        name: name.to_owned(),
+    }
+}
+
+fn mismatch(context: &str, expected: &str, found: &str) -> Error {
+    Error::TypeMismatch {
+        context: context.to_owned(),
+        expected: expected.to_owned(),
+        found: found.to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SELECT: successful binds
+// ---------------------------------------------------------------------------
+
+#[test]
+fn select_with_where_and_join_binds_each_column_to_its_relation() {
+    let select = select_of(bind_ok(
+        "SELECT u.name, o.amount FROM users AS u JOIN orders AS o ON o.user_id = u.id \
+         WHERE u.age >= 18 AND o.amount > 0",
+    ));
+    let from = select.from.expect("FROM clause");
+    assert_eq!(from.base.qualifier, "u");
+    assert_eq!(from.base.table.name, "users");
+    assert_eq!(from.joins.len(), 1);
+    let join = &from.joins[0];
+    assert_eq!(join.kind, JoinKind::Inner);
+    assert_eq!(join.relation.qualifier, "o");
+    assert_eq!(join.on.data_type, DataType::Boolean);
+
+    assert_eq!(select.projection.len(), 2);
+    assert_eq!(select.projection[0].expr, col_ref(0, 1, DataType::Text));
+    assert_eq!(select.projection[1].expr, col_ref(1, 2, DataType::Integer));
+    assert_eq!(select.filter.expect("WHERE").data_type, DataType::Boolean);
+}
+
+#[test]
+fn join_on_clause_resolves_both_sides_to_their_relations() {
+    let select = select_of(bind_ok(
+        "SELECT 1 FROM users u JOIN orders o ON o.user_id = u.id",
+    ));
+    let on = &select.from.expect("FROM").joins[0].on;
+    let BoundExprKind::Binary { left, right, .. } = &on.kind else {
+        panic!("ON should be a comparison, got {on:?}");
+    };
+    assert_eq!(**left, col_ref(1, 1, DataType::Integer));
+    assert_eq!(**right, col_ref(0, 0, DataType::Integer));
+}
+
+#[test]
+fn left_join_binds_with_its_kind() {
+    let select = select_of(bind_ok(
+        "SELECT u.name, o.note FROM users u LEFT JOIN orders o ON o.user_id = u.id",
+    ));
+    assert_eq!(select.from.expect("FROM").joins[0].kind, JoinKind::Left);
+}
+
+#[test]
+fn select_without_from_binds_literals() {
+    let select = select_of(bind_ok("SELECT 1 + 2"));
+    assert!(select.from.is_none());
+    assert_eq!(select.projection[0].expr.data_type, DataType::Integer);
+}
+
+#[test]
+fn wildcard_expands_to_every_column_in_order() {
+    let select = select_of(bind_ok("SELECT * FROM users"));
+    let exprs: Vec<BoundExpr> = select
+        .projection
+        .into_iter()
+        .map(|item| item.expr)
+        .collect();
+    assert_eq!(
+        exprs,
+        vec![
+            col_ref(0, 0, DataType::Integer),
+            col_ref(0, 1, DataType::Text),
+            col_ref(0, 2, DataType::Integer),
+            col_ref(0, 3, DataType::Boolean),
+            col_ref(0, 4, DataType::Real),
+        ]
+    );
+}
+
+#[test]
+fn qualified_wildcard_expands_only_its_relation() {
+    let select = select_of(bind_ok(
+        "SELECT o.* FROM users u JOIN orders o ON u.id = o.user_id",
+    ));
+    let exprs: Vec<BoundExpr> = select
+        .projection
+        .into_iter()
+        .map(|item| item.expr)
+        .collect();
+    assert_eq!(exprs.len(), 4);
+    assert!(
+        exprs
+            .iter()
+            .all(|expr| matches!(expr.kind, BoundExprKind::Column { relation: 1, .. }))
+    );
+}
+
+#[test]
+fn alias_is_kept_on_the_output_item() {
+    let select = select_of(bind_ok("SELECT age * 2 AS doubled FROM users"));
+    assert_eq!(select.projection[0].alias.as_deref(), Some("doubled"));
+}
+
+#[test]
+fn self_join_with_aliases_is_allowed() {
+    let select = select_of(bind_ok(
+        "SELECT a.id, b.id FROM users a JOIN users b ON a.id = b.id",
+    ));
+    assert_eq!(select.projection[0].expr, col_ref(0, 0, DataType::Integer));
+    assert_eq!(select.projection[1].expr, col_ref(1, 0, DataType::Integer));
+}
+
+#[test]
+fn unqualified_column_found_in_only_one_relation_resolves() {
+    let select = select_of(bind_ok(
+        "SELECT amount FROM users JOIN orders ON users.id = orders.user_id",
+    ));
+    assert_eq!(select.projection[0].expr, col_ref(1, 2, DataType::Integer));
+}
+
+// ---------------------------------------------------------------------------
+// SELECT: name errors
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_table_in_from_is_named() {
+    assert_eq!(bind_err("SELECT * FROM nope"), unknown_table("nope"));
+}
+
+#[test]
+fn unknown_table_in_join_is_named() {
+    assert_eq!(
+        bind_err("SELECT 1 FROM users JOIN nope ON users.id = nope.id"),
+        unknown_table("nope")
+    );
+}
+
+#[test]
+fn table_names_are_case_sensitive_when_quoted() {
+    // Unquoted names fold to lowercase, so `Users` would match. A quoted name keeps its case.
+    assert_eq!(bind_err("SELECT * FROM \"Users\""), unknown_table("Users"));
+}
+
+#[test]
+fn unknown_unqualified_column_is_named() {
+    assert_eq!(
+        bind_err("SELECT missing FROM users"),
+        unknown_column(None, "missing")
+    );
+}
+
+#[test]
+fn unknown_column_without_from_is_named() {
+    assert_eq!(bind_err("SELECT a"), unknown_column(None, "a"));
+}
+
+#[test]
+fn unknown_column_under_a_qualifier_is_named_with_it() {
+    assert_eq!(
+        bind_err("SELECT u.missing FROM users u"),
+        unknown_column(Some("u"), "missing")
+    );
+}
+
+#[test]
+fn qualifier_not_in_from_is_an_unknown_table() {
+    assert_eq!(bind_err("SELECT x.id FROM users u"), unknown_table("x"));
+}
+
+#[test]
+fn alias_hides_the_table_name_as_a_qualifier() {
+    assert_eq!(
+        bind_err("SELECT users.id FROM users u"),
+        unknown_table("users")
+    );
+}
+
+#[test]
+fn unqualified_name_in_two_relations_is_ambiguous() {
+    assert_eq!(
+        bind_err("SELECT id FROM users JOIN orders ON users.id = orders.user_id"),
+        Error::AmbiguousColumn {
+            name: "id".to_owned()
+        }
+    );
+}
+
+#[test]
+fn ambiguity_is_resolved_by_a_qualifier() {
+    let select = select_of(bind_ok(
+        "SELECT orders.id FROM users JOIN orders ON users.id = orders.user_id",
+    ));
+    assert_eq!(select.projection[0].expr, col_ref(1, 0, DataType::Integer));
+}
+
+#[test]
+fn same_table_twice_without_alias_is_a_duplicate_relation() {
+    assert_eq!(
+        bind_err("SELECT 1 FROM users JOIN users ON users.id = users.id"),
+        Error::DuplicateRelation {
+            name: "users".to_owned()
+        }
+    );
+}
+
+#[test]
+fn join_condition_cannot_see_a_later_relation() {
+    // `p` is joined after the ON clause that names it.
+    assert_eq!(
+        bind_err(
+            "SELECT 1 FROM users u JOIN orders o ON o.user_id = p.id JOIN users p ON p.id = o.user_id"
+        ),
+        unknown_table("p")
+    );
+}
+
+#[test]
+fn wildcard_under_an_unknown_qualifier_is_an_unknown_table() {
+    assert_eq!(bind_err("SELECT x.* FROM users"), unknown_table("x"));
+}
+
+#[test]
+fn wildcard_without_from_is_refused() {
+    assert_eq!(
+        bind_err("SELECT *"),
+        Error::Unsupported {
+            construct: "SELECT * without FROM".to_owned()
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// SELECT: type checks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn comparison_of_text_with_integer_is_a_type_mismatch() {
+    assert_eq!(
+        bind_err("SELECT 1 FROM users WHERE name = 1"),
+        mismatch("comparison =", "TEXT", "INTEGER")
+    );
+}
+
+#[test]
+fn comparison_of_boolean_with_integer_is_a_type_mismatch() {
+    assert_eq!(
+        bind_err("SELECT 1 FROM users WHERE active = 1"),
+        mismatch("comparison =", "BOOLEAN", "INTEGER")
+    );
+}
+
+#[test]
+fn integer_as_a_where_predicate_is_a_type_mismatch() {
+    assert_eq!(
+        bind_err("SELECT 1 FROM users WHERE age"),
+        mismatch("WHERE", "BOOLEAN", "INTEGER")
+    );
+}
+
+#[test]
+fn not_on_an_integer_is_a_type_mismatch() {
+    assert_eq!(
+        bind_err("SELECT 1 FROM users WHERE NOT age"),
+        mismatch("NOT", "BOOLEAN", "INTEGER")
+    );
+}
+
+#[test]
+fn and_on_an_integer_is_a_type_mismatch() {
+    assert_eq!(
+        bind_err("SELECT 1 FROM users WHERE age AND active"),
+        mismatch("AND", "BOOLEAN", "INTEGER")
+    );
+}
+
+#[test]
+fn join_condition_must_be_boolean() {
+    assert_eq!(
+        bind_err("SELECT 1 FROM users JOIN orders ON users.id"),
+        mismatch("ON", "BOOLEAN", "INTEGER")
+    );
+}
+
+#[test]
+fn arithmetic_on_text_is_a_type_mismatch() {
+    assert_eq!(
+        bind_err("SELECT name + 1 FROM users"),
+        mismatch("+", "INTEGER", "TEXT")
+    );
+}
+
+#[test]
+fn arithmetic_on_real_is_a_type_mismatch() {
+    assert_eq!(
+        bind_err("SELECT score * 2 FROM users"),
+        mismatch("*", "INTEGER", "REAL")
+    );
+}
+
+#[test]
+fn integer_arithmetic_binds_to_integer() {
+    let select = select_of(bind_ok("SELECT age * 2 + 1, -age FROM users"));
+    assert_eq!(select.projection[0].expr.data_type, DataType::Integer);
+    assert_eq!(select.projection[1].expr.data_type, DataType::Integer);
+}
+
+#[test]
+fn comparisons_of_compatible_types_are_boolean() {
+    let cases = [
+        "SELECT 1 FROM users WHERE age = 1.5",
+        "SELECT 1 FROM users WHERE name = 'x'",
+        "SELECT 1 FROM users WHERE active",
+        "SELECT 1 FROM users WHERE NULL = age",
+        "SELECT 1 FROM users WHERE age IS NOT NULL",
+        "SELECT 1 FROM users WHERE name <> NULL AND active = TRUE",
+    ];
+    for sql in cases {
+        let select = select_of(bind_ok(sql));
+        assert_eq!(
+            select.filter.expect("WHERE").data_type,
+            DataType::Boolean,
+            "`{sql}`"
+        );
+    }
+}
+
+#[test]
+fn null_literal_takes_the_type_of_the_other_operand() {
+    let select = select_of(bind_ok("SELECT NULL + 1, NULL + NULL"));
+    assert_eq!(select.projection[0].expr.data_type, DataType::Integer);
+    assert_eq!(select.projection[1].expr.data_type, DataType::Null);
+}
+
+// ---------------------------------------------------------------------------
+// SELECT: constructs the executor does not support yet
+// ---------------------------------------------------------------------------
+
+#[test]
+fn aggregate_is_refused_by_name() {
+    assert_eq!(
+        bind_err("SELECT COUNT(*) FROM users"),
+        Error::Unsupported {
+            construct: "aggregate function COUNT".to_owned()
+        }
+    );
+}
+
+#[test]
+fn group_by_order_by_and_limit_are_refused_by_name() {
+    let cases = [
+        ("SELECT id FROM users GROUP BY id", "GROUP BY"),
+        ("SELECT id FROM users ORDER BY id", "ORDER BY"),
+        ("SELECT id FROM users LIMIT 1", "LIMIT"),
+    ];
+    for (sql, construct) in cases {
+        assert_eq!(
+            bind_err(sql),
+            Error::Unsupported {
+                construct: construct.to_owned()
+            },
+            "`{sql}`"
+        );
+    }
+}
+
+#[test]
+fn modulo_is_refused_by_name() {
+    assert_eq!(
+        bind_err("SELECT age % 2 FROM users"),
+        Error::Unsupported {
+            construct: "operator %".to_owned()
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// INSERT
+// ---------------------------------------------------------------------------
+
+#[test]
+fn insert_without_column_list_fills_every_column_in_table_order() {
+    let BoundStatement::Insert(insert) =
+        bind_ok("INSERT INTO users VALUES (1, 'a', 30, TRUE, 1.5)")
+    else {
+        panic!("expected INSERT");
+    };
+    assert_eq!(insert.columns, vec![0, 1, 2, 3, 4]);
+    assert_eq!(insert.rows.len(), 1);
+    assert_eq!(insert.rows[0].len(), 5);
+}
+
+#[test]
+fn insert_with_column_list_maps_values_to_named_columns() {
+    let BoundStatement::Insert(insert) =
+        bind_ok("INSERT INTO users (name, id) VALUES ('a', 1), (NULL, 2)")
+    else {
+        panic!("expected INSERT");
+    };
+    assert_eq!(insert.columns, vec![1, 0]);
+    assert_eq!(insert.rows.len(), 2);
+}
+
+#[test]
+fn insert_of_integer_into_real_column_is_allowed() {
+    assert!(bind_sql("INSERT INTO users (id, score) VALUES (1, 2)").is_ok());
+}
+
+#[test]
+fn insert_with_too_few_values_is_an_arity_mismatch() {
+    assert_eq!(
+        bind_err("INSERT INTO users (id, name) VALUES (1)"),
+        Error::ArityMismatch {
+            context: "INSERT".to_owned(),
+            expected: 2,
+            found: 1
+        }
+    );
+}
+
+#[test]
+fn insert_with_too_many_values_is_an_arity_mismatch() {
+    assert_eq!(
+        bind_err("INSERT INTO users (id, name) VALUES (1, 'a', 2)"),
+        Error::ArityMismatch {
+            context: "INSERT".to_owned(),
+            expected: 2,
+            found: 3
+        }
+    );
+}
+
+#[test]
+fn insert_without_column_list_checks_arity_against_the_table() {
+    assert_eq!(
+        bind_err("INSERT INTO users VALUES (1, 'a')"),
+        Error::ArityMismatch {
+            context: "INSERT".to_owned(),
+            expected: 5,
+            found: 2
+        }
+    );
+}
+
+#[test]
+fn insert_into_unknown_table_is_named() {
+    assert_eq!(
+        bind_err("INSERT INTO nope VALUES (1)"),
+        unknown_table("nope")
+    );
+}
+
+#[test]
+fn insert_into_unknown_column_is_named() {
+    assert_eq!(
+        bind_err("INSERT INTO users (nope) VALUES (1)"),
+        unknown_column(None, "nope")
+    );
+}
+
+#[test]
+fn insert_naming_a_column_twice_is_refused() {
+    assert_eq!(
+        bind_err("INSERT INTO users (id, id) VALUES (1, 2)"),
+        Error::DuplicateColumn {
+            name: "id".to_owned()
+        }
+    );
+}
+
+#[test]
+fn insert_value_of_the_wrong_type_is_a_type_mismatch() {
+    assert_eq!(
+        bind_err("INSERT INTO users (id) VALUES ('x')"),
+        mismatch("INSERT into column `id`", "INTEGER", "TEXT")
+    );
+}
+
+#[test]
+fn column_reference_in_values_has_no_row_to_read() {
+    assert_eq!(
+        bind_err("INSERT INTO users (id) VALUES (name)"),
+        unknown_column(None, "name")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// UPDATE and DELETE
+// ---------------------------------------------------------------------------
+
+#[test]
+fn update_binds_assignments_and_filter_against_the_target() {
+    let BoundStatement::Update(update) =
+        bind_ok("UPDATE users SET age = age + 1, name = 'b' WHERE id = 1")
+    else {
+        panic!("expected UPDATE");
+    };
+    assert_eq!(update.table.name, "users");
+    assert_eq!(update.assignments.len(), 2);
+    assert_eq!(update.assignments[0].column, 2);
+    assert_eq!(update.assignments[0].value.data_type, DataType::Integer);
+    assert_eq!(update.assignments[1].column, 1);
+    assert_eq!(update.filter.expect("WHERE").data_type, DataType::Boolean);
+}
+
+#[test]
+fn update_of_unknown_column_is_named() {
+    assert_eq!(
+        bind_err("UPDATE users SET nope = 1"),
+        unknown_column(None, "nope")
+    );
+}
+
+#[test]
+fn update_setting_a_column_twice_is_refused() {
+    assert_eq!(
+        bind_err("UPDATE users SET age = 1, age = 2"),
+        Error::DuplicateColumn {
+            name: "age".to_owned()
+        }
+    );
+}
+
+#[test]
+fn update_value_of_the_wrong_type_is_a_type_mismatch() {
+    assert_eq!(
+        bind_err("UPDATE users SET age = 'x'"),
+        mismatch("UPDATE of column `age`", "INTEGER", "TEXT")
+    );
+}
+
+#[test]
+fn update_where_must_be_boolean() {
+    assert_eq!(
+        bind_err("UPDATE users SET age = 1 WHERE age"),
+        mismatch("WHERE", "BOOLEAN", "INTEGER")
+    );
+}
+
+#[test]
+fn update_of_unknown_table_is_named() {
+    assert_eq!(bind_err("UPDATE nope SET a = 1"), unknown_table("nope"));
+}
+
+#[test]
+fn delete_binds_its_filter_against_the_target() {
+    let BoundStatement::Delete(delete) = bind_ok("DELETE FROM users WHERE age > 1") else {
+        panic!("expected DELETE");
+    };
+    assert_eq!(delete.table.name, "users");
+    let filter = delete.filter.expect("WHERE");
+    assert_eq!(filter.data_type, DataType::Boolean);
+}
+
+#[test]
+fn delete_from_unknown_table_is_named() {
+    assert_eq!(bind_err("DELETE FROM nope"), unknown_table("nope"));
+}
+
+#[test]
+fn delete_where_with_unknown_column_is_named() {
+    assert_eq!(
+        bind_err("DELETE FROM users WHERE nope = 1"),
+        unknown_column(None, "nope")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// CREATE TABLE
+// ---------------------------------------------------------------------------
+
+#[test]
+fn create_table_with_primary_key_makes_the_key_not_null() {
+    let BoundStatement::CreateTable(create) = bind_ok(
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance INTEGER)",
+    ) else {
+        panic!("expected CREATE TABLE");
+    };
+    assert!(!create.already_exists);
+    let table = &create.table;
+    assert_eq!(table.name, "accounts");
+    assert_eq!(
+        table.columns[0],
+        column("id", DataType::Integer, false, true)
+    );
+    assert_eq!(
+        table.columns[1],
+        column("owner", DataType::Text, false, false)
+    );
+    assert_eq!(
+        table.columns[2],
+        column("balance", DataType::Integer, true, false)
+    );
+    assert_eq!(
+        create.constraints,
+        vec![BoundConstraint::PrimaryKey(vec![0])]
+    );
+}
+
+#[test]
+fn create_table_over_an_existing_name_is_refused() {
+    assert_eq!(
+        bind_err("CREATE TABLE users (a INTEGER)"),
+        Error::TableExists {
+            name: "users".to_owned()
+        }
+    );
+}
+
+#[test]
+fn create_table_if_not_exists_over_an_existing_name_reports_it() {
+    let BoundStatement::CreateTable(create) =
+        bind_ok("CREATE TABLE IF NOT EXISTS users (a INTEGER)")
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    assert!(create.already_exists);
+}
+
+#[test]
+fn create_table_naming_a_column_twice_is_refused() {
+    assert_eq!(
+        bind_err("CREATE TABLE t (a INTEGER, a TEXT)"),
+        Error::DuplicateColumn {
+            name: "a".to_owned()
+        }
+    );
+}
+
+#[test]
+fn create_table_with_two_primary_keys_is_an_invalid_definition() {
+    assert!(matches!(
+        bind_err("CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER, PRIMARY KEY (b))"),
+        Error::InvalidDefinition { .. }
+    ));
+}
+
+#[test]
+fn create_table_constraint_on_unknown_column_is_named() {
+    assert_eq!(
+        bind_err("CREATE TABLE t (a INTEGER, UNIQUE (nope))"),
+        unknown_column(None, "nope")
+    );
+}
+
+#[test]
+fn create_table_unique_resolves_its_columns() {
+    let BoundStatement::CreateTable(create) =
+        bind_ok("CREATE TABLE t (a INTEGER, b INTEGER, UNIQUE (b, a))")
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(
+        create.constraints,
+        vec![BoundConstraint::Unique(vec![1, 0])]
+    );
+}
+
+#[test]
+fn foreign_key_to_unknown_table_is_named() {
+    assert_eq!(
+        bind_err("CREATE TABLE t (a INTEGER REFERENCES nope(id))"),
+        unknown_table("nope")
+    );
+}
+
+#[test]
+fn foreign_key_without_column_list_references_the_parent_primary_key() {
+    let BoundStatement::CreateTable(create) =
+        bind_ok("CREATE TABLE child (uid INTEGER REFERENCES users)")
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(
+        create.constraints,
+        vec![BoundConstraint::ForeignKey {
+            columns: vec![0],
+            ref_table: "users".to_owned(),
+            ref_columns: vec![0],
+            on_delete: ReferentialAction::NoAction,
+            on_update: ReferentialAction::NoAction,
+        }]
+    );
+}
+
+#[test]
+fn self_referencing_foreign_key_resolves_against_the_new_table() {
+    let BoundStatement::CreateTable(create) = bind_ok(
+        "CREATE TABLE nodes (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES nodes(id) ON DELETE CASCADE)",
+    ) else {
+        panic!("expected CREATE TABLE");
+    };
+    assert!(create.constraints.iter().any(|c| matches!(
+        c,
+        BoundConstraint::ForeignKey {
+            columns,
+            ref_table,
+            ref_columns,
+            on_delete: ReferentialAction::Cascade,
+            ..
+        } if columns == &vec![1] && ref_table == "nodes" && ref_columns == &vec![0]
+    )));
+}
+
+#[test]
+fn self_referencing_foreign_key_without_column_list_uses_the_new_primary_key() {
+    let BoundStatement::CreateTable(create) =
+        bind_ok("CREATE TABLE nodes (parent INTEGER REFERENCES nodes, id INTEGER PRIMARY KEY)")
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    assert!(create.constraints.iter().any(|c| matches!(
+        c,
+        BoundConstraint::ForeignKey { ref_columns, .. } if ref_columns == &vec![1]
+    )));
+}
+
+#[test]
+fn foreign_key_without_column_list_to_a_keyless_table_is_an_invalid_definition() {
+    assert!(matches!(
+        bind_err("CREATE TABLE t (b TEXT REFERENCES tags)"),
+        Error::InvalidDefinition { .. }
+    ));
+}
+
+#[test]
+fn foreign_key_with_explicit_columns_to_a_keyless_table_binds() {
+    assert!(bind_sql("CREATE TABLE t (b TEXT REFERENCES tags(label))").is_ok());
+}
+
+#[test]
+fn foreign_key_column_count_mismatch_is_an_invalid_definition() {
+    assert!(matches!(
+        bind_err("CREATE TABLE t (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES users(id))"),
+        Error::InvalidDefinition { .. }
+    ));
+}
+
+#[test]
+fn foreign_key_column_of_another_type_is_a_type_mismatch() {
+    assert_eq!(
+        bind_err("CREATE TABLE t (n TEXT REFERENCES users(id))"),
+        mismatch("foreign key column `n`", "INTEGER", "TEXT")
+    );
+}
+
+#[test]
+fn check_constraint_binds_against_the_new_table() {
+    let BoundStatement::CreateTable(create) = bind_ok("CREATE TABLE t (a INTEGER CHECK (a > 0))")
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    let [BoundConstraint::Check(expr)] = create.constraints.as_slice() else {
+        panic!("expected one CHECK, got {:?}", create.constraints);
+    };
+    assert_eq!(expr.data_type, DataType::Boolean);
+}
+
+#[test]
+fn check_constraint_must_be_boolean() {
+    assert_eq!(
+        bind_err("CREATE TABLE t (a INTEGER CHECK (a + 1))"),
+        mismatch("CHECK", "BOOLEAN", "INTEGER")
+    );
+}
+
+#[test]
+fn check_constraint_on_unknown_column_is_named() {
+    assert_eq!(
+        bind_err("CREATE TABLE t (a INTEGER CHECK (nope > 0))"),
+        unknown_column(None, "nope")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// DROP TABLE, CREATE INDEX, DROP INDEX
+// ---------------------------------------------------------------------------
+
+#[test]
+fn drop_table_of_existing_table_binds() {
+    let BoundStatement::DropTable(drop) = bind_ok("DROP TABLE users") else {
+        panic!("expected DROP TABLE");
+    };
+    assert!(drop.exists);
+    assert_eq!(drop.name, "users");
+}
+
+#[test]
+fn drop_table_of_missing_table_is_named() {
+    assert_eq!(bind_err("DROP TABLE nope"), unknown_table("nope"));
+}
+
+#[test]
+fn drop_table_if_exists_of_missing_table_binds_as_a_no_op() {
+    let BoundStatement::DropTable(drop) = bind_ok("DROP TABLE IF EXISTS nope") else {
+        panic!("expected DROP TABLE");
+    };
+    assert!(!drop.exists);
+}
+
+#[test]
+fn drop_index_of_existing_index_binds() {
+    let BoundStatement::DropIndex(drop) = bind_ok("DROP INDEX users_name") else {
+        panic!("expected DROP INDEX");
+    };
+    assert!(drop.exists);
+}
+
+#[test]
+fn drop_index_of_missing_index_is_named() {
+    assert_eq!(
+        bind_err("DROP INDEX nope"),
+        Error::UnknownIndex {
+            name: "nope".to_owned()
+        }
+    );
+}
+
+#[test]
+fn drop_index_if_exists_of_missing_index_binds_as_a_no_op() {
+    let BoundStatement::DropIndex(drop) = bind_ok("DROP INDEX IF EXISTS nope") else {
+        panic!("expected DROP INDEX");
+    };
+    assert!(!drop.exists);
+}
+
+#[test]
+fn create_index_resolves_its_columns() {
+    let BoundStatement::CreateIndex(create) =
+        bind_ok("CREATE INDEX users_age ON users (age, name)")
+    else {
+        panic!("expected CREATE INDEX");
+    };
+    assert_eq!(create.columns, vec![2, 1]);
+    assert_eq!(create.index.table, "users");
+    assert!(!create.index.unique);
+    assert!(!create.already_exists);
+}
+
+#[test]
+fn create_index_over_an_existing_name_is_refused() {
+    assert_eq!(
+        bind_err("CREATE INDEX users_name ON users (age)"),
+        Error::IndexExists {
+            name: "users_name".to_owned()
+        }
+    );
+}
+
+#[test]
+fn create_index_on_unknown_column_is_named() {
+    assert_eq!(
+        bind_err("CREATE INDEX i ON users (nope)"),
+        unknown_column(None, "nope")
+    );
+}
+
+#[test]
+fn create_index_on_unknown_table_is_named() {
+    assert_eq!(
+        bind_err("CREATE INDEX i ON nope (a)"),
+        unknown_table("nope")
+    );
+}
+
+#[test]
+fn transaction_control_passes_through_unchanged() {
+    let statement = one("BEGIN");
+    let bound = bind(&statement, &catalog()).expect("BEGIN binds");
+    assert_eq!(bound, BoundStatement::Control(statement));
+}
+
+// ---------------------------------------------------------------------------
+// Property: integer expressions bind to INTEGER, and comparisons of them to BOOLEAN
+// ---------------------------------------------------------------------------
+
+/// Random arithmetic over integer literals and the INTEGER column `age`, qualified or not.
+fn integer_expr() -> impl Strategy<Value = String> {
+    let leaf = prop_oneof![
+        (0i64..1000).prop_map(|value| value.to_string()),
+        Just("age".to_owned()),
+        Just("users.age".to_owned()),
+    ];
+    leaf.prop_recursive(4, 24, 2, |inner| {
+        (
+            inner.clone(),
+            prop_oneof![Just("+"), Just("-"), Just("*"), Just("/")],
+            inner,
+        )
+            .prop_map(|(left, op, right)| format!("({left} {op} {right})"))
+    })
+}
+
+proptest! {
+    #[test]
+    fn integer_expressions_bind_to_integer(expr in integer_expr()) {
+        let sql = format!("SELECT {expr} FROM users");
+        let bound = bind_sql(&sql);
+        prop_assert!(bound.is_ok(), "`{}` should bind: {:?}", sql, bound);
+        let BoundStatement::Select(select) = bound.unwrap() else {
+            prop_assert!(false, "expected SELECT");
+            unreachable!()
+        };
+        prop_assert_eq!(select.projection[0].expr.data_type, DataType::Integer);
+    }
+
+    #[test]
+    fn comparisons_of_integer_expressions_bind_to_a_boolean_filter(
+        left in integer_expr(),
+        right in integer_expr(),
+    ) {
+        let sql = format!("SELECT id FROM users WHERE {left} < {right}");
+        let bound = bind_sql(&sql);
+        prop_assert!(bound.is_ok(), "`{}` should bind: {:?}", sql, bound);
+        let BoundStatement::Select(select) = bound.unwrap() else {
+            prop_assert!(false, "expected SELECT");
+            unreachable!()
+        };
+        prop_assert_eq!(select.filter.expect("WHERE").data_type, DataType::Boolean);
+    }
+}
