@@ -43,6 +43,16 @@ fn overlaps(a: Span, b: Span) -> bool {
     a.commit.is_none_or(|c| c > b.begin) && b.commit.is_none_or(|c| c > a.begin)
 }
 
+/// Why a transaction may no longer commit. The reason decides the error its owner sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Doom {
+    /// A key it wrote changed after it began (first committer wins). Snapshot and serializable
+    /// transactions can be doomed this way.
+    FirstCommitter,
+    /// It became, or was found to be part of, a pivot: a dependency cycle through it.
+    Pivot,
+}
+
 /// Read-write dependencies between the in-process transactions that are still relevant.
 #[derive(Debug, Default)]
 pub(crate) struct Ssi {
@@ -53,8 +63,8 @@ pub(crate) struct Ssi {
     out: BTreeMap<TxnId, BTreeSet<TxnId>>,
     /// `inn[t]`: transactions that must serialize before `t`.
     inn: BTreeMap<TxnId, BTreeSet<TxnId>>,
-    /// Transactions that may no longer commit, because they became or contain a pivot.
-    doomed: BTreeSet<TxnId>,
+    /// Transactions that may no longer commit, with the first reason each was doomed for.
+    doomed: BTreeMap<TxnId, Doom>,
 }
 
 impl Ssi {
@@ -141,7 +151,7 @@ impl Ssi {
             return true;
         }
         for &pivot in pivots {
-            self.doom(pivot);
+            self.doom(pivot, Doom::Pivot);
         }
         false
     }
@@ -152,14 +162,14 @@ impl Ssi {
             && self.inn.get(&txn).is_some_and(|s| !s.is_empty())
     }
 
-    /// Marks `txn` as unable to commit.
-    pub(crate) fn doom(&mut self, txn: TxnId) {
-        self.doomed.insert(txn);
+    /// Marks `txn` as unable to commit. The first reason it is doomed for is kept.
+    pub(crate) fn doom(&mut self, txn: TxnId, reason: Doom) {
+        self.doomed.entry(txn).or_insert(reason);
     }
 
-    /// Whether `txn` was doomed, and so must roll back.
-    pub(crate) fn is_doomed(&self, txn: TxnId) -> bool {
-        self.doomed.contains(&txn)
+    /// Why `txn` was doomed, if it was. A doomed transaction must roll back.
+    pub(crate) fn doom_reason(&self, txn: TxnId) -> Option<Doom> {
+        self.doomed.get(&txn).copied()
     }
 
     /// Records that `txn` committed at log position `lsn`, then forgets the transactions no

@@ -118,8 +118,10 @@ in-process transactions, with snapshot and read committed levels chosen per tran
 that walk undo chains; purge; the write lease; the coordination region with per-slot liveness;
 read-only handles that rebuild pages from the data file and the log, with safe snapshots and
 several open snapshots per handle; a no-steal data file
-written at checkpoints; a reader and transaction age limit stored in the header (format version
-3); an undo size counter with a 1 GiB alert (`Database::undo_over_alert`, pull-based) and automatic purge at 512 MiB; log truncation by copy-forward; the commit table carried in checkpoint records; the facade
+written at checkpoints; free pages at the end of the data file are returned at a checkpoint that
+runs with no transaction open in the process (the trim is logged, then the file is cut; see
+`reclaim_tail` in `engine.rs`), and purge frees the whole undo chain when nothing in it is reachable; a reader and transaction age limit stored in the header (format version
+3); an undo size counter with a 1 GiB alert (`Database::undo_over_alert`, pull-based) and automatic purge at 512 MiB, and undo bytes on read-only handles (`ReadOnly::undo_bytes`, read from the snapshot being read, with no alert); log truncation by copy-forward; the commit table carried in checkpoint records; the facade
 (`Database`, `Transaction`, `Snapshot`, `ReadOnly`).
 
 **Not built:**
@@ -130,10 +132,9 @@ written at checkpoints; a reader and transaction age limit stored in the header 
 - Serializability across processes for write skew. The safe-snapshot gate is tested for readers,
   but no test shows write skew refused across two processes.
 - Predicate and range reads. The tree has only key reads, so phantoms are not tracked.
-- Freeing the data file's space: freed pages are not returned to the OS, and the data file is
-  never truncated.
+- Freeing free pages in the middle of the data file. Only the run of free pages at the end of
+  the file is returned, and a live page above a free page blocks the rest.
 - A reader's snapshot has no cross-process write-skew protection beyond the safe-snapshot gate.
-- Read-only handles report no undo size and never raise the undo alert.
 - The SQL layer, including the sqlparser-rs integration.
 - The v2 wire protocol and the C API.
 - Overflow pages. Values above page/4 are rejected.
@@ -154,7 +155,11 @@ with a transaction open keeps the safe LSN at zero until the next open.
 - The reader's expiry check is tested before and after the read through a test hook, not under
   a real race.
 - A crash between the log copy and the control-file write is tested with injected failure.
-- The copy-cost rule for log truncation is not distinguished by any test.
-- The proptest model tests cover serializable transactions only.
+- The copy-cost rule for log truncation is distinguished by one test,
+  `copy_rule_stops_a_slowly_moving_cut_from_recopying_the_tail`. The older bound test does not
+  distinguish it.
+- The proptest models cover serializable transactions (the interleaved and snapshot oracles),
+  and snapshot and read-committed transactions (`weak_levels_oracle`, which has no serializable
+  transactions in it). A mixed model with serializable transactions is not built.
 - Undo: a write can leave undo one page over the threshold while it holds keys whose chains
   cannot be purged.

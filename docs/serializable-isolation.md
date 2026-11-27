@@ -41,6 +41,8 @@ an incoming and an outgoing edge is a pivot. A pivot cannot commit.
 ## Which transaction is refused
 
 - A pivot that is still running is doomed. Its next call, or its commit, fails with `Conflict`.
+- A transaction doomed by a first-committer refusal fails the same way. Its error says the key
+  changed after the transaction began, and never names a dependency cycle.
 - If the pivot is committed, or is the transaction doing the operation, that transaction fails.
 
 Refusing only the current transaction when it is the pivot breaks every cycle through the new
@@ -67,6 +69,10 @@ edge. Dooming a running pivot elsewhere keeps the current transaction going.
 - Tracking is pruned after commits.
 - The interleaved and snapshot model tests check that reads match the snapshot, that locks
   are exact, and that any conflict the locks do not predict rolls the transaction back.
+- `weak_levels_oracle` models snapshot and read-committed transactions, with crashes, reopens,
+  checkpoints and purges. It predicts reads from its own committed map and a commit sequence
+  per key, locks exactly, the first-committer refusal and the doom it causes, and expects no
+  serializability refusal at these levels.
 
 - `isolation_levels` (storage) and the facade tests cover the three levels: write skew at
   serializable (refused) and snapshot (allowed), lost updates at snapshot (refused) and read

@@ -32,7 +32,10 @@ the new one and reseeds its commit table from the checkpoint it names.
 ## Cost
 
 A checkpoint copies the tail only when the span it would cut away is at least as long as
-the tail. Over a run, copies then never exceed the bytes written.
+the tail. Over a run, copies then never exceed the bytes written. The rule matters when the
+cut moves slowly under a long tail: copying at every checkpoint would copy that tail again
+each time, while the span cut away is small. The rule waits until the cut has moved as far as
+the tail is long.
 
 A transaction open from the start pins the cut at its first record. Checkpoints then have
 nothing to cut and copy nothing, and the cost shows up as log growth instead. The
@@ -56,10 +59,15 @@ Also tested:
 - A crash between the copy and the control-file write, with torn writes, loses nothing.
 - A failed checkpoint, without a crash, is retried by the next one.
 - Copies stay within the bytes written, over 300 rounds with a transaction held open.
+- The copy-cost rule: with four transactions rolling forward, each copy cuts away at least
+  as many bytes as it copies, and the total stays within the bytes written
+  (`copy_rule_stops_a_slowly_moving_cut_from_recopying_the_tail`).
 - A long-open transaction stops copies and the log grows; the cut moves when it ends.
 - The commit table stays bounded: 6000 commits leave it under the limit.
 
 Mutation checks: removing the copy's sync fails the crash test. Removing the commit-table
-purge fails the bound test. The copy-cost rule is not distinguished by any test: the
-workloads tried copy no more than the bytes written with or without it. It is kept as a
-guard, not as a measured gain.
+purge fails the bound test. Removing the copy-cost rule (copying whenever the cut moved)
+fails `copy_rule_stops_a_slowly_moving_cut_from_recopying_the_tail`, with a copy of 51919 bytes
+to cut away 8008 at round 4. The older bound test, `log_copies_stay_within_the_bytes_written`,
+still passes without the rule: its workload moves the cut by about as much as the tail, so it
+never needs the rule.

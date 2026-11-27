@@ -378,6 +378,15 @@ impl<F: VfsFile> Engine<F> {
         Ok(())
     }
 
+    /// The header of the newest open snapshot on a read-only engine, or `None` if none is open.
+    pub(crate) fn newest_snapshot_header(&self) -> Option<Header> {
+        self.reader
+            .as_ref()?
+            .snapshots
+            .last_key_value()
+            .map(|(_, open)| open.header)
+    }
+
     /// Releases one holder of the snapshot `at`. Returns true when that was the last holder,
     /// so the snapshot is closed and its LSN is no longer open.
     pub(crate) fn end_snapshot(&mut self, at: Lsn) -> bool {
@@ -661,7 +670,72 @@ impl<F: VfsFile> Engine<F> {
             })?;
         }
         self.full_image_logged.clear();
-        Ok(())
+        self.reclaim_tail()
+    }
+
+    /// Gives trailing free pages back to the file. Runs at the end of a checkpoint, which
+    /// only happens once the reader gate has passed, and only with no transaction open in
+    /// this process. Pages at the end of the file that are on the free list are unlinked
+    /// and logged as one transaction. The file is cut only after that transaction's commit
+    /// is durable in the log.
+    ///
+    /// Why readers in other processes are safe. The gate means every open snapshot `S` is at
+    /// or past this checkpoint `C`. A removed page was on the free list at `C`, and the flush
+    /// above wrote that state to the data file, so each removed page is clean. No tree state at
+    /// `S >= C` reaches a page that was free at `C`, unless a later transaction allocated it
+    /// again. That allocation is followed by a write, and the first write after `C` logs the
+    /// page's full image (`full_image_logged` was cleared above). A reader rebuilds the page
+    /// from that image, so it never depends on bytes the cut removes. A page past the end of
+    /// the data file reads as zeros with LSN 0, and the logged image replaces them. A page still
+    /// referenced at `S` was written before `S`, so its image is in the log at an LSN at or
+    /// below `S`. The gate is what lets the flush write the free state. `Pager::truncate`
+    /// refuses a dirty page, so a trim without that flush cannot cut the file. The trim stops at
+    /// the first page that is not on the free list, so undo pages and the tree are never removed.
+    ///
+    /// Crash window. Before the commit is durable, a crash undoes the trim transaction and
+    /// the file keeps its length. After the commit is durable, recovery redoes the header
+    /// and the free list from the log. The file may then be longer than the header claims,
+    /// which is allowed, but it is never shorter, because the cut comes after the commit.
+    /// Page 0 is not rewritten by the trim, so its copy in the data file stays stale until
+    /// the next checkpoint flushes it. Recovery and readers both read it through the log.
+    ///
+    /// Cost. Finding the free pages at the end of the file means walking the whole free
+    /// list, so each checkpoint with no open transaction costs O(free pages).
+    fn reclaim_tail(&mut self) -> Result<()> {
+        if !self.txns.is_empty() || self.header.page_count <= 2 || self.header.free_head == 0 {
+            return Ok(());
+        }
+        let links = self.free_links()?;
+        let free: BTreeMap<PageId, PageId> = links.iter().copied().collect();
+        let mut count = self.header.page_count;
+        while count > 2 && free.contains_key(&(count - 1)) {
+            count -= 1;
+        }
+        if count == self.header.page_count {
+            return Ok(());
+        }
+        // Every page from `count` up is free, so the list entries at or past `count` are exactly
+        // the removed pages. The others keep their order, and each one's next pointer is
+        // rewritten only when the old pointer named a removed page.
+        let kept: Vec<PageId> = links
+            .iter()
+            .map(|&(id, _)| id)
+            .filter(|&id| id < count)
+            .collect();
+        let txn = self.begin()?;
+        for (pos, &id) in kept.iter().enumerate() {
+            let want = kept.get(pos + 1).copied().unwrap_or(0);
+            if free[&id] != want {
+                let mut image = self.pager.read(id)?;
+                image[PAGE_HEADER_LEN..PAGE_HEADER_LEN + 8].copy_from_slice(&want.to_le_bytes());
+                self.write(txn, id, image)?;
+            }
+        }
+        self.header.free_head = kept.first().copied().unwrap_or(0);
+        self.header.page_count = count;
+        self.write_header(txn)?;
+        self.commit(txn)?;
+        self.pager.truncate(count)
     }
 
     /// Changes a page for transaction `txn`. Logs the change before applying it.
@@ -805,20 +879,26 @@ impl<F: VfsFile> Engine<F> {
 
     /// Page ids on the free list, in list order. Used by consistency checks.
     pub(crate) fn free_list(&mut self) -> Result<Vec<PageId>> {
-        let mut ids = Vec::new();
+        Ok(self.free_links()?.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// The free list as `(page, next)` pairs, in list order.
+    fn free_links(&mut self) -> Result<Vec<(PageId, PageId)>> {
+        let mut links = Vec::new();
         let mut id = self.header.free_head;
         while id != 0 {
-            if ids.len() as u64 > self.header.page_count {
+            if links.len() as u64 > self.header.page_count {
                 return Err(corrupt("free list is longer than the file"));
             }
-            ids.push(id);
             let image = self.pager.read(id)?;
             if image[0] != TYPE_FREE {
                 return Err(corrupt(format!("free list contains live page {id}")));
             }
-            id = u64_at(&image, PAGE_HEADER_LEN);
+            let next = u64_at(&image, PAGE_HEADER_LEN);
+            links.push((id, next));
+            id = next;
         }
-        Ok(ids)
+        Ok(links)
     }
 
     /// Stores a superseded tuple version in the undo area and returns its pointer.
@@ -857,6 +937,15 @@ impl<F: VfsFile> Engine<F> {
     /// Records how many undo pages the chain holds now. Purge calls it after it relinks and frees pages.
     pub(crate) fn set_undo_page_count(&mut self, txn: TxnId, pages: u64) -> Result<()> {
         self.header.undo_pages = pages;
+        self.write_header(txn)
+    }
+
+    /// Empties the undo chain after purge has freed every page in it. The next append starts a
+    /// new page, since there is no tail to append to.
+    pub(crate) fn clear_undo_chain(&mut self, txn: TxnId) -> Result<()> {
+        self.header.undo_tail = 0;
+        self.header.undo_used = 0;
+        self.header.undo_pages = 0;
         self.write_header(txn)
     }
 

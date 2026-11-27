@@ -882,6 +882,82 @@ mod isolation_levels {
             );
         }
     }
+
+    /// A first-committer refusal dooms the transaction. Every later call says why: the key changed
+    /// after it began. It never blames a dependency cycle, which only a pivot causes.
+    #[test]
+    fn first_committer_doom_says_the_key_changed_on_every_later_call() {
+        for level in [Isolation::Serializable, Isolation::Snapshot] {
+            let vfs = SimVfs::new();
+            let mut tree = new_tree(&vfs);
+            seed(&mut tree, &[("k", "0"), ("j", "0")]);
+
+            let t1 = tree.begin_with(level).unwrap();
+            let t2 = tree.begin_with(level).unwrap();
+            tree.put(t2, b"k", b"1").unwrap();
+            tree.commit(t2).unwrap();
+
+            let Err(Error::Conflict(first)) = tree.put(t1, b"k", b"x") else {
+                panic!("{level:?}: the first committer check must refuse the write");
+            };
+            assert!(
+                first.contains("changed after it began"),
+                "{level:?}: {first}"
+            );
+
+            let Err(Error::Conflict(put)) = tree.put(t1, b"j", b"y") else {
+                panic!("{level:?}: a doomed transaction must refuse a write");
+            };
+            let Err(Error::Conflict(get)) = tree.get(t1, b"j") else {
+                panic!("{level:?}: a doomed transaction must refuse a read");
+            };
+            let Err(Error::Conflict(commit)) = tree.commit(t1) else {
+                panic!("{level:?}: a doomed transaction must not commit");
+            };
+            for message in [&put, &get, &commit] {
+                assert!(
+                    message.contains("changed after it began"),
+                    "{level:?}: {message}"
+                );
+                assert!(
+                    !message.contains("dependency cycle"),
+                    "{level:?}: {message}"
+                );
+            }
+            assert_eq!(
+                contents(&mut tree),
+                pairs(&[("j", "0"), ("k", "1")]),
+                "{level:?}"
+            );
+        }
+    }
+
+    /// A pivot refusal names the dependency cycle, on the refused call and on the next one.
+    #[test]
+    fn pivot_refusal_names_the_dependency_cycle_on_later_calls() {
+        let vfs = SimVfs::new();
+        let mut tree = new_tree(&vfs);
+        seed(&mut tree, &[("a", "1"), ("b", "1")]);
+
+        let t1 = tree.begin().unwrap();
+        let t2 = tree.begin().unwrap();
+        for t in [t1, t2] {
+            assert_eq!(read(&mut tree, t, "a"), Some("1".into()));
+            assert_eq!(read(&mut tree, t, "b"), Some("1".into()));
+        }
+        tree.put(t1, b"a", b"0").unwrap();
+        let Err(Error::Conflict(refused)) = tree.put(t2, b"b", b"0") else {
+            panic!("the pivot write must be refused");
+        };
+        assert!(refused.contains("dependency cycle"), "{refused}");
+        let Err(Error::Conflict(later)) = tree.get(t2, b"a") else {
+            panic!("the refused pivot must refuse its next read");
+        };
+        assert!(later.contains("dependency cycle"), "{later}");
+        assert!(!later.contains("changed after it began"), "{later}");
+        tree.rollback(t2).unwrap();
+        tree.commit(t1).unwrap();
+    }
 }
 
 #[test]
@@ -2501,6 +2577,61 @@ mod log_truncation {
             "the log is cut once the transaction ends"
         );
     }
+
+    /// The copy-cost rule: a checkpoint copies the live tail only when the span it cuts away is at
+    /// least as long as the tail. Four transactions stay open and roll forward one at a time, so
+    /// the cut moves a little each round while the tail stays about four rounds long. Copying at
+    /// every checkpoint would copy that tail each round, about four times the bytes written. With
+    /// the rule, each copy is paid for by the span it cuts away, and the total stays within the
+    /// bytes written.
+    #[test]
+    fn copy_rule_stops_a_slowly_moving_cut_from_recopying_the_tail() {
+        const OPEN: usize = 4;
+        let vfs = SimVfs::new();
+        // A large cache keeps automatic checkpoints out of the run, so only the explicit ones copy.
+        let mut w = BTree::create(&vfs, "db", PAGE, 1024).unwrap();
+        let start = w.log_end();
+        let copied_before = crate::wal::copied_bytes();
+        let mut open = std::collections::VecDeque::new();
+        let mut copies = 0usize;
+        for round in 0..200u32 {
+            let t = w.begin().unwrap();
+            w.put(t, &round.to_be_bytes(), &[round as u8; 900]).unwrap();
+            w.commit(t).unwrap();
+            open.push_back(w.begin().unwrap());
+            if open.len() > OPEN {
+                let oldest = open.pop_front().unwrap();
+                w.commit(oldest).unwrap();
+            }
+            let base = w.log_base();
+            let before = crate::wal::copied_bytes();
+            w.checkpoint().unwrap();
+            let copied = crate::wal::copied_bytes() - before;
+            if copied > 0 {
+                copies += 1;
+                let cut_away = w.log_base() - base;
+                assert!(
+                    copied <= cut_away,
+                    "round {round}: copied {copied} bytes to cut away {cut_away}"
+                );
+            }
+        }
+        let written = w.log_end() - start;
+        let copied = crate::wal::copied_bytes() - copied_before;
+        assert!(
+            copies > 0,
+            "the rule should allow some copies once the cut has moved far enough"
+        );
+        assert!(
+            copied <= written,
+            "copied {copied} bytes after writing {written}"
+        );
+        for id in open {
+            w.commit(id).unwrap();
+        }
+        w.checkpoint().unwrap();
+        assert_eq!(w.entries().unwrap().len(), 200);
+    }
 }
 
 /// Undo size, its alert and the automatic purge. Pages are 4 KiB. Each update of a 900-byte
@@ -2555,8 +2686,8 @@ mod undo_retention {
         );
         let stats = tree.purge().unwrap();
         assert!(stats.undo_pages_freed > 0);
-        // The tail page is always kept, so one page of undo remains.
-        assert_eq!(tree.undo_bytes().unwrap(), PAGE_BYTES);
+        // Nothing in the chain is reachable any more, the tail page included, so none remains.
+        assert_eq!(tree.undo_bytes().unwrap(), 0);
         assert_eq!(tree.entries().unwrap(), vec![(b"hot".to_vec(), value(39))]);
         tree.check().unwrap();
     }
@@ -2688,7 +2819,7 @@ mod undo_retention {
         tree.checkpoint().unwrap();
         drop(tree);
         // Open takes no thresholds, so the alert stored at creation is the one in force.
-        let tree = BTree::open(&vfs, PATH, 8).unwrap();
+        let mut tree = BTree::open(&vfs, PATH, 8).unwrap();
         assert_eq!(tree.undo_bytes().unwrap(), before);
         assert!(tree.undo_over_alert().unwrap());
     }
@@ -3303,5 +3434,621 @@ mod read_expiry {
             matches!(result, Err(Error::SnapshotTooOld)),
             "got {result:?}, expected SnapshotTooOld"
         );
+    }
+}
+
+/// Reclaiming free pages at the end of the file. A checkpoint that runs with no reader holding
+/// it back cuts the file to the last page in use, and the file grows again when pages are needed.
+mod reclaim {
+    use std::collections::BTreeMap;
+
+    use roomdb_common::{Vfs, VfsFile};
+    use roomdb_sim::{CrashMode, SimVfs};
+
+    use super::{PAGE, PATH, model_entries};
+    use crate::BTree;
+
+    /// Cache for the writer in these tests. It is large enough that no checkpoint runs on its
+    /// own, so each test decides when the checkpoint happens.
+    const BIG: usize = 1 << 14;
+    /// Cache for readers and for reopened trees.
+    const CACHE: usize = 16;
+    /// Keys loaded by each test.
+    const N: u32 = 1200;
+
+    type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    fn key(i: u32) -> Vec<u8> {
+        format!("k{i:06}").into_bytes()
+    }
+
+    fn value(i: u32) -> Vec<u8> {
+        vec![b'v'; 60 + (i as usize % 40)]
+    }
+
+    fn file_len(vfs: &SimVfs) -> u64 {
+        vfs.open(PATH).unwrap().size().unwrap()
+    }
+
+    /// Every key below `N` that the snapshot `s` reads, with its value.
+    fn read_all(r: &mut BTree<SimVfs>, s: u64) -> Model {
+        let mut out = Model::new();
+        for i in 0..N {
+            if let Some(v) = r.get(s, &key(i)).unwrap() {
+                out.insert(key(i), v);
+            }
+        }
+        out
+    }
+
+    /// The keys that stay after `delete_the_tail_keys` on `n` loaded keys.
+    fn kept_keys(n: u32) -> Model {
+        (0..n / 10).map(|i| (key(i), value(i))).collect()
+    }
+
+    /// Loads `n` keys, commits them and checkpoints.
+    fn loaded(vfs: &SimVfs, n: u32) -> BTree<SimVfs> {
+        let mut w = BTree::create(vfs, PATH, PAGE, BIG).unwrap();
+        let t = w.begin().unwrap();
+        for i in 0..n {
+            w.put(t, &key(i), &value(i)).unwrap();
+        }
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+        w
+    }
+
+    /// Deletes every key from the last nine tenths of the `n` loaded keys and commits. Those keys
+    /// were inserted last, so their pages sit at the end of the file. The caller purges, which
+    /// frees the pages, and then decides when to checkpoint.
+    fn delete_the_tail_keys(w: &mut BTree<SimVfs>, n: u32) {
+        let t = w.begin().unwrap();
+        for i in n / 10..n {
+            assert!(w.delete(t, &key(i)).unwrap());
+        }
+        w.commit(t).unwrap();
+    }
+
+    #[test]
+    fn freed_pages_at_the_end_are_returned_to_the_file_at_a_checkpoint() {
+        let vfs = SimVfs::new();
+        let mut w = loaded(&vfs, N);
+        delete_the_tail_keys(&mut w, N);
+        w.purge().unwrap();
+        let before_len = file_len(&vfs);
+        let before_pages = w.page_count();
+
+        w.checkpoint().unwrap();
+        let pages = w.page_count();
+        assert!(
+            pages < before_pages,
+            "no page was reclaimed: {pages} pages before and after"
+        );
+        assert!(file_len(&vfs) < before_len, "the file did not shrink");
+        assert_eq!(file_len(&vfs), pages * PAGE as u64);
+        w.check().unwrap();
+        assert_eq!(w.entries().unwrap(), model_entries(&kept_keys(N)));
+    }
+
+    #[test]
+    fn keys_inserted_after_the_shrink_reuse_the_pages_and_the_file_grows_again() {
+        let vfs = SimVfs::new();
+        let mut w = loaded(&vfs, N);
+        delete_the_tail_keys(&mut w, N);
+        w.purge().unwrap();
+        w.checkpoint().unwrap();
+        let shrunk_len = file_len(&vfs);
+        let shrunk_pages = w.page_count();
+
+        let mut expected = kept_keys(N);
+        let t = w.begin().unwrap();
+        for i in N..N + 1500 {
+            w.put(t, &key(i), &value(i)).unwrap();
+            expected.insert(key(i), value(i));
+        }
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+        assert!(
+            w.page_count() > shrunk_pages,
+            "no page was added after the shrink"
+        );
+        assert!(file_len(&vfs) > shrunk_len, "the file did not grow again");
+        assert_eq!(file_len(&vfs), w.page_count() * PAGE as u64);
+        w.check().unwrap();
+        assert_eq!(w.entries().unwrap(), model_entries(&expected));
+
+        // The grown file reopens with the same contents.
+        drop(w);
+        let mut w = BTree::open(&vfs, PATH, CACHE).unwrap();
+        w.check().unwrap();
+        assert_eq!(w.entries().unwrap(), model_entries(&expected));
+    }
+
+    /// The tail deletes are checkpointed before the reader pins its snapshot, so the leaves
+    /// that the purge frees hold their last state in the data file alone. The reader still
+    /// needs those leaves, since its snapshot predates the purge. The checkpoint must wait,
+    /// the file keeps its length while the snapshot is open, and the snapshot keeps reading.
+    /// After the snapshot ends, the next checkpoint cuts the file.
+    #[test]
+    fn a_pinned_reader_blocks_the_truncation_until_it_ends() {
+        let vfs = SimVfs::new();
+        let mut w = loaded(&vfs, N);
+        delete_the_tail_keys(&mut w, N);
+        w.checkpoint().unwrap();
+        let kept = kept_keys(N);
+
+        let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(read_all(&mut r, s), kept);
+
+        // The purge frees the tail leaves after the snapshot, and nothing is flushed yet.
+        w.purge().unwrap();
+        let before_len = file_len(&vfs);
+        let before_pages = w.page_count();
+        w.checkpoint().unwrap();
+        assert_eq!(
+            file_len(&vfs),
+            before_len,
+            "the file changed while a reader held an old snapshot"
+        );
+        assert_eq!(w.page_count(), before_pages);
+        assert_eq!(read_all(&mut r, s), kept, "the pinned snapshot changed");
+
+        r.commit(s).unwrap();
+        w.checkpoint().unwrap();
+        assert!(
+            w.page_count() < before_pages,
+            "no page was reclaimed after the reader ended"
+        );
+        assert_eq!(file_len(&vfs), w.page_count() * PAGE as u64);
+        w.check().unwrap();
+        assert_eq!(w.entries().unwrap(), model_entries(&kept));
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(read_all(&mut r, s), kept);
+        r.commit(s).unwrap();
+    }
+
+    /// No checkpoint trims while a transaction is open in this process, because undoing that
+    /// transaction could need the pages the trim removes. The next checkpoint after it ends does.
+    #[test]
+    fn an_open_transaction_postpones_the_trim_to_the_next_checkpoint() {
+        let vfs = SimVfs::new();
+        let mut w = loaded(&vfs, N);
+        delete_the_tail_keys(&mut w, N);
+        w.purge().unwrap();
+        let pages = w.page_count();
+
+        let open = w.begin().unwrap();
+        w.checkpoint().unwrap();
+        assert_eq!(w.page_count(), pages, "a trim ran with a transaction open");
+        w.commit(open).unwrap();
+
+        w.checkpoint().unwrap();
+        assert!(w.page_count() < pages);
+        assert_eq!(file_len(&vfs), w.page_count() * PAGE as u64);
+        w.check().unwrap();
+        assert_eq!(w.entries().unwrap(), model_entries(&kept_keys(N)));
+    }
+
+    /// Undo pages are pages too. Live undo pages are in use, so the trim never removes them and
+    /// the chain still checks after a reopen.
+    #[test]
+    fn undo_pages_are_never_reclaimed() {
+        let vfs = SimVfs::new();
+        let mut w = loaded(&vfs, N);
+        for round in 1..=4u8 {
+            let t = w.begin().unwrap();
+            for i in 0..300 {
+                w.put(t, &key(i), &[b'0' + round; 80]).unwrap();
+            }
+            w.commit(t).unwrap();
+        }
+        w.checkpoint().unwrap();
+        assert_eq!(file_len(&vfs), w.page_count() * PAGE as u64);
+        w.check().unwrap();
+        drop(w);
+
+        let mut w = BTree::open(&vfs, PATH, CACHE).unwrap();
+        w.check().unwrap();
+        let entries = w.entries().unwrap();
+        assert_eq!(entries.len(), N as usize);
+        assert!(entries[..300].iter().all(|(_, v)| v == &vec![b'4'; 80]));
+    }
+
+    /// Keys for the crash sweep. Each run rebuilds the disk, so this stays small.
+    const CRASH_N: u32 = 300;
+
+    /// Runs one trimming checkpoint with a fault at every operation of it. After each, the
+    /// disk crashes with `mode(k)`. The reopened tree must check out, hold the committed keys,
+    /// and never be shorter than its header claims.
+    fn crash_at_every_operation_of_a_trimming_checkpoint(mode: impl Fn(u64) -> CrashMode) {
+        // A fresh disk with the tail freed and no checkpoint since.
+        let build = || {
+            let vfs = SimVfs::new();
+            let mut w = loaded(&vfs, CRASH_N);
+            delete_the_tail_keys(&mut w, CRASH_N);
+            w.purge().unwrap();
+            (vfs, w)
+        };
+        let kept = kept_keys(CRASH_N);
+
+        // Counting run: how many operations the trimming checkpoint takes.
+        let (vfs, mut w) = build();
+        let before_pages = w.page_count();
+        let start = vfs.mutating_ops();
+        w.checkpoint().unwrap();
+        let total = vfs.mutating_ops() - start;
+        assert!(
+            w.page_count() < before_pages,
+            "the counted checkpoint must trim"
+        );
+        assert!(total > 0);
+        drop(w);
+
+        for k in 0..total {
+            let (vfs, mut w) = build();
+            vfs.fail_after(k);
+            let attempt = w.checkpoint();
+            assert!(attempt.is_err(), "k={k}: an injected fault was swallowed");
+            drop(w);
+            vfs.crash(mode(k));
+            let context = format!("{:?} interrupted at k={k} of {total}", mode(k));
+            let mut w = BTree::open(&vfs, PATH, CACHE)
+                .unwrap_or_else(|e| panic!("{context}: reopen failed: {e:?}"));
+            w.check()
+                .unwrap_or_else(|e| panic!("{context}: check failed: {e:?}"));
+            assert_eq!(
+                w.entries().unwrap(),
+                model_entries(&kept),
+                "{context}: entries"
+            );
+            assert!(
+                file_len(&vfs) >= w.page_count() * PAGE as u64,
+                "{context}: the file is shorter than the header claims"
+            );
+        }
+    }
+
+    #[test]
+    fn crash_at_every_operation_of_a_trimming_checkpoint_recovers() {
+        crash_at_every_operation_of_a_trimming_checkpoint(|_| CrashMode::DropUnsynced);
+    }
+
+    #[test]
+    fn crash_during_a_trimming_checkpoint_recovers_after_random_survival() {
+        for seed in 0..3u64 {
+            crash_at_every_operation_of_a_trimming_checkpoint(move |k| {
+                CrashMode::KeepRandom(seed.wrapping_mul(0x9E37_79B9).wrapping_add(k))
+            });
+        }
+    }
+
+    #[test]
+    fn crash_during_a_trimming_checkpoint_recovers_after_torn_writes() {
+        for seed in 0..3u64 {
+            crash_at_every_operation_of_a_trimming_checkpoint(move |k| {
+                CrashMode::Torn(seed.wrapping_mul(0x9E37_79B9).wrapping_add(k))
+            });
+        }
+    }
+}
+
+/// Snapshot and read-committed transactions, modelled exactly. Both take key locks, so a write to a
+/// key another open transaction holds is refused. A snapshot transaction is also refused a write to
+/// a key that a commit changed after it began (first committer wins), and that refusal dooms it.
+/// Neither level records dependencies, so the serializability check never refuses either one, and
+/// the model expects no such refusal.
+///
+/// The model keeps its own bookkeeping: the committed map, a commit sequence number per key, and the
+/// sequence number at each transaction's begin. It does not read the version chains, so a bug in
+/// visibility or in the first-committer rule shows up as a mismatch.
+mod weak_levels_oracle {
+    use super::*;
+    use crate::Isolation;
+
+    const SLOTS: usize = 3;
+    type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    #[derive(Debug, Clone)]
+    enum WOp {
+        Begin(usize, Isolation),
+        Put(usize, Vec<u8>, Vec<u8>),
+        Delete(usize, Vec<u8>),
+        Get(usize, Vec<u8>),
+        Commit(usize),
+        Rollback(usize),
+        Purge,
+        Checkpoint,
+        Crash(Pick),
+        Reopen,
+        Check,
+    }
+
+    /// Short keys over a small alphabet, so transactions collide often.
+    fn wkey() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(prop::sample::select(vec![b'a', b'b', b'c']), 1..=2)
+    }
+
+    /// Every key `wkey` can produce.
+    fn wkeys() -> Vec<Vec<u8>> {
+        let mut keys = Vec::new();
+        let alphabet = *b"abc";
+        for a in alphabet {
+            keys.push(vec![a]);
+            for b in alphabet {
+                keys.push(vec![a, b]);
+            }
+        }
+        keys
+    }
+
+    fn wop() -> impl Strategy<Value = WOp> {
+        let s = 0..SLOTS;
+        let level = prop_oneof![Just(Isolation::Snapshot), Just(Isolation::ReadCommitted)];
+        prop_oneof![
+            3 => (s.clone(), level).prop_map(|(s, l)| WOp::Begin(s, l)),
+            3 => s.clone().prop_map(WOp::Commit),
+            2 => s.clone().prop_map(WOp::Rollback),
+            8 => (s.clone(), wkey(), value()).prop_map(|(s, k, v)| WOp::Put(s, k, v)),
+            3 => (s.clone(), wkey()).prop_map(|(s, k)| WOp::Delete(s, k)),
+            4 => (s, wkey()).prop_map(|(s, k)| WOp::Get(s, k)),
+            2 => Just(WOp::Purge),
+            1 => Just(WOp::Checkpoint),
+            2 => pick().prop_map(WOp::Crash),
+            1 => Just(WOp::Reopen),
+            1 => Just(WOp::Check),
+        ]
+    }
+
+    /// One open transaction. `touched` is every key it holds the lock on. `wrote` is the subset
+    /// whose current version it replaced, which its commit makes committed. `snapshot` is the
+    /// committed state when it began, used by a snapshot transaction for keys it has not touched.
+    #[derive(Debug, Default)]
+    struct WSlot {
+        id: Option<TxnId>,
+        level: Isolation,
+        begin_seq: u64,
+        snapshot: Map,
+        touched: BTreeSet<Vec<u8>>,
+        wrote: BTreeSet<Vec<u8>>,
+        doomed: bool,
+    }
+
+    /// What the transaction in `slot` must see for `key`: its own write if it has one, otherwise the
+    /// snapshot for a snapshot transaction, or the newest committed value for read committed.
+    fn view(slot: &WSlot, committed: &Map, live: &Map, key: &[u8]) -> Option<Vec<u8>> {
+        if slot.touched.contains(key) {
+            live.get(key).cloned()
+        } else if slot.level == Isolation::Snapshot {
+            slot.snapshot.get(key).cloned()
+        } else {
+            committed.get(key).cloned()
+        }
+    }
+
+    /// Whether a write to `key` by this transaction must be refused as first committer: it is a
+    /// snapshot transaction, it does not already hold the key, and a commit changed the key after
+    /// it began. Only meaningful for a write the lock check has let through.
+    fn first_committer_refuses(
+        slot: &WSlot,
+        changed_at: &BTreeMap<Vec<u8>, u64>,
+        key: &[u8],
+    ) -> bool {
+        slot.level == Isolation::Snapshot
+            && !slot.touched.contains(key)
+            && changed_at.get(key).is_some_and(|&seq| seq > slot.begin_seq)
+    }
+
+    /// Ends a transaction the tree has rolled back: its keys revert to their committed values.
+    fn end_slot(
+        slot: &mut WSlot,
+        committed: &Map,
+        live: &mut Map,
+        locks: &mut BTreeMap<Vec<u8>, usize>,
+    ) {
+        for k in std::mem::take(&mut slot.touched) {
+            match committed.get(&k) {
+                Some(v) => {
+                    live.insert(k.clone(), v.clone());
+                }
+                None => {
+                    live.remove(&k);
+                }
+            }
+            locks.remove(&k);
+        }
+        *slot = WSlot::default();
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+
+        /// Model. A snapshot transaction reads the committed state from when it began, and a
+        /// read-committed one reads the newest committed state at each read. Both see their own
+        /// writes. A write to a locked key is refused at both levels, and a snapshot write to a key
+        /// that changed after it began is refused and dooms it. Nothing else is refused, so every
+        /// other operation must succeed, and a doomed transaction fails until it ends.
+        #[test]
+        fn snapshot_and_read_committed_transactions_match_the_model(
+            ops in prop::collection::vec(wop(), 1..250),
+            cache in 2usize..=6,
+        ) {
+            let vfs = SimVfs::new();
+            let mut tree = Some(BTree::create(&vfs, PATH, PAGE, cache).unwrap());
+            let mut committed: Map = BTreeMap::new();
+            let mut live: Map = BTreeMap::new();
+            // The commit sequence that last changed each key's current version.
+            let mut changed_at: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+            let mut seq: u64 = 0;
+            let mut slots: Vec<WSlot> = (0..SLOTS).map(|_| WSlot::default()).collect();
+            let mut locks: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+
+            for op in ops {
+                match op {
+                    WOp::Begin(s, level) => {
+                        if slots[s].id.is_none() {
+                            slots[s].id = Some(tree.as_mut().unwrap().begin_with(level).unwrap());
+                            slots[s].level = level;
+                            slots[s].begin_seq = seq;
+                            slots[s].snapshot = committed.clone();
+                        }
+                    }
+                    WOp::Put(s, k, v) => {
+                        let Some(id) = slots[s].id else {
+                            prop_assert!(matches!(tree.as_mut().unwrap().put(DEAD, &k, &v), Err(Error::NoTransaction)));
+                            continue;
+                        };
+                        let doomed = slots[s].doomed;
+                        let blocked = locks.get(&k).is_some_and(|&o| o != s);
+                        let refused = !doomed && !blocked && first_committer_refuses(&slots[s], &changed_at, &k);
+                        match tree.as_mut().unwrap().put(id, &k, &v) {
+                            Err(Error::Conflict(_)) if doomed || blocked => {}
+                            Ok(()) if !doomed && !blocked && !refused => {
+                                live.insert(k.clone(), v);
+                                locks.insert(k.clone(), s);
+                                slots[s].touched.insert(k.clone());
+                                slots[s].wrote.insert(k);
+                            }
+                            // The lock is taken before the first committer check, and the check dooms.
+                            Err(Error::Conflict(_)) if refused => {
+                                locks.insert(k.clone(), s);
+                                slots[s].touched.insert(k);
+                                slots[s].doomed = true;
+                            }
+                            other => panic!("put: {other:?} (doomed {doomed}, blocked {blocked}, refused {refused})"),
+                        }
+                    }
+                    WOp::Delete(s, k) => {
+                        let Some(id) = slots[s].id else {
+                            prop_assert!(matches!(tree.as_mut().unwrap().delete(DEAD, &k), Err(Error::NoTransaction)));
+                            continue;
+                        };
+                        let doomed = slots[s].doomed;
+                        let blocked = locks.get(&k).is_some_and(|&o| o != s);
+                        let refused = !doomed && !blocked && first_committer_refuses(&slots[s], &changed_at, &k);
+                        match tree.as_mut().unwrap().delete(id, &k) {
+                            Err(Error::Conflict(_)) if doomed || blocked => {}
+                            Ok(present) if !doomed && !blocked && !refused => {
+                                let expected = view(&slots[s], &committed, &live, &k).is_some();
+                                prop_assert_eq!(present, expected);
+                                if present {
+                                    live.remove(&k);
+                                    slots[s].wrote.insert(k.clone());
+                                }
+                                locks.insert(k.clone(), s);
+                                slots[s].touched.insert(k);
+                            }
+                            Err(Error::Conflict(_)) if refused => {
+                                locks.insert(k.clone(), s);
+                                slots[s].touched.insert(k);
+                                slots[s].doomed = true;
+                            }
+                            other => panic!("delete: {other:?} (doomed {doomed}, blocked {blocked}, refused {refused})"),
+                        }
+                    }
+                    WOp::Get(s, k) => {
+                        let Some(id) = slots[s].id else {
+                            prop_assert!(matches!(tree.as_mut().unwrap().get(DEAD, &k), Err(Error::NoTransaction)));
+                            continue;
+                        };
+                        let doomed = slots[s].doomed;
+                        match (doomed, tree.as_mut().unwrap().get(id, &k)) {
+                            (true, Err(Error::Conflict(_))) => {}
+                            (false, Ok(got)) => {
+                                prop_assert_eq!(got, view(&slots[s], &committed, &live, &k));
+                            }
+                            (doomed, other) => panic!("get: {other:?} (doomed {doomed})"),
+                        }
+                    }
+                    WOp::Commit(s) => {
+                        let Some(id) = slots[s].id else {
+                            prop_assert!(matches!(tree.as_mut().unwrap().commit(DEAD), Err(Error::NoTransaction)));
+                            continue;
+                        };
+                        let doomed = slots[s].doomed;
+                        match tree.as_mut().unwrap().commit(id) {
+                            Ok(()) if !doomed => {
+                                seq += 1;
+                                for k in std::mem::take(&mut slots[s].wrote) {
+                                    changed_at.insert(k, seq);
+                                }
+                                for k in std::mem::take(&mut slots[s].touched) {
+                                    match live.get(&k) {
+                                        Some(v) => {
+                                            committed.insert(k.clone(), v.clone());
+                                        }
+                                        None => {
+                                            committed.remove(&k);
+                                        }
+                                    }
+                                    locks.remove(&k);
+                                }
+                                slots[s] = WSlot::default();
+                            }
+                            // A doomed transaction cannot commit, and the tree rolls it back.
+                            Err(Error::Conflict(_)) if doomed => {
+                                end_slot(&mut slots[s], &committed, &mut live, &mut locks);
+                            }
+                            other => panic!("commit: {other:?} (doomed {doomed})"),
+                        }
+                    }
+                    WOp::Rollback(s) => {
+                        let Some(id) = slots[s].id else {
+                            prop_assert!(matches!(tree.as_mut().unwrap().rollback(DEAD), Err(Error::NoTransaction)));
+                            continue;
+                        };
+                        tree.as_mut().unwrap().rollback(id).unwrap();
+                        end_slot(&mut slots[s], &committed, &mut live, &mut locks);
+                    }
+                    WOp::Checkpoint => {
+                        tree.as_mut().unwrap().checkpoint().unwrap();
+                    }
+                    WOp::Purge => {
+                        // Purge must not change what any open transaction sees, for every key.
+                        let t = tree.as_mut().unwrap();
+                        t.purge().unwrap();
+                        t.check().unwrap();
+                        prop_assert_eq!(t.entries().unwrap(), model_entries(&live));
+                        for slot in slots.iter().filter(|slot| slot.id.is_some() && !slot.doomed) {
+                            let id = slot.id.unwrap();
+                            for key in wkeys() {
+                                let got = t.get(id, &key).unwrap();
+                                prop_assert_eq!(got, view(slot, &committed, &live, &key));
+                            }
+                        }
+                    }
+                    WOp::Crash(p) => {
+                        tree.take();
+                        vfs.crash(p.mode());
+                        tree = Some(BTree::open(&vfs, PATH, cache).unwrap());
+                        live = committed.clone();
+                        slots = (0..SLOTS).map(|_| WSlot::default()).collect();
+                        locks.clear();
+                        let t = tree.as_mut().unwrap();
+                        t.check().unwrap();
+                        prop_assert_eq!(t.entries().unwrap(), model_entries(&committed));
+                    }
+                    WOp::Reopen => {
+                        // A clean close with transactions open: recovery must roll them back.
+                        tree.take();
+                        tree = Some(BTree::open(&vfs, PATH, cache).unwrap());
+                        live = committed.clone();
+                        slots = (0..SLOTS).map(|_| WSlot::default()).collect();
+                        locks.clear();
+                        let t = tree.as_mut().unwrap();
+                        t.check().unwrap();
+                        prop_assert_eq!(t.entries().unwrap(), model_entries(&committed));
+                    }
+                    WOp::Check => {
+                        let t = tree.as_mut().unwrap();
+                        t.check().unwrap();
+                        prop_assert_eq!(t.entries().unwrap(), model_entries(&live));
+                    }
+                }
+            }
+            let t = tree.as_mut().unwrap();
+            t.check().unwrap();
+            prop_assert_eq!(t.entries().unwrap(), model_entries(&live));
+        }
     }
 }

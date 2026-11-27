@@ -33,7 +33,7 @@ use crate::coord::Coord;
 use crate::engine::{Engine, FROZEN, Limits, undo_page_of};
 use crate::node::{Node, split_internal, split_leaf};
 use crate::pager::{PageId, check_page_size, corrupt};
-use crate::ssi::Ssi;
+use crate::ssi::{Doom, Ssi};
 use crate::tuple::{self, TupleHeader};
 use crate::wal::{Lsn, Record, TxnId};
 
@@ -125,7 +125,7 @@ pub enum Isolation {
     /// dependencies are recorded and no pivot is refused, so write skew is allowed. A write still
     /// fails with [`Error::Conflict`] if the key changed after the transaction began (first
     /// committer wins), so lost updates are prevented. That failure dooms the transaction: it
-    /// cannot commit, and its later calls fail with a serialization error.
+    /// cannot commit, and its later calls fail with a `Conflict` that names the key change.
     Snapshot,
     /// Read committed. Each read sees the newest committed version of the key at the moment of
     /// the read, plus the transaction's own writes. There is no snapshot, no dependency tracking
@@ -214,6 +214,16 @@ fn serialization_failure(txn: TxnId) -> Error {
     Error::Conflict(format!(
         "serialization failure: transaction {txn} would close a dependency cycle"
     ))
+}
+
+/// The error for a transaction that an earlier refusal doomed, named by the reason it was doomed.
+fn doom_failure(txn: TxnId, reason: Doom) -> Error {
+    match reason {
+        Doom::FirstCommitter => Error::Conflict(format!(
+            "transaction {txn}: a key it wrote changed after it began, so it cannot continue; roll it back"
+        )),
+        Doom::Pivot => serialization_failure(txn),
+    }
 }
 
 /// Commit-status entries above which a checkpoint purges first, so the checkpoint record
@@ -482,7 +492,12 @@ impl<V: Vfs> BTree<V> {
         // only a serializable transaction can be a pivot: non-serializable ones never gain an
         // outgoing dependency (see `ssi`).
         let serializable = self.isolation_of(txn) == Isolation::Serializable;
-        if self.ssi.is_doomed(txn) || (serializable && self.ssi.is_pivot(txn)) {
+        if let Some(reason) = self.ssi.doom_reason(txn) {
+            self.started.remove(&txn);
+            self.rollback_writer(txn)?;
+            return Err(doom_failure(txn, reason));
+        }
+        if serializable && self.ssi.is_pivot(txn) {
             self.started.remove(&txn);
             self.rollback_writer(txn)?;
             return Err(serialization_failure(txn));
@@ -745,15 +760,34 @@ impl<V: Vfs> BTree<V> {
     /// Bytes held by undo pages: superseded versions kept for readers and for rollback. Read
     /// from the header, so it costs no I/O beyond the header page. Purge frees pages it no
     /// longer needs, except the tail page, and freed pages are not returned to the OS.
-    pub fn undo_bytes(&self) -> Result<u64> {
-        self.writable()?;
+    ///
+    /// On a read-only handle the header is the one of the newest open snapshot. With no snapshot
+    /// open, a snapshot is taken for the purpose and ended at once, so this fails with
+    /// [`Error::Conflict`] while a write transaction is open, as [`BTree::begin_snapshot`] does.
+    pub fn undo_bytes(&mut self) -> Result<u64> {
+        let page = self.page_size() as u64;
+        let pages = if self.is_read_only() {
+            self.reader_undo_pages()?
+        } else {
+            self.eng.header().undo_pages
+        };
+        Ok(pages.saturating_mul(page))
+    }
+
+    /// Undo pages as a read-only handle sees them. See [`BTree::undo_bytes`].
+    fn reader_undo_pages(&mut self) -> Result<u64> {
+        if let Some(header) = self.eng.newest_snapshot_header() {
+            return Ok(header.undo_pages);
+        }
+        let txn = self.begin_reader_snapshot()?;
         let pages = self.eng.header().undo_pages;
-        Ok(pages.saturating_mul(self.page_size() as u64))
+        self.end_reader_snapshot(txn, false)?;
+        Ok(pages)
     }
 
     /// Whether undo is above the alert threshold stored in the file. Nothing is blocked or
-    /// logged when it is: the caller decides what to do.
-    pub fn undo_over_alert(&self) -> Result<bool> {
+    /// logged when it is: the caller decides what to do. Read-only handles have no alert.
+    pub fn undo_over_alert(&mut self) -> Result<bool> {
         Ok(self.undo_bytes()? > self.eng.header().undo_alert_bytes)
     }
 
@@ -804,6 +838,12 @@ impl<V: Vfs> BTree<V> {
     #[cfg(test)]
     pub(crate) fn log_base(&self) -> u64 {
         self.eng.log_base()
+    }
+
+    /// Pages in the file, as the header records them. Tests compare it with the file's length.
+    #[cfg(test)]
+    pub(crate) fn page_count(&self) -> u64 {
+        self.eng.header().page_count
     }
 
     /// Page size in bytes, as recorded at creation.
@@ -887,7 +927,7 @@ impl<V: Vfs> BTree<V> {
         let (value, skipped) = self.read_at(reader, key, Isolation::Serializable)?;
         let pivots = self.ssi.overwritten(reader, &skipped);
         if self.ssi.resolve(reader, &pivots) {
-            self.ssi.doom(reader);
+            self.ssi.doom(reader, Doom::Pivot);
             return Err(serialization_failure(reader));
         }
         Ok(value)
@@ -940,10 +980,9 @@ impl<V: Vfs> BTree<V> {
     /// Fails if the transaction was doomed. It must roll back. Doom comes from the serializability
     /// check, and from the first-committer check at the snapshot level.
     fn check_not_doomed(&self, txn: TxnId) -> Result<()> {
-        if self.ssi.is_doomed(txn) {
-            Err(serialization_failure(txn))
-        } else {
-            Ok(())
+        match self.ssi.doom_reason(txn) {
+            Some(reason) => Err(doom_failure(txn, reason)),
+            None => Ok(()),
         }
     }
 
@@ -959,9 +998,9 @@ impl<V: Vfs> BTree<V> {
         };
         let (header, _) = tuple::decode(&stored)?;
         if header.writer != txn && !self.eng.visible_to(txn, header.writer) {
-            self.ssi.doom(txn);
+            self.ssi.doom(txn, Doom::FirstCommitter);
             return Err(Error::Conflict(format!(
-                "transaction {txn}: the key was written after it began"
+                "transaction {txn}: the key changed after it began"
             )));
         }
         Ok(())
@@ -975,7 +1014,7 @@ impl<V: Vfs> BTree<V> {
         }
         let pivots = self.ssi.wrote(txn, key);
         if self.ssi.resolve(txn, &pivots) {
-            self.ssi.doom(txn);
+            self.ssi.doom(txn, Doom::Pivot);
             return Err(serialization_failure(txn));
         }
         Ok(())
@@ -1219,7 +1258,15 @@ impl<V: Vfs> BTree<V> {
             }
         }
         let pages = self.eng.undo_pages()?;
-        if let Some((&tail, older)) = pages.split_first() {
+        if !pages.is_empty() && pages.iter().all(|page| !reachable_pages.contains(page)) {
+            // Nothing in the chain is reachable, the tail included. Free the whole chain, so no
+            // undo page is left at the end of the file. The next append starts a new page.
+            for page in pages {
+                self.eng.free(txn, page)?;
+                stats.undo_pages_freed += 1;
+            }
+            self.eng.clear_undo_chain(txn)?;
+        } else if let Some((&tail, older)) = pages.split_first() {
             let mut kept = vec![tail];
             let mut freed = Vec::new();
             for &page in older {

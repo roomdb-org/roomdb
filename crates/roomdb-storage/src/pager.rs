@@ -184,6 +184,24 @@ impl<F: VfsFile> Pager<F> {
         Ok(())
     }
 
+    /// Cuts the data file to `pages` pages and drops the cached pages past the cut. A page past
+    /// the cut must be clean: its last change is in the data file already. The caller makes the
+    /// change that removes these pages durable in the log before it calls this.
+    pub(crate) fn truncate(&mut self, pages: u64) -> Result<()> {
+        let gone: Vec<PageId> = self.cache.range(pages..).map(|(&id, _)| id).collect();
+        for id in gone {
+            if self.cache[&id].dirty {
+                return Err(corrupt(format!(
+                    "page {id} is dirty past the new end of the file"
+                )));
+            }
+            self.cache.remove(&id);
+        }
+        self.file.set_len(pages * self.page_size as u64)?;
+        self.file.sync()?;
+        Ok(())
+    }
+
     /// Drops clean pages until the cache fits. Dirty pages stay: they reach the data
     /// file only at a checkpoint, so the data file always holds one checkpoint's state,
     /// which readers rely on (no-steal).

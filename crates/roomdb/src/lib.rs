@@ -284,6 +284,13 @@ impl<V: Vfs> ReadOnly<V> {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.snapshot()?.get(key)
     }
+
+    /// Bytes held by undo pages, as the snapshot this handle reads sees them: the newest open
+    /// snapshot's, or a snapshot taken for the purpose when none is open. Fails with
+    /// [`Error::Conflict`] while a write transaction is open, as [`ReadOnly::snapshot`] does.
+    pub fn undo_bytes(&self) -> Result<u64> {
+        lock(&self.tree).undo_bytes()
+    }
 }
 
 /// An open read-write transaction. Commit it to make its changes durable;
@@ -442,6 +449,44 @@ mod tests {
         assert_eq!(ro.get(b"k").unwrap(), Some(b"1".to_vec()));
     }
 
+    /// A read-only handle reports the undo of the snapshot it reads. That matches the writer's
+    /// undo at the same point, and a snapshot taken earlier keeps its own, smaller figure.
+    #[test]
+    fn read_only_undo_bytes_match_the_writer_at_the_same_point() {
+        let vfs = SimVfs::new();
+        let db = Database::create(&vfs, "db", small()).unwrap();
+        db.put(b"hot", &[0u8; 900]).unwrap();
+        // Each update keeps its predecessor in undo, so undo grows with every commit.
+        for round in 1..=8u8 {
+            db.put(b"hot", &[round; 900]).unwrap();
+        }
+        let at_first = db.undo_bytes().unwrap();
+        assert!(at_first > 0, "updates should leave undo behind");
+        db.checkpoint().unwrap();
+
+        let ro = Database::open_read_only(&vfs, "db", small()).unwrap();
+        // No snapshot is open, so the handle takes one for the figure and ends it.
+        assert_eq!(ro.undo_bytes().unwrap(), at_first);
+
+        let snapshot = ro.snapshot().unwrap();
+        for round in 9..=20u8 {
+            db.put(b"hot", &[round; 900]).unwrap();
+        }
+        let at_second = db.undo_bytes().unwrap();
+        assert!(at_second > at_first);
+        // The open snapshot reports the undo it was taken with, not the writer's current undo.
+        assert_eq!(ro.undo_bytes().unwrap(), at_first);
+        snapshot.end().unwrap();
+        assert_eq!(ro.undo_bytes().unwrap(), at_second);
+
+        // A write transaction open anywhere refuses a new snapshot, so the figure is refused too.
+        let tx = db.begin().unwrap();
+        tx.put(b"other", b"x").unwrap();
+        assert!(matches!(ro.undo_bytes(), Err(Error::Conflict(_))));
+        tx.rollback().unwrap();
+        assert_eq!(ro.undo_bytes().unwrap(), db.undo_bytes().unwrap());
+    }
+
     #[test]
     fn read_only_open_needs_an_existing_database() {
         let vfs = SimVfs::new();
@@ -591,8 +636,8 @@ mod tests {
         assert!(db.undo_bytes().unwrap() > 4096);
         assert!(db.undo_over_alert().unwrap());
         db.purge().unwrap();
-        // Purge keeps the tail page, so one page of undo remains.
-        assert_eq!(db.undo_bytes().unwrap(), 4096);
+        // Nothing in the chain is reachable any more, so purge frees it all.
+        assert_eq!(db.undo_bytes().unwrap(), 0);
         assert!(!db.undo_over_alert().unwrap());
     }
 
