@@ -9,6 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use roomdb_common::{Clock, LockMode, SharedRegion, Vfs, VfsFile};
@@ -97,12 +98,87 @@ impl VfsFile for OsFile {
         flock(&self.file, libc::LOCK_UN)
     }
 
-    fn map_shared(&mut self, _len: usize) -> io::Result<Box<dyn SharedRegion>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "shared mappings arrive in M2",
-        ))
+    fn map_shared(&mut self, len: usize) -> io::Result<Box<dyn SharedRegion>> {
+        if len == 0 || !len.is_multiple_of(8) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared region length must be a non-zero multiple of 8",
+            ));
+        }
+        if self.file.metadata()?.len() < len as u64 {
+            self.file.set_len(len as u64)?;
+        }
+        Ok(Box::new(map_file(&self.file, len)?))
     }
+}
+
+/// A `MAP_SHARED` mapping of a file's first bytes. Every process that maps the file
+/// sees the same words, and the words are only read and written as atomics.
+#[derive(Debug)]
+pub struct OsRegion {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the mapping is shared memory that is only accessed through `AtomicU64`,
+// so sending or sharing the handle cannot create a data race within this process.
+#[allow(unsafe_code)]
+unsafe impl Send for OsRegion {}
+
+// SAFETY: see `Send` above; all access goes through atomics.
+#[allow(unsafe_code)]
+unsafe impl Sync for OsRegion {}
+
+impl SharedRegion for OsRegion {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[allow(unsafe_code)]
+    fn atomic_u64(&self, offset: usize) -> &AtomicU64 {
+        assert!(
+            offset.is_multiple_of(8) && offset < self.len,
+            "offset {offset} is misaligned or out of range"
+        );
+        // SAFETY: the offset is in range and 8-aligned, and `mmap` returns page-aligned
+        // memory, so the cast is aligned. The mapping lives as long as `self`.
+        unsafe { &*(self.ptr.add(offset).cast::<AtomicU64>()) }
+    }
+}
+
+impl Drop for OsRegion {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: `ptr` and `len` came from one successful `mmap`, unmapped only here.
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len);
+        }
+    }
+}
+
+/// Maps the first `len` bytes of `file` shared with other processes.
+#[allow(unsafe_code)]
+fn map_file(file: &File, len: usize) -> io::Result<OsRegion> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor belongs to `file`, which outlives the call; a null hint
+    // lets the kernel pick the address; the result is checked against MAP_FAILED.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(OsRegion {
+        ptr: ptr.cast(),
+        len,
+    })
 }
 
 /// Applies a whole-file `flock`. Locks follow the open file description, so two

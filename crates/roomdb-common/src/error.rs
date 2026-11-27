@@ -49,6 +49,10 @@ pub enum Error {
     #[error("database is locked by another writer")]
     Locked,
 
+    /// Every process slot of this database is in use, so no more processes can open it.
+    #[error("too many processes have this database open")]
+    TooManyProcesses,
+
     /// Another open transaction holds a lock this operation needs. Retry after it ends.
     #[error("conflict: {0}")]
     Conflict(String),

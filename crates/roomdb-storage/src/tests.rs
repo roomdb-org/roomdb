@@ -462,6 +462,25 @@ mod os_backend {
     use crate::os::OsVfs;
 
     #[test]
+    fn coordination_is_shared_between_open_handles() {
+        use crate::coord::Coord;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.room");
+        let p = path.to_str().unwrap();
+        let vfs = OsVfs;
+        // Two attachments in one process are two open files, so they are two processes
+        // as far as flock and the shared mapping are concerned.
+        let mut writer = Coord::attach(&vfs, p).unwrap();
+        let reader = Coord::attach(&vfs, p).unwrap();
+        writer.set_stable(100);
+        reader.publish_snapshot(100);
+        writer.set_stable(200);
+        assert_eq!(writer.horizon().unwrap(), 100);
+        reader.clear_snapshot();
+        assert_eq!(writer.horizon().unwrap(), 200);
+    }
+
+    #[test]
     fn round_trips_through_the_real_file_system() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db.room");

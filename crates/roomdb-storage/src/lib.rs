@@ -10,6 +10,7 @@ pub mod btree;
 pub mod keyenc;
 pub mod os;
 
+mod coord;
 mod ctl;
 mod engine;
 mod node;

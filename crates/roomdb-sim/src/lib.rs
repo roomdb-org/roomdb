@@ -91,6 +91,8 @@ struct DiskState {
     created_unsynced: BTreeSet<String>,
     /// Files removed since the last `sync_dir`. A crash restores them.
     removed_unsynced: BTreeMap<String, FileState>,
+    /// Shared memory by file name. Every handle to the file maps the same words.
+    shm: BTreeMap<String, Arc<Vec<AtomicU64>>>,
 }
 
 /// In-memory disk. Cloning shares the same disk.
@@ -114,8 +116,10 @@ impl SimVfs {
     /// Simulates a power loss. Open handles are invalid afterwards; reopen by name.
     pub fn crash(&self, mode: CrashMode) {
         let mut disk = self.lock();
-        // Every process dies in a crash, so every lock is gone.
+        // Every process dies in a crash, so every lock is gone. Shared memory is not
+        // durable: after a crash it reads back as zeros, so the next mapping starts fresh.
         disk.locks.clear();
+        disk.shm.clear();
         let created = std::mem::take(&mut disk.created_unsynced);
         for name in created {
             disk.files.remove(&name);
@@ -324,11 +328,53 @@ impl VfsFile for SimFile {
         Ok(())
     }
 
-    fn map_shared(&mut self, _len: usize) -> io::Result<Box<dyn SharedRegion>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "shared mappings arrive in M2",
-        ))
+    fn map_shared(&mut self, len: usize) -> io::Result<Box<dyn SharedRegion>> {
+        if len == 0 || !len.is_multiple_of(8) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared region length must be a non-zero multiple of 8",
+            ));
+        }
+        let mut disk = self
+            .disk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !disk.files.contains_key(&self.name) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "file was removed"));
+        }
+        let words = disk
+            .shm
+            .entry(self.name.clone())
+            .or_insert_with(|| Arc::new((0..len / 8).map(|_| AtomicU64::new(0)).collect()));
+        if words.len() * 8 != len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared region is already mapped with another length",
+            ));
+        }
+        Ok(Box::new(SimRegion {
+            words: Arc::clone(words),
+        }))
+    }
+}
+
+/// Shared memory on a [`SimVfs`]. Clones of the region see the same words.
+#[derive(Debug)]
+pub struct SimRegion {
+    words: Arc<Vec<AtomicU64>>,
+}
+
+impl SharedRegion for SimRegion {
+    fn len(&self) -> usize {
+        self.words.len() * 8
+    }
+
+    fn atomic_u64(&self, offset: usize) -> &AtomicU64 {
+        assert!(
+            offset.is_multiple_of(8) && offset < self.len(),
+            "offset {offset} is misaligned or out of range"
+        );
+        &self.words[offset / 8]
     }
 }
 

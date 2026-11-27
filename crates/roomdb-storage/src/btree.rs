@@ -25,6 +25,7 @@ use std::io;
 
 use roomdb_common::{Error, LockMode, Result, Vfs, VfsFile};
 
+use crate::coord::Coord;
 use crate::engine::{Engine, FROZEN, undo_page_of};
 use crate::node::{Node, split_internal, split_leaf};
 use crate::pager::{PageId, check_page_size, corrupt};
@@ -43,6 +44,8 @@ pub struct BTree<V: Vfs> {
     held: BTreeMap<TxnId, Vec<Vec<u8>>>,
     /// Snapshot transactions. They read without locks and cannot write.
     read_only: BTreeSet<TxnId>,
+    /// This process's attachment to the coordination file shared by all processes.
+    coord: Coord<V>,
 }
 
 impl<V: Vfs> fmt::Debug for BTree<V> {
@@ -106,13 +109,17 @@ impl<V: Vfs> BTree<V> {
         let data = vfs.create(&data)?;
         let wal = vfs.create(&wal)?;
         let ctl = vfs.create(&ctl)?;
+        let coord = Coord::attach(vfs, path)?;
         vfs.sync_dir(parent_dir(path))?;
+        let eng = Engine::create(data, wal, ctl, size, cache_pages)?;
+        coord.set_stable(eng.log_end());
         Ok(Self {
-            eng: Engine::create(data, wal, ctl, size, cache_pages)?,
+            eng,
             _lease: lease,
             locks: BTreeMap::new(),
             held: BTreeMap::new(),
             read_only: BTreeSet::new(),
+            coord,
         })
     }
 
@@ -126,12 +133,14 @@ impl<V: Vfs> BTree<V> {
         let data = vfs.open(&data)?;
         let wal = vfs.open(&wal)?;
         let ctl = vfs.open(&ctl)?;
+        let coord = Coord::attach(vfs, path)?;
         let mut tree = Self {
             eng: Engine::open(data, wal, ctl, cache_pages)?,
             _lease: lease,
             locks: BTreeMap::new(),
             held: BTreeMap::new(),
             read_only: BTreeSet::new(),
+            coord,
         };
         let mut losers = tree.eng.open_txns();
         losers.sort_by_key(|&(_, last)| std::cmp::Reverse(last));
@@ -139,6 +148,7 @@ impl<V: Vfs> BTree<V> {
             tree.rollback(txn)?;
         }
         tree.eng.checkpoint()?;
+        tree.coord.set_stable(tree.eng.log_end());
         Ok(tree)
     }
 
@@ -158,6 +168,7 @@ impl<V: Vfs> BTree<V> {
     pub fn begin_snapshot(&mut self) -> Result<TxnId> {
         let txn = self.eng.begin()?;
         self.read_only.insert(txn);
+        self.publish_snapshots();
         Ok(txn)
     }
 
@@ -166,6 +177,7 @@ impl<V: Vfs> BTree<V> {
         self.eng.commit(txn)?;
         self.read_only.remove(&txn);
         self.release(txn);
+        self.end_operation();
         Ok(())
     }
 
@@ -177,7 +189,24 @@ impl<V: Vfs> BTree<V> {
         self.eng.reload_header()?;
         self.read_only.remove(&txn);
         self.release(txn);
+        self.end_operation();
         Ok(())
+    }
+
+    /// Called when a transaction ends: the log is at an operation boundary, so readers
+    /// may take their snapshot here, and the oldest live snapshot is republished.
+    fn end_operation(&self) {
+        self.coord.set_stable(self.eng.log_end());
+        self.publish_snapshots();
+    }
+
+    /// Publishes this process's oldest live snapshot to the coordination file, or
+    /// clears its slot when none is open.
+    fn publish_snapshots(&self) {
+        match self.read_only.iter().next() {
+            Some(&oldest) => self.coord.publish_snapshot(oldest),
+            None => self.coord.clear_snapshot(),
+        }
     }
 
     /// Writes a checkpoint, which bounds how much log recovery must replay.
@@ -351,19 +380,17 @@ impl<V: Vfs> BTree<V> {
 
     /// Reclaims versions that no snapshot can read, and frees undo pages left empty.
     ///
-    /// The horizon is the oldest open snapshot, or the log end if none is open. A
-    /// version can go once a newer one committed before the horizon: every snapshot
-    /// taken at or after the horizon sees that newer one or something newer. Keys
-    /// locked by an open transaction keep their chains, so it can still roll back.
+    /// The horizon comes from the coordination file: the oldest snapshot of any live
+    /// process, capped at the stable LSN. A version can go once a newer one committed
+    /// before the horizon: every snapshot taken at or after the horizon sees that newer
+    /// one or something newer. Keys locked by an open transaction keep their chains, so
+    /// it can still roll back.
     ///
     /// Purge runs as one transaction with nothing interleaved, so a crash mid-purge
     /// undoes it cleanly.
     pub fn purge(&mut self) -> Result<PurgeStats> {
         let readers: Vec<TxnId> = self.read_only.iter().copied().collect();
-        let horizon = readers
-            .first()
-            .copied()
-            .unwrap_or_else(|| self.eng.log_end());
+        let horizon = self.coord.horizon()?;
         let mut stats = PurgeStats::default();
         let txn = self.eng.begin()?;
 
