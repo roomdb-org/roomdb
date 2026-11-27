@@ -38,4 +38,11 @@ pub enum EvalError {
         /// The column position.
         column: usize,
     },
+    /// A CAST has no value of the target type for its input: text that is not a number of that
+    /// type, or a REAL outside the range of INTEGER.
+    #[error("{message}")]
+    InvalidCast {
+        /// What failed, naming the value and the target type.
+        message: String,
+    },
 }

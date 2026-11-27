@@ -73,6 +73,18 @@ pub enum Error {
         /// The index name.
         name: String,
     },
+    /// The binder: an `OFFSET` count is not a usable row count.
+    #[error("invalid OFFSET: {message}")]
+    InvalidOffset {
+        /// What is wrong with the count.
+        message: String,
+    },
+    /// The binder: a grouped SELECT uses a column outside an aggregate that is not a GROUP BY key.
+    #[error("column `{column}` must appear in GROUP BY or be used in an aggregate function")]
+    NotGrouped {
+        /// The column, qualified by its relation.
+        column: String,
+    },
     /// The binder: an expression or value has a type the context does not accept.
     #[error("type mismatch in {context}: expected {expected}, found {found}")]
     TypeMismatch {

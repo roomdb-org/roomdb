@@ -25,7 +25,7 @@ These come from the design doc. Where the code does not yet match, [Status](#sta
   undo log that is logged in the WAL.
 - **Undo retention.** The default maximum transaction age is 10 minutes, and older transactions
   abort. Undo growing past 1 GiB should raise an alert. Both limits are configurable.
-- **SQL.** Parsing uses sqlparser-rs v0.64.0, pinned, with a custom RoomDB dialect, lowered into RoomDB's own AST. Constructs outside the v1 subset are refused by name. Unquoted identifiers fold to lowercase; quoted identifiers keep their case. `1abc` (an unquoted name starting with a digit), `0x1F`, `0o17` and `0b101` (non-decimal integers), and `ORDER BY ALL` are refused. HAVING, DISTINCT, OFFSET, IN, BETWEEN, CASE and CAST are refused until the executor lands, and then supported in M4 phase 3. LIKE and string aliases stay refused.
+- **SQL.** Parsing uses sqlparser-rs v0.64.0, pinned, with a custom RoomDB dialect, lowered into RoomDB's own AST. Constructs outside the v1 subset are refused by name. Unquoted identifiers fold to lowercase; quoted identifiers keep their case. `1abc` (an unquoted name starting with a digit), `0x1F`, `0o17` and `0b101` (non-decimal integers), and `ORDER BY ALL` are refused. HAVING, DISTINCT, OFFSET, IN, BETWEEN, CASE, CAST and aggregates are supported by the executor, in M4 phase 3. LIKE and string aliases stay refused.
 - **Write conflicts.** A write to a key another open transaction holds fails at once with `Error::Conflict`. Writes never wait, so there is no deadlock detection in v1. Callers retry. The SQL layer reports this as a retryable error.
 - **Range reads.** Range iteration is built in M4 phase 2, with the SQL executor. It is not an M1 item.
 - **Cross-process cache coherence.** Readers in other processes use a WAL-based snapshot path.
@@ -176,10 +176,12 @@ the encoded primary key, with an empty value. A unique insert point-reads the ke
   the file is returned, and a live page above a free page blocks the rest.
 - A reader's snapshot has no cross-process write-skew protection beyond the safe-snapshot gate.
 - SQL execution is partly built (M4 phase 3). The parser, binder, stored catalog, row layer,
-  unique indexes, range cursor and single-table executor are built, in `roomdb-sql`. Not built:
-  joins, aggregates, `GROUP BY`, `HAVING`, `DISTINCT`, `OFFSET`, `IN`, `BETWEEN`, `CASE`, `CAST`,
-  foreign keys and `CHECK`, planning and index selection, savepoints, and the sqllogictest gate.
-  The executor scans each table fully and reads it into memory. A bound statement is valid only
+  unique indexes, range cursor and single-table executor are built, in `roomdb-sql`. The
+  single-table SELECT supports `DISTINCT`, `OFFSET`, `IN`, `BETWEEN`, `CASE`, `CAST`, aggregates
+  (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, with `DISTINCT` inside the call), `GROUP BY` and `HAVING`.
+  Not built: joins, foreign keys and `CHECK`, planning and index selection, savepoints, and the
+  sqllogictest gate. The executor scans each table fully and reads it into memory, and it groups
+  and sorts in memory. A grouped query outputs its groups in key order unless ORDER BY is given. A bound statement is valid only
   for the catalog it was bound against. A failed statement is rolled back to its start, so the
   transaction stays usable. The caller rolls back only to abandon a transaction, or after a doomed
   conflict. Uniqueness and primary keys are checked at statement end: UPDATE deletes the matched

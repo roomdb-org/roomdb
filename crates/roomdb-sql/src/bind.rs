@@ -21,7 +21,9 @@ pub(crate) fn bind(statement: &Statement, catalog: &dyn Catalog) -> Result<Bound
         Statement::Insert(insert) => BoundStatement::Insert(bind_insert(insert, catalog)?),
         Statement::Update(update) => BoundStatement::Update(bind_update(update, catalog)?),
         Statement::Delete(delete) => BoundStatement::Delete(bind_delete(delete, catalog)?),
-        Statement::Select(select) => BoundStatement::Select(bind_select(select, catalog)?),
+        Statement::Select(select) => {
+            BoundStatement::Select(Box::new(bind_select(select, catalog)?))
+        }
         Statement::Begin { .. }
         | Statement::Commit
         | Statement::Rollback { .. }

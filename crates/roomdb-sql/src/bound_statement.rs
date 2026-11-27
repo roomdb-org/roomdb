@@ -25,8 +25,8 @@ pub enum BoundStatement {
     Update(BoundUpdate),
     /// `DELETE`.
     Delete(BoundDelete),
-    /// `SELECT`.
-    Select(BoundSelect),
+    /// `SELECT`. Boxed, because a bound SELECT is much larger than the other statements.
+    Select(Box<BoundSelect>),
     /// `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT` or `SET TRANSACTION`. These
     /// name nothing in the catalog, so the parsed statement is carried unchanged.
     Control(Statement),

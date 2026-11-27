@@ -85,9 +85,7 @@ fn refuses_other_statements_and_names_them() {
 #[test]
 fn refuses_query_clauses_outside_the_subset() {
     let cases = [
-        ("SELECT DISTINCT a FROM t", "SELECT DISTINCT"),
-        ("SELECT a FROM t GROUP BY a HAVING COUNT(*) > 1", "HAVING"),
-        ("SELECT a FROM t LIMIT 1 OFFSET 2", "OFFSET"),
+        ("SELECT DISTINCT ON (a) a FROM t", "SELECT DISTINCT ON"),
         ("SELECT 1 UNION SELECT 2", "UNION"),
         (
             "WITH x AS (SELECT 1) SELECT * FROM x",
@@ -121,11 +119,16 @@ fn refuses_joins_outside_inner_and_left() {
 #[test]
 fn refuses_expression_forms_outside_the_subset() {
     let cases = [
-        ("SELECT a FROM t WHERE a IN (1, 2)", "IN"),
-        ("SELECT a FROM t WHERE a BETWEEN 1 AND 2", "BETWEEN"),
         ("SELECT a FROM t WHERE a LIKE 'x%'", "LIKE"),
-        ("SELECT CASE WHEN a THEN 1 END FROM t", "CASE"),
-        ("SELECT CAST(a AS INTEGER) FROM t", "CAST"),
+        ("SELECT CAST(a AS BLOB) FROM t", "CAST to BLOB"),
+        ("SELECT CAST(a AS TIMESTAMP) FROM t", "CAST to TIMESTAMP"),
+        ("SELECT TRY_CAST(a AS INTEGER) FROM t", "TRY_CAST"),
+        ("SELECT a::INTEGER FROM t", "the :: cast operator"),
+        (
+            "SELECT CAST(a AS INTEGER FORMAT 'x') FROM t",
+            "CAST with FORMAT",
+        ),
+        ("SELECT COUNT(DISTINCT *) FROM t", "COUNT(DISTINCT *)"),
         ("SELECT lower(a) FROM t", "function `lower`"),
         ("SELECT 'a' || 'b'", "operator `||`"),
         ("SELECT (SELECT 1)", "subquery expression"),

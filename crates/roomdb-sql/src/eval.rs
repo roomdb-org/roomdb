@@ -19,6 +19,8 @@ use std::cmp::Ordering;
 use crate::ast::{BinaryOp, Literal, UnaryOp};
 use crate::bound_expr::BoundExpr;
 use crate::bound_expr_kind::BoundExprKind;
+use crate::eval_case::eval_case;
+use crate::eval_cast::cast_value;
 use crate::eval_error::EvalError;
 use crate::value::Value;
 
@@ -51,7 +53,53 @@ pub(crate) fn eval(expr: &BoundExpr, row: &[Value]) -> Result<Value, EvalError> 
             let value = eval(expr, row)?;
             Ok(Value::Boolean(value.is_null() != *negated))
         }
+        BoundExprKind::In {
+            expr: tested,
+            list,
+            negated,
+        } => {
+            // Every item is evaluated, as both operands of AND and OR are.
+            let value = eval(tested, row)?;
+            let items = list
+                .iter()
+                .map(|item| eval(item, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            in_list(&value, &items, *negated)
+        }
+        BoundExprKind::Case {
+            branches,
+            else_result,
+        } => eval_case(branches, else_result.as_deref(), expr.data_type, row),
+        BoundExprKind::Cast { expr: operand } => {
+            let value = eval(operand, row)?;
+            cast_value(&value, expr.data_type)
+        }
+        BoundExprKind::Aggregate { .. } => Err(EvalError::Unsupported {
+            operator: "aggregate",
+        }),
     }
+}
+
+/// `value IN (items)` under three-valued logic. TRUE when some item equals the value. Otherwise NULL
+/// when the value or some item is NULL, since the comparison with that NULL is unknown. Otherwise
+/// FALSE. `NOT IN` negates TRUE and FALSE, and NULL stays NULL.
+fn in_list(value: &Value, items: &[Value], negated: bool) -> Result<Value, EvalError> {
+    let mut found = false;
+    let mut unknown = value.is_null();
+    for item in items {
+        if value.is_null() || item.is_null() {
+            unknown = true;
+        } else if order(value, item)? == Some(Ordering::Equal) {
+            found = true;
+        }
+    }
+    Ok(if found {
+        Value::Boolean(!negated)
+    } else if unknown {
+        Value::Null
+    } else {
+        Value::Boolean(negated)
+    })
 }
 
 /// Whether a condition value keeps a row. Only TRUE does. NULL and FALSE both drop the row.
@@ -233,7 +281,7 @@ fn as_real(value: &Value, operator: &'static str) -> Result<f64, EvalError> {
 }
 
 /// Turns -0.0 into +0.0, so the two are one value.
-fn normal_real(value: f64) -> f64 {
+pub(crate) fn normal_real(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value }
 }
 

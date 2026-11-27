@@ -1,6 +1,8 @@
 //! Helpers shared by the integration tests. Each test file uses a subset of these.
 #![allow(dead_code)]
 
+pub mod run;
+
 use roomdb_sql::ast::{BinaryOp, Expr, Literal, Select, SelectItem, Statement};
 use roomdb_sql::{Error, parse};
 
@@ -19,7 +21,7 @@ pub fn one(sql: &str) -> Statement {
 /// Parses a `SELECT` and returns its AST.
 pub fn select(sql: &str) -> Select {
     match one(sql) {
-        Statement::Select(select) => select,
+        Statement::Select(select) => *select,
         other => panic!("`{sql}` should be a SELECT, got {other:?}"),
     }
 }
