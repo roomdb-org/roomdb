@@ -7,6 +7,13 @@ members = [
     "crates/roomdb",
 ]
 
+[workspace.dependencies]
+crc32c = "0.6.9"
+libc = "0.2.191"
+proptest = "1.12.0"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
