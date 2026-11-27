@@ -926,6 +926,35 @@ mod reclaim {
         assert_eq!(w.entries().unwrap(), model_entries(&expected));
     }
 
+    /// Every key below `N`, with the value `loaded` wrote.
+    fn full_model(n: u32) -> Model {
+        (0..n).map(|i| (key(i), value(i))).collect()
+    }
+
+    /// The reader takes a snapshot after each of two checkpoints of the writer. Each checkpoint
+    /// follows a commit, so the log is copied and the reader's view moves onto the new log.
+    #[test]
+    fn a_snapshot_starts_after_the_log_has_moved_twice_between_snapshots() {
+        let vfs = SimVfs::new();
+        let mut w = loaded(&vfs, N);
+        let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+        let mut expected = full_model(N);
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(read_all(&mut r, s), expected);
+        r.commit(s).unwrap();
+        for round in 0..2u8 {
+            let t = w.begin().unwrap();
+            let v = vec![b'a' + round; 80];
+            w.put(t, &key(u32::from(round)), &v).unwrap();
+            w.commit(t).unwrap();
+            expected.insert(key(u32::from(round)), v);
+            w.checkpoint().unwrap();
+            let s = r.begin_snapshot().unwrap();
+            assert_eq!(read_all(&mut r, s), expected, "after checkpoint {round}");
+            r.commit(s).unwrap();
+        }
+    }
+
     /// The tail deletes are checkpointed before the reader pins its snapshot, so the leaves
     /// that the purge frees hold their last state in the data file alone. The reader still
     /// needs those leaves, since its snapshot predates the purge. The checkpoint must wait,

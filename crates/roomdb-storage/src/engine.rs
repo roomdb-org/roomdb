@@ -51,6 +51,16 @@ const UNDO_PTR_SCALE: u64 = 1 << 16;
 #[cfg(test)]
 thread_local! {
     static FAIL_AFTER_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AFTER_LOG_REFRESH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests make the next snapshot run `hook` once: after the snapshot has refreshed its view of
+/// the log, and before it reads the log. The hook stands for another process, which may
+/// checkpoint the writer in that window.
+#[cfg(test)]
+pub(crate) fn after_next_log_refresh(hook: Box<dyn FnOnce()>) {
+    AFTER_LOG_REFRESH.with(|h| *h.borrow_mut() = Some(hook));
 }
 
 #[derive(Debug)]
@@ -85,6 +95,11 @@ pub(crate) enum Change {
 /// Reads of a page that fail their checksum are retried this many times. A checkpoint
 /// writes each page in one go, so a retry sees either the old or the new bytes.
 const READ_ATTEMPTS: usize = 1000;
+
+/// Starting a snapshot is tried this many times when the log moves under it. A checkpoint
+/// moves the log by one step, so a retry normally succeeds at once. The bound turns a writer
+/// that keeps checkpointing into an error, not a loop.
+const SNAPSHOT_ATTEMPTS: usize = 100;
 
 impl<F: VfsFile> Engine<F> {
     /// Formats a new database into three empty files.
@@ -213,26 +228,31 @@ impl<F: VfsFile> Engine<F> {
         Ok(engine)
     }
 
-    /// Seeds the commit table from the checkpoint at `lsn`. A reader starts from the
-    /// first record of the active log, which may be well after older commits, so the
-    /// checkpoint carries their status.
-    fn seed_checkpoint(&mut self, lsn: Lsn) -> Result<()> {
+    /// The commit table that the checkpoint at `lsn` of log file `index` carries. A reader
+    /// starts from the first record of the active log, which may be well after older commits,
+    /// so the checkpoint carries their status. Lsn 0 is the state before any checkpoint.
+    fn checkpoint_commits(&self, index: usize, lsn: Lsn) -> Result<BTreeMap<TxnId, Lsn>> {
         if lsn == 0 {
-            return Ok(());
+            return Ok(BTreeMap::new());
         }
-        match self.wal.record_at(lsn)? {
-            Record::Checkpoint { commits, .. } => {
-                self.commits.extend(commits);
-                Ok(())
-            }
+        match self.wal.record_in(index, lsn)? {
+            Record::Checkpoint { commits, .. } => Ok(commits.into_iter().collect()),
             _ => Err(corrupt(
                 "control file points at a record that is not a checkpoint",
             )),
         }
     }
 
+    /// Seeds the commit table from the checkpoint at `lsn` of the active log.
+    fn seed_checkpoint(&mut self, lsn: Lsn) -> Result<()> {
+        let commits = self.checkpoint_commits(self.wal.active(), lsn)?;
+        self.commits.extend(commits);
+        Ok(())
+    }
+
     /// Follows the control file. If a checkpoint has switched the active log, a reader
-    /// starts over on the new log and reseeds the commit table from its checkpoint.
+    /// starts over on the new log and reseeds the commit table from its checkpoint. The
+    /// commit table is read before anything changes, so a failed read leaves the view as it was.
     fn refresh_log(&mut self) -> Result<()> {
         let state = self.ctl.current()?;
         // The file index alone can repeat: two copies between a reader's snapshots bring the
@@ -241,12 +261,51 @@ impl<F: VfsFile> Engine<F> {
         if state.active == self.wal.active() && self.wal.base_of(state.active)? == self.wal.base() {
             return Ok(());
         }
+        let commits = self.checkpoint_commits(state.active, state.checkpoint)?;
         self.wal.switch_reader(state.active)?;
         let reader = self.reader.as_mut().ok_or(Error::ReadOnlyDatabase)?;
         reader.changes.clear();
         reader.scanned = self.wal.base();
-        self.commits.clear();
-        self.seed_checkpoint(state.checkpoint)
+        self.commits = commits;
+        Ok(())
+    }
+
+    /// Reads the log records a snapshot at `at` needs, from the reader's view of the log. A
+    /// checkpoint of another process can move the log during the read. It copies the log to
+    /// the other file, and a later checkpoint can copy it back over the file being read, with
+    /// a new base. The control file shows when that happened. Its checkpoint changes at every
+    /// checkpoint, and a file is rewritten only while the control file names the other one. So
+    /// when the control file names the same checkpoint before the read and after it, no copy
+    /// overlapped the read, and the records are whole. Otherwise the read is discarded and the
+    /// view is taken again. An error is returned as it is when nothing moved: then nothing was
+    /// rewritten under the read, so the error is real.
+    fn read_log_records(&mut self, at: Lsn) -> Result<Vec<(Lsn, Record)>> {
+        for _ in 0..SNAPSHOT_ATTEMPTS {
+            let before = self.ctl.current()?;
+            let read = self.refresh_and_read(at);
+            if self.ctl.current()? == before {
+                return read;
+            }
+        }
+        Err(Error::Conflict(
+            "the log moved during a snapshot; retry".into(),
+        ))
+    }
+
+    /// One attempt at [`Engine::read_log_records`]: refreshes the view of the log, then reads
+    /// the records from the reader's position up to `at`.
+    fn refresh_and_read(&mut self, at: Lsn) -> Result<Vec<(Lsn, Record)>> {
+        self.refresh_log()?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_LOG_REFRESH.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+        let scanned = self.reader.as_ref().ok_or(Error::ReadOnlyDatabase)?.scanned;
+        if at > scanned {
+            self.wal.read_range(scanned, at)
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     /// Whether this engine is read-only.
@@ -259,13 +318,7 @@ impl<F: VfsFile> Engine<F> {
     /// `at` the first time. Returns the transaction id that stands for the snapshot, which is
     /// `at` itself.
     pub(crate) fn begin_snapshot(&mut self, at: Lsn) -> Result<TxnId> {
-        self.refresh_log()?;
-        let scanned = self.reader.as_ref().ok_or(Error::ReadOnlyDatabase)?.scanned;
-        let records = if at > scanned {
-            self.wal.read_range(scanned, at)?
-        } else {
-            Vec::new()
-        };
+        let records = self.read_log_records(at)?;
         let state = self.reader.as_mut().ok_or(Error::ReadOnlyDatabase)?;
         for (lsn, record) in records {
             match record {

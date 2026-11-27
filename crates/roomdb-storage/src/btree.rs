@@ -630,10 +630,20 @@ impl<V: Vfs> BTree<V> {
                 Ok(txn)
             }
             Err(e) => {
+                // Reloading the header after an expiry can read a page the snapshot cannot see,
+                // which the engine reports as corruption. The pin shows that it is an expiry, so
+                // report it as one, as the read path does.
+                let expired = self
+                    .published
+                    .is_some_and(|held| !self.coord.pin_valid(held));
                 if !self.read_only.contains(&at) {
                     self.pinned_since.remove(&at);
                 }
                 self.publish_pin();
+                if expired && matches!(e, Error::Corrupt(_)) {
+                    self.expire_pins();
+                    return Err(Error::SnapshotTooOld);
+                }
                 Err(e)
             }
         }

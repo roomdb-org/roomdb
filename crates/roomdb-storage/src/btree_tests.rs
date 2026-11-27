@@ -1982,6 +1982,65 @@ mod read_expiry {
         r.commit(s).unwrap();
     }
 
+    /// The log moves inside a snapshot's start. After the snapshot has refreshed its view of the
+    /// log and before it reads the log, the writer expires the reader's pin and checkpoints twice.
+    /// The first checkpoint copies the log to the other file. The second copies it back over the
+    /// file the snapshot is reading, with a new base. The start must not fail with an I/O error:
+    /// it succeeds, and its reads show the old value or report `SnapshotTooOld`.
+    #[test]
+    fn a_snapshot_starts_when_the_log_moves_twice_inside_its_start() {
+        let (vfs, w, mut r, limit) = setup();
+        let writer = Rc::new(RefCell::new(w));
+        // A commit after the reader opened, so the snapshot has log records to read.
+        {
+            let mut w = writer.borrow_mut();
+            let t = w.begin().unwrap();
+            w.put(t, b"j", b"fresh").unwrap();
+            w.commit(t).unwrap();
+        }
+
+        let ran = Rc::new(Cell::new(false));
+        let moved = Rc::new(Cell::new((0u64, 0u64)));
+        {
+            let writer = Rc::clone(&writer);
+            let ran = Rc::clone(&ran);
+            let moved = Rc::clone(&moved);
+            let vfs = vfs.clone();
+            crate::engine::after_next_log_refresh(Box::new(move || {
+                let mut w = writer.borrow_mut();
+                // Past the age limit, so the writer expires the reader's pin and its checkpoints
+                // go ahead. The commits write keys the snapshot does not read.
+                vfs.advance_clock(2 * limit);
+                let before = w.log_base();
+                for round in 0..2u8 {
+                    let t = w.begin().unwrap();
+                    w.put(t, format!("f{round}").as_bytes(), b"fresh").unwrap();
+                    w.commit(t).unwrap();
+                    w.checkpoint().unwrap();
+                }
+                moved.set((before, w.log_base()));
+                ran.set(true);
+            }));
+        }
+
+        let s = r.begin_snapshot().unwrap();
+        assert!(
+            ran.get(),
+            "the hook did not run inside the snapshot's start"
+        );
+        let (before, after) = moved.get();
+        assert!(
+            after > before,
+            "the checkpoints did not move the log, so the start was not exercised"
+        );
+        match r.get(s, b"k") {
+            Ok(value) => assert_eq!(value, Some(b"old".to_vec())),
+            Err(Error::SnapshotTooOld) => {}
+            Err(e) => panic!("a read of the started snapshot failed: {e:?}"),
+        }
+        r.rollback(s).unwrap();
+    }
+
     /// The writer expires the snapshot after the pre-check, before the read.
     #[test]
     fn expiry_between_the_pre_check_and_the_read_is_snapshot_too_old() {
