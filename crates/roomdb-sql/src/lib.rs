@@ -46,6 +46,11 @@ mod bound_select_item;
 mod bound_statement;
 mod bound_update;
 mod catalog;
+mod catalog_codec;
+mod catalog_error;
+mod catalog_key;
+mod catalog_ops;
+mod catalog_reader;
 mod column;
 mod column_def;
 mod create_index;
@@ -67,15 +72,20 @@ mod position;
 mod room_db_dialect;
 mod scope;
 mod select;
+mod stored_catalog;
 mod table;
 mod table_ref;
 mod update;
 
 pub use catalog::Catalog;
+pub use catalog_error::{CatalogError, CatalogResult};
+pub use catalog_key::{CATALOG_PREFIX, check_user_key};
+pub use catalog_ops::{create_index, create_table, drop_index, drop_table};
 pub use column::Column;
 pub use error::{Error, Position, Result};
 pub use in_memory_catalog::InMemoryCatalog;
 pub use index::Index;
+pub use stored_catalog::StoredCatalog;
 pub use table::Table;
 
 /// Binds one parsed statement against a catalog.
