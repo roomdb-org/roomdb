@@ -62,11 +62,14 @@ Mechanisms the code relies on:
   words, all as atomics. The stable LSN is published only after the log is durable. A read-only
   handle in another process takes its snapshots only at the safe LSN, which is zero while any
   read-write transaction is open. See
-  `docs/reader-age-limit.md`, "Safe snapshots".
+  `docs/reader-age-limit.md`, "Safe snapshots". The writer raises a data-written word to the log
+  end before it flushes pages, and a new pin above that word is refused.
 - The data file changes only at checkpoints (no steal). A checkpoint writes nothing while a
   reader in another process is older than it.
 - A checkpoint copies the live log tail into the inactive log file, then the control file names
-  it. The copy costs no more than the span it cuts away. Log positions never change.
+  it. The copy costs no more than the span it cuts away. Log positions never change. A read-only
+  snapshot start reads the control file before and after its attempt, and retries if the
+  checkpoint field changed, up to 100 attempts and then `Conflict`.
 - The checkpoint record carries the commit table, so recovery and readers do not need the log
   older than the cut for commit status.
 - Purge runs as one transaction. It freezes old writers, prunes the commit table, and frees
@@ -155,7 +158,8 @@ runs with no transaction open in the process (the trim is logged, then the file 
 - The v2 wire protocol and the C API.
 - Streaming is built on `BTree`, `Transaction`, `Snapshot`, `Database` and `ReadOnly` through
   `get_chunks`. The closure must not call back into the same database, which would deadlock on
-  the lock it runs under. That rule is documented, not tested. A chain that ends early returns a
+  the lock it runs under. A test (`get_chunks_closure_that_calls_back_into_its_database_blocks_and_a_plain_one_completes`)
+  shows that a re-entrant call hangs on all four handle types, on macOS only. A chain that ends early returns a
   shorter value without error, a known format limit (`a_truncated_chain_is_returned_short_as_a_known_limit`).
   A chain belongs to one stored version: purge frees the chains of versions it cuts, a rolled-back
   put frees the chain it wrote, and `check` counts every chain page as reachable or free.
@@ -202,13 +206,14 @@ now calls `Engine::sync_log` first.
   transaction age: a snapshot read during expiry returns whole values or SnapshotTooOld. The
   post-read pin check is mutation-tested only weakly. Removing it is caught in 2 of 30 runs of the
   absent-key test, and never by the expiry test. A descent can return Corrupt("past the snapshot")
-  during a real expiry race, and the post-read check is what maps it to SnapshotTooOld. Whether
-  that error can occur while the pin is still valid is not established.
+  during a real expiry race, and the post-read check is what maps it to SnapshotTooOld. A valid-pin
+  case did exist: a snapshot could fail with `Corrupt` while its pin was valid. The writer now
+  refuses such a pin (slice 34), and a deterministic test reproduces the schedule.
 - A crash between the log copy and the control-file write is covered by a sweep: a failure is
   injected at every I/O of a checkpoint, for a workload that copies the log tail and one that
   trims free pages, with nine crash modes and both shared-memory outcomes. The sync-after-copy
-  mutant fails 12 of 540 runs in the copy workload and 52 of 630 in the trimming workload, under
-  every crash family. The sweeps stop at the first failure, so they report one mode only. A
+  mutant fails 12 of 540 runs in the copy workload and 52 of 630 in the trimming workload, in six of
+  the nine crash modes. The sweeps report every failing run. A
   deterministic Wal-level test (`a_log_copy_is_durable_when_its_call_returns`) also catches it.
   The Keep and Torn crash families share one schedule and seed, so they are correlated, not
   independent samples.
@@ -234,5 +239,10 @@ now calls `Engine::sync_log` first.
   tests, and dropping the reader's own writes fails 9. An off-by-one (`c <= lsn` in
   `committed_before`) survives every test, and it looks equivalent: a commit cannot sit at a
   reader's begin position. Histories across processes are not checked.
+- The snapshot-start retry is tested by one storage test and one every-file multi-process test.
+  Its argument that a copy into the file being read always changes the checkpoint field inside
+  the window is untested. A single-attempt mutant fails the storage test but survives the
+  multi-process test. `refresh_log`'s atomicity has no direct test. The create-path reset of the
+  data-written word is untested, and the held-pin path in `pin_safe` is unchanged.
 - Undo: a write can leave undo one page over the threshold while it holds keys whose chains
   cannot be purged.
