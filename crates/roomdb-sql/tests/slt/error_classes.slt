@@ -1,0 +1,35 @@
+# Errors from the binder, the parser and the unsupported-construct refusals. Each one is refused by
+# name or by class, and none changes the table. The unsupported-construct records must change when
+# the executor supports the construct.
+
+statement ok
+CREATE TABLE things (id INTEGER PRIMARY KEY, label TEXT)
+
+statement count 1
+INSERT INTO things VALUES (1, 'one')
+
+query error (42P01)
+SELECT * FROM nothing_here
+
+query error (42703)
+SELECT missing_column FROM things
+
+query error (42601)
+SELEC id FROM things
+
+query error (0A000)
+SELECT things.id FROM things JOIN things AS other ON things.id = other.id
+
+query error (0A000)
+SELECT DISTINCT label FROM things
+
+query error (0A000)
+SELECT COUNT(*) FROM things
+
+statement error (42601)
+DELETE FROM things WHERE
+
+query IT
+SELECT id, label FROM things
+----
+1 one

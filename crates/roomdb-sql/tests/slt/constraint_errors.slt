@@ -1,0 +1,62 @@
+# PRIMARY KEY, NOT NULL and UNIQUE, checked on INSERT and UPDATE. A UNIQUE value with a NULL in it
+# is not checked, so two NULLs coexist. A failed statement leaves no trace. UPDATE deletes its
+# matched rows before it inserts, so an id can shift up by one.
+
+statement ok
+CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT NOT NULL, nick TEXT, age INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX people_email ON people (email)
+
+statement ok
+CREATE UNIQUE INDEX people_nick ON people (nick)
+
+statement count 1
+INSERT INTO people VALUES (1, 'a@x', 'ann', 30)
+
+statement error (23505)
+INSERT INTO people VALUES (1, 'b@x', 'bob', 31)
+
+statement error (23505)
+INSERT INTO people VALUES (2, 'a@x', 'bob', 31)
+
+statement error (23505)
+INSERT INTO people VALUES (2, 'b@x', 'ann', 31)
+
+statement error (23502)
+INSERT INTO people VALUES (3, NULL, 'cy', 40)
+
+statement count 1
+INSERT INTO people VALUES (4, 'd@x', NULL, 20)
+
+statement count 1
+INSERT INTO people VALUES (5, 'e@x', NULL, 21)
+
+query I
+SELECT id FROM people ORDER BY id
+----
+1
+4
+5
+
+statement error (23505)
+UPDATE people SET email = 'a@x' WHERE id = 4
+
+statement error (23505)
+UPDATE people SET nick = 'ann' WHERE id = 5
+
+statement count 1
+UPDATE people SET nick = 'dee' WHERE id = 4
+
+statement error (23505)
+UPDATE people SET id = 1 WHERE id = 5
+
+statement count 3
+UPDATE people SET id = id + 1
+
+query IT
+SELECT id, email FROM people ORDER BY id
+----
+2 a@x
+5 d@x
+6 e@x

@@ -1,0 +1,99 @@
+# NULL in comparisons, in logic, in WHERE and ORDER BY, and in the rendering of BOOLEAN results.
+# Only TRUE keeps a row. NULL compares equal to nothing, and NULL sorts first in ascending order.
+
+statement ok
+CREATE TABLE probe (id INTEGER PRIMARY KEY, n INTEGER, t TEXT, b BOOLEAN)
+
+statement count 4
+INSERT INTO probe VALUES (1, NULL, NULL, NULL), (2, 0, 'x', TRUE), (3, 5, '', FALSE), (4, NULL, 'y', NULL)
+
+query I
+SELECT id FROM probe WHERE n = 0
+----
+2
+
+query I
+SELECT id FROM probe WHERE n <> 0
+----
+3
+
+query I
+SELECT id FROM probe WHERE n = NULL
+----
+
+query I rowsort
+SELECT id FROM probe WHERE n IS NULL
+----
+1
+4
+
+query I rowsort
+SELECT id FROM probe WHERE n IS NOT NULL
+----
+2
+3
+
+query I
+SELECT id FROM probe WHERE NOT n = 0
+----
+3
+
+query I rowsort
+SELECT id FROM probe WHERE n = 0 OR t IS NULL
+----
+1
+2
+
+query I
+SELECT id FROM probe WHERE n = 0 AND t IS NULL
+----
+
+query I
+SELECT id FROM probe WHERE b
+----
+2
+
+query I
+SELECT id FROM probe WHERE t = ''
+----
+3
+
+query II
+SELECT id, n + 1 FROM probe ORDER BY id
+----
+1 NULL
+2 1
+3 6
+4 NULL
+
+query II
+SELECT id, b FROM probe ORDER BY id
+----
+1 NULL
+2 1
+3 0
+4 NULL
+
+query II
+SELECT id, n = 0 FROM probe ORDER BY id
+----
+1 NULL
+2 1
+3 0
+4 NULL
+
+query I
+SELECT id FROM probe ORDER BY n, id
+----
+1
+4
+2
+3
+
+query I
+SELECT id FROM probe ORDER BY n DESC, id
+----
+3
+2
+1
+4

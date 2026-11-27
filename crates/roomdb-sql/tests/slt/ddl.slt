@@ -1,0 +1,42 @@
+# CREATE and DROP for tables and indexes, and the errors they raise.
+
+statement ok
+CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance REAL, active BOOLEAN)
+
+statement error (42P07)
+CREATE TABLE accounts (id INTEGER PRIMARY KEY)
+
+statement ok
+CREATE INDEX accounts_owner ON accounts (owner)
+
+statement error (42P07)
+CREATE INDEX accounts_owner ON accounts (balance)
+
+statement error (42P01)
+CREATE INDEX nowhere_idx ON missing_table (id)
+
+statement error (42704)
+DROP INDEX no_such_index
+
+statement ok
+DROP INDEX accounts_owner
+
+statement error (42P01)
+DROP TABLE missing_table
+
+statement ok
+DROP TABLE accounts
+
+query error (42P01)
+SELECT id FROM accounts
+
+statement ok
+CREATE TABLE accounts (id INTEGER PRIMARY KEY, note TEXT)
+
+statement count 1
+INSERT INTO accounts VALUES (1, 'first')
+
+query IT
+SELECT id, note FROM accounts
+----
+1 first
