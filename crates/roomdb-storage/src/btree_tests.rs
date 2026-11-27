@@ -3094,6 +3094,94 @@ pub(crate) mod power {
         Read::Ok
     }
 
+    /// Values longer than this are stored in overflow chains, so `get_chunks` passes them on in pieces.
+    pub(crate) const INLINE: usize = PAGE as usize / 4;
+
+    /// The text of the error a stream check's closure returns to stop the stream.
+    const STOP: &str = "stream check: stop at the second chunk";
+
+    /// A snapshot read that checks every key with `get`, then streams the large values with
+    /// `get_chunks`, and one inline value. Counts each large-value stream checked, and each stream
+    /// a closure error stopped.
+    pub(crate) fn read_checked(tree: &mut BTree<SimVfs>, snap: &Snap, counts: &mut Counts) -> Read {
+        match snapshot_mismatch(tree, snap) {
+            Read::Ok => stream_mismatch(tree, snap, counts),
+            other => other,
+        }
+    }
+
+    /// Streams every large value in the snapshot's committed state, and the first inline value. Each
+    /// concatenation of chunks must equal the committed value. For a value with two or more chunks, a
+    /// closure that fails on its second chunk must stop the stream there, and return its error.
+    pub(crate) fn stream_mismatch(
+        tree: &mut BTree<SimVfs>,
+        snap: &Snap,
+        counts: &mut Counts,
+    ) -> Read {
+        let mut inline_done = false;
+        for (k, want) in &snap.state {
+            let large = want.len() > INLINE;
+            if !large {
+                if inline_done {
+                    continue;
+                }
+                inline_done = true;
+            }
+            let mut parts: Vec<Vec<u8>> = Vec::new();
+            let found = match tree.get_chunks(snap.id, k, |chunk| {
+                parts.push(chunk.to_vec());
+                Ok(())
+            }) {
+                Ok(found) => found,
+                Err(Error::Conflict(_)) => return Read::Refused,
+                Err(e) => {
+                    return Read::Wrong(format!(
+                        "stream of key {:?} through snapshot {}: {e:?}",
+                        String::from_utf8_lossy(k),
+                        snap.id
+                    ));
+                }
+            };
+            if !found || parts.concat() != *want {
+                return Read::Wrong(format!(
+                    "snapshot {} streams key {:?} as {} bytes in {} chunks, the committed value has {} bytes",
+                    snap.id,
+                    String::from_utf8_lossy(k),
+                    parts.iter().map(Vec::len).sum::<usize>(),
+                    parts.len(),
+                    want.len(),
+                ));
+            }
+            if !large {
+                continue;
+            }
+            counts.bump("large-value stream checked");
+            if parts.len() >= 2 {
+                let mut calls = 0;
+                let stopped = tree.get_chunks(snap.id, k, |_| {
+                    calls += 1;
+                    if calls == 2 {
+                        Err(Error::Conflict(STOP.to_owned()))
+                    } else {
+                        Ok(())
+                    }
+                });
+                match stopped {
+                    Err(Error::Conflict(m)) if m == STOP && calls == 2 => {
+                        counts.bump("stream stopped by a closure error");
+                    }
+                    other => {
+                        return Read::Wrong(format!(
+                            "a closure error did not stop the stream of {:?}: {calls} chunks passed, result {other:?}",
+                            String::from_utf8_lossy(k),
+                        ));
+                    }
+                }
+            }
+        }
+        Read::Ok
+    }
+
     /// For a snapshot that must read: a refusal or a wrong read is a failure.
     pub(crate) fn must_read(run: &Run, verdict: Read, what: &str) {
         match verdict {
@@ -3181,6 +3269,9 @@ pub(crate) mod power {
             "reader snapshot read",
             "writer snapshot read",
             "writer put of an overflow value",
+            "large-value stream checked",
+            "large-value stream after recovery",
+            "stream stopped by a closure error",
         ] {
             assert!(c.get(what) > 0, "the run never reached: {what}");
         }
@@ -3262,6 +3353,312 @@ pub(crate) mod power {
             vec![(b"kept".to_vec(), b"1".to_vec())],
             "an uncommitted write survived recovery"
         );
+    }
+
+    /// A crash at every I/O of a checkpoint that truncates the log. The checkpoint runs with a fault
+    /// armed after each successive mutating operation, so every operation of the checkpoint fails
+    /// once. After each failure, every crash mode and both shared-memory outcomes are tried, and a
+    /// read-only process opened before recovery is checked against the committed state.
+    mod truncation_sweep {
+        use super::*;
+
+        /// The sweep must cover at least this many positions.
+        const MIN_POSITIONS: u64 = 10;
+
+        /// The two workloads the sweep runs.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Workload {
+            /// A transaction is open across the checkpoint, so the cut is at its first record and the
+            /// checkpoint copies the tail. The open transaction keeps the checkpoint from trimming, and
+            /// the safe LSN stays at zero, so a pre-recovery snapshot is always refused.
+            OpenTxn,
+            /// Nothing is open. The last put is rolled back, so its chain pages are free at the end of
+            /// the file. The cut is at the checkpoint record, the tail is that record, and the
+            /// checkpoint trims the free pages. A pre-recovery snapshot may succeed.
+            Idle,
+        }
+
+        /// A value, most of them inline and some in overflow chains. `seq` makes each one distinct.
+        fn sweep_value(seq: u32) -> Vec<u8> {
+            let len = if seq.is_multiple_of(5) {
+                1100 + (seq as usize * 37) % 3000
+            } else {
+                16 + (seq as usize * 53) % 800
+            };
+            let mut v = seq.to_be_bytes().to_vec();
+            v.resize(len, seq as u8);
+            v
+        }
+
+        /// Commits one transaction that writes keys `keys`, and records the writes in `committed`.
+        fn commit_batch(
+            w: &mut BTree<SimVfs>,
+            committed: &mut Map,
+            seq: &mut u32,
+            keys: std::ops::Range<u32>,
+        ) {
+            let t = w.begin().unwrap();
+            let mut writes = Vec::new();
+            for i in keys {
+                *seq += 1;
+                let v = sweep_value(*seq);
+                w.put(t, &key(i), &v).unwrap();
+                writes.push((key(i), v));
+            }
+            w.commit(t).unwrap();
+            committed.extend(writes);
+        }
+
+        /// The workload. It is deterministic, so every run starts from the same disk. Four rounds
+        /// commit a batch and checkpoint, which cuts the log behind them. Then a batch commits without
+        /// a checkpoint, and the workload's last step follows. Returns the writer and the committed
+        /// state. The checkpoint under test runs next.
+        fn setup(vfs: &SimVfs, workload: Workload) -> (BTree<SimVfs>, Map) {
+            let mut w = BTree::create(vfs, PATH, PAGE, 1024).unwrap();
+            let mut committed = Map::new();
+            let mut seq = 0u32;
+            for _ in 0..4 {
+                commit_batch(&mut w, &mut committed, &mut seq, 0..10);
+                w.checkpoint().unwrap();
+            }
+            commit_batch(&mut w, &mut committed, &mut seq, 10..40);
+            match workload {
+                Workload::OpenTxn => {
+                    // Left open at the crash. Its write must be gone after recovery. A second
+                    // transaction writes and commits after it, so the tail holds committed records.
+                    let open = w.begin().unwrap();
+                    w.put(open, &key(45), &sweep_value(1000)).unwrap();
+                    let t = w.begin().unwrap();
+                    seq += 1;
+                    let v = sweep_value(seq);
+                    w.put(t, &key(1), &v).unwrap();
+                    w.commit(t).unwrap();
+                    committed.insert(key(1), v);
+                }
+                Workload::Idle => {
+                    // The chain pages of this put are freed by the rollback, and they sit at the end
+                    // of the file, so the checkpoint has trailing free pages to trim.
+                    let t = w.begin().unwrap();
+                    w.put(t, &key(45), &sweep_value(1000)).unwrap();
+                    w.rollback(t).unwrap();
+                }
+            }
+            (w, committed)
+        }
+
+        /// The crash modes the sweep tries: every unsynced write dropped, and random subsets kept or
+        /// torn, with a few seeds.
+        fn crash_modes() -> Vec<CrashMode> {
+            let mut modes = vec![CrashMode::DropUnsynced];
+            for seed in 1..=4 {
+                modes.push(CrashMode::KeepRandom(seed));
+                modes.push(CrashMode::Torn(seed));
+            }
+            modes
+        }
+
+        /// The read-only process that starts before recovery, on the crashed files. Its open may refuse,
+        /// when the crash cleared shared memory. Its snapshot may be refused. A snapshot it does take
+        /// must be at the safe LSN the crash left, must read the committed state, and must not exist
+        /// when a read-write transaction was open at the crash. Returns whether a snapshot was read.
+        fn probe_before_recovery(
+            vfs: &SimVfs,
+            keep_shm: bool,
+            open_at_crash: bool,
+            committed: &Map,
+            ctx: &str,
+        ) -> bool {
+            let mut r = match BTree::open_read_only(vfs, PATH, CACHE) {
+                Err(Error::Corrupt(msg)) if msg.contains("not initialized") && !keep_shm => {
+                    return false;
+                }
+                Err(e) => panic!("{ctx}: a read-only open before recovery failed: {e:?}"),
+                Ok(r) => r,
+            };
+            match r.begin_snapshot() {
+                Err(Error::Conflict(_)) => false,
+                Ok(id) => {
+                    assert!(
+                        !open_at_crash,
+                        "{ctx}: snapshot {id} was taken before recovery while a transaction was open at the crash"
+                    );
+                    let snap = Snap {
+                        id,
+                        state: committed.clone(),
+                    };
+                    let mut counts = Counts::default();
+                    match read_checked(&mut r, &snap, &mut counts) {
+                        Read::Ok => {}
+                        Read::Refused => panic!("{ctx}: a snapshot before recovery was refused"),
+                        Read::Wrong(d) => panic!("{ctx}: a snapshot before recovery: {d}"),
+                    }
+                    r.commit(id).unwrap_or_else(|e| {
+                        panic!("{ctx}: ending the snapshot before recovery failed: {e:?}")
+                    });
+                    true
+                }
+                Err(e) => panic!("{ctx}: a snapshot before recovery failed: {e:?}"),
+            }
+        }
+
+        /// Reopens the writer, which recovers. Checks durability and structure, then that a write
+        /// commits, that a checkpoint runs, and that a reader's snapshot reads the committed state.
+        fn recover(vfs: &SimVfs, committed: &Map, ctx: &str) {
+            let mut w = BTree::open(vfs, PATH, CACHE)
+                .unwrap_or_else(|e| panic!("{ctx}: writer reopen failed: {e:?}"));
+            w.check()
+                .unwrap_or_else(|e| panic!("{ctx}: check after recovery failed: {e:?}"));
+            let got = w.entries().unwrap();
+            assert!(
+                got == entries_of(committed),
+                "{ctx}: durability: after recovery the entries differ from the committed state: {}",
+                describe_diff(&got, committed)
+            );
+            let t = w.begin().unwrap();
+            let probe = sweep_value(9999);
+            w.put(t, &key(PROBE), &probe).unwrap();
+            w.commit(t)
+                .unwrap_or_else(|e| panic!("{ctx}: commit after recovery failed: {e:?}"));
+            w.checkpoint()
+                .unwrap_or_else(|e| panic!("{ctx}: checkpoint after recovery failed: {e:?}"));
+
+            let mut model = committed.clone();
+            model.insert(key(PROBE), probe);
+            let mut r = BTree::open_read_only(vfs, PATH, CACHE)
+                .unwrap_or_else(|e| panic!("{ctx}: reader open after recovery failed: {e:?}"));
+            let s = r
+                .begin_snapshot()
+                .unwrap_or_else(|e| panic!("{ctx}: reader snapshot after recovery failed: {e:?}"));
+            let snap = Snap {
+                id: s,
+                state: model,
+            };
+            let mut counts = Counts::default();
+            match read_checked(&mut r, &snap, &mut counts) {
+                Read::Ok => {}
+                Read::Refused => panic!("{ctx}: the snapshot after recovery was refused"),
+                Read::Wrong(d) => panic!("{ctx}: the snapshot after recovery: {d}"),
+            }
+            r.commit(s).unwrap();
+        }
+
+        /// Runs the workload, arms a fault after `k` mutating operations, and runs the checkpoint. The
+        /// writer's process dies with the handle, the disk crashes with `mode`, and the processes come
+        /// back. Returns whether the fault fired inside the checkpoint, and whether a pre-recovery
+        /// snapshot was read.
+        fn crash_at(k: u64, mode: CrashMode, keep_shm: bool, workload: Workload) -> (bool, bool) {
+            let vfs = SimVfs::new();
+            let (mut w, committed) = setup(&vfs, workload);
+            vfs.fail_after(k);
+            let fired = match w.checkpoint() {
+                Ok(()) => false,
+                Err(e) => {
+                    let text = format!("{e:?}");
+                    assert!(
+                        text.contains("injected fault"),
+                        "k={k}: the checkpoint failed for another reason: {text}"
+                    );
+                    true
+                }
+            };
+            drop(w);
+            let ctx = format!("{workload:?} k={k} mode={mode:?} keep_shm={keep_shm}");
+            if keep_shm {
+                vfs.crash_keeping_shm(mode);
+            } else {
+                vfs.crash(mode);
+            }
+            let open_at_crash = workload == Workload::OpenTxn;
+            let probed = probe_before_recovery(&vfs, keep_shm, open_at_crash, &committed, &ctx);
+            recover(&vfs, &committed, &ctx);
+            (fired, probed)
+        }
+
+        /// Sweeps every position of the checkpoint for `workload`. Returns the number of failure
+        /// positions, and the number of pre-recovery snapshots that were read.
+        fn sweep(workload: Workload) -> (u64, u64) {
+            // The baseline runs with no fault. The checkpoint must cut the log and copy the tail, or the
+            // sweep would test nothing.
+            let vfs = SimVfs::new();
+            let (mut w, _) = setup(&vfs, workload);
+            let base = w.log_base();
+            let copied = crate::wal::copied_bytes();
+            let pages = w.page_count();
+            let ops_before = vfs.mutating_ops();
+            w.checkpoint().unwrap();
+            let ops = vfs.mutating_ops() - ops_before;
+            assert!(
+                w.log_base() > base,
+                "{workload:?}: the baseline checkpoint did not truncate the log"
+            );
+            assert!(
+                crate::wal::copied_bytes() > copied,
+                "{workload:?}: the baseline checkpoint copied no tail"
+            );
+            if workload == Workload::Idle {
+                assert!(
+                    w.page_count() < pages,
+                    "{workload:?}: the baseline checkpoint did not trim the free pages"
+                );
+            }
+
+            // Each position k fails the (k+1)th mutating operation of the checkpoint. The sweep stops at
+            // the first k where the checkpoint completes.
+            let mut positions = 0u64;
+            let mut probed = 0u64;
+            let mut k = 0u64;
+            loop {
+                assert!(
+                    k <= ops,
+                    "{workload:?}: the checkpoint still fails after its {ops} operations"
+                );
+                let mut fired: Option<bool> = None;
+                for keep_shm in [false, true] {
+                    for mode in crash_modes() {
+                        let (f, p) = crash_at(k, mode, keep_shm, workload);
+                        assert_eq!(
+                            *fired.get_or_insert(f),
+                            f,
+                            "{workload:?} k={k}: the checkpoint failed under some crash modes and not others"
+                        );
+                        probed += u64::from(p);
+                    }
+                }
+                if !fired.unwrap() {
+                    break;
+                }
+                positions += 1;
+                k += 1;
+            }
+            assert_eq!(
+                positions, ops,
+                "{workload:?}: the sweep covered {positions} positions, and the checkpoint has {ops} mutating operations"
+            );
+            assert!(
+                positions >= MIN_POSITIONS,
+                "{workload:?}: the sweep covered only {positions} positions"
+            );
+            eprintln!(
+                "{workload:?}: {positions} failure positions plus the completed checkpoint, each under {} crash modes and both shared-memory outcomes; {probed} pre-recovery snapshots read",
+                crash_modes().len()
+            );
+            (positions, probed)
+        }
+
+        #[test]
+        pub(crate) fn a_crash_at_every_io_of_a_checkpoint_that_copies_a_tail_keeps_the_committed_state()
+         {
+            sweep(Workload::OpenTxn);
+        }
+
+        #[test]
+        pub(crate) fn a_crash_at_every_io_of_a_checkpoint_that_trims_keeps_the_committed_state() {
+            let (_, probed) = sweep(Workload::Idle);
+            assert!(
+                probed > 0,
+                "no pre-recovery snapshot was read, so the reader rule was never tested"
+            );
+        }
     }
 }
 
@@ -3688,6 +4085,42 @@ mod overflow_values {
             image[overflow::NEXT_AT..overflow::NEXT_AT + 8].copy_from_slice(&first.to_le_bytes());
         });
         assert_corrupt(&mut tree, b"k");
+    }
+
+    /// Known format limit, pinned on purpose. An overflow page stores no total length, so a chain
+    /// whose next pointer is zero before its last page reads back as a shorter value, with no error.
+    /// `get` and `get_chunks` both return the prefix. `check` then reports the pages after the cut as
+    /// neither reachable nor free. The format is not changed here. If a length field is added, this
+    /// test must change with it.
+    #[test]
+    fn a_truncated_chain_is_returned_short_as_a_known_limit() {
+        let (_vfs, mut tree) = tree();
+        let cap = overflow::capacity(PAGE as usize);
+        let v = value(3 * cap + 17, 14);
+        commit_put(&mut tree, b"k", &v);
+        let pages = chain_of(&mut tree, b"k");
+        assert_eq!(pages.len(), 4, "the value should span four pages");
+        // Cut the chain after its second page, by writing zero as that page's next pointer.
+        rewrite_page(&mut tree, pages[1], |image| {
+            image[overflow::NEXT_AT..overflow::NEXT_AT + 8].copy_from_slice(&0u64.to_le_bytes());
+        });
+        let prefix = &v[..2 * cap];
+        assert_eq!(read(&mut tree, b"k"), Some(prefix.to_vec()), "get");
+        let r = tree.begin().unwrap();
+        let (found, parts) = chunks(&mut tree, r, b"k");
+        assert!(found, "get_chunks found no value");
+        let lens: Vec<usize> = parts.iter().map(Vec::len).collect();
+        assert_eq!(lens, vec![cap, cap], "get_chunks chunk lengths");
+        assert_eq!(parts.concat(), prefix, "get_chunks");
+        tree.commit(r).unwrap();
+        // The pages after the cut are unreachable, and check is the only place that reports them.
+        let report = tree
+            .check()
+            .expect_err("check should report the pages after the cut");
+        assert!(
+            format!("{report:?}").contains("neither reachable nor free"),
+            "check reported {report:?}"
+        );
     }
 
     #[test]

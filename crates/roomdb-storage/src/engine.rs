@@ -494,8 +494,11 @@ impl<F: VfsFile> Engine<F> {
                 break;
             }
         }
-        let mut image = base
-            .ok_or_else(|| corrupt(format!("page {id} stays damaged while a reader reads it")))?;
+        // A copy with a bad checksum is torn. It is rebuilt from zeros, and the first logged full
+        // image replaces the zeros, as recovery does. Without such an image the page is lost.
+        let torn = base.is_none();
+        let mut image = base.unwrap_or_else(|| vec![0u8; self.pager.page_size()]);
+        let mut repaired = !torn;
         let state = self.reader.as_ref().ok_or(Error::ReadOnlyDatabase)?;
         let snapshot = state.snapshot;
         if snapshot == 0 {
@@ -518,6 +521,7 @@ impl<F: VfsFile> Engine<F> {
                             image = full.clone();
                             set_lsn(&mut image, *lsn);
                             current = *lsn;
+                            repaired = true;
                         }
                     }
                     Change::Bytes { lsn, offset, bytes } => {
@@ -539,6 +543,11 @@ impl<F: VfsFile> Engine<F> {
                     }
                 }
             }
+        }
+        if !repaired {
+            return Err(corrupt(format!(
+                "page {id} is damaged and the log has no full image of it before the snapshot"
+            )));
         }
         Ok(image)
     }

@@ -171,8 +171,12 @@ impl Run {
                 id,
                 state: self.committed.clone(),
             };
-            let verdict = snapshot_mismatch(&mut tree, &snap);
+            let streamed_before = self.counts.get("large-value stream checked");
+            let verdict = read_checked(&mut tree, &snap, &mut self.counts);
             must_read(self, verdict, "reader after recovery");
+            if self.counts.get("large-value stream checked") > streamed_before {
+                self.counts.bump("large-value stream after recovery");
+            }
             let r = tree.commit(id);
             self.ok(r, "reader ends its check snapshot");
             self.readers.push((tree, Vec::new()));
@@ -432,9 +436,10 @@ impl Run {
 
     pub(crate) fn writer_snap_read(&mut self) {
         let j = self.below(self.writer_snaps.len() as u64) as usize;
-        let verdict = snapshot_mismatch(
+        let verdict = read_checked(
             self.writer.as_mut().expect("the writer is open"),
             &self.writer_snaps[j],
+            &mut self.counts,
         );
         match verdict {
             Read::Ok => self.counts.bump("writer snapshot read"),
@@ -500,7 +505,7 @@ impl Run {
     pub(crate) fn reader_snap_read(&mut self, i: usize) {
         let j = self.below(self.readers[i].1.len() as u64) as usize;
         let (tree, snaps) = &mut self.readers[i];
-        let verdict = snapshot_mismatch(tree, &snaps[j]);
+        let verdict = read_checked(tree, &snaps[j], &mut self.counts);
         must_read(self, verdict, &format!("reader {i} snapshot read"));
         self.counts.bump("reader snapshot read");
     }
@@ -579,7 +584,7 @@ impl Run {
                     id,
                     state: self.committed.clone(),
                 };
-                let verdict = snapshot_mismatch(&mut tree, &snap);
+                let verdict = read_checked(&mut tree, &snap, &mut self.counts);
                 must_read(self, verdict, "pre-recovery snapshot");
                 self.counts.bump("pre-recovery reader snapshot read");
             }
@@ -656,7 +661,7 @@ impl Run {
                 id,
                 state: self.committed.clone(),
             };
-            let verdict = snapshot_mismatch(&mut self.readers[i].0, &snap);
+            let verdict = read_checked(&mut self.readers[i].0, &snap, &mut self.counts);
             must_read(self, verdict, "reader at finish");
             let r = self.readers[i].0.commit(id);
             self.ok(r, "reader snapshot end after finish");

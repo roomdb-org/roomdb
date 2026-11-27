@@ -230,6 +230,11 @@ impl<F: VfsFile> Pager<F> {
     /// bytes fail their checksum, which means a checkpoint is writing the page right
     /// now (or it is damaged). A page the file does not hold yet reads as zeros, which
     /// is its state before any change.
+    /// Bytes per page.
+    pub(crate) fn page_size(&self) -> usize {
+        self.page_size
+    }
+
     pub(crate) fn read_stable(&mut self, id: PageId) -> Result<Option<Vec<u8>>> {
         let (image, valid) = self.read_raw(id)?;
         if valid {
