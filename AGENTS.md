@@ -45,8 +45,10 @@ These come from the design doc. Where the code does not yet match, [Status](#sta
 
 Files for one database at `path`: `path` (data), `path-wal` and `path-wal-b` (two log files;
 the active one is named by the control file), `path-ctl` (control file), `path-lock` (write
-lease), `path-shm` (coordination region), and `path-slot-N` for N in 0..64 (one lock per open
-process).
+lease), `path-shm` (coordination region), and `path-slot-N` for N in 0..64. Each open handle holds
+one lock, on its own slot file. A handle opens another slot file only to claim it or to probe its
+liveness, so a reader holds about five files. At most 64 handles can be open at once per database,
+and a 65th fails with `TooManyProcesses`.
 
 Mechanisms the code relies on:
 

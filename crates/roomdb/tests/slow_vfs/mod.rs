@@ -10,6 +10,7 @@ use roomdb_common::{LockMode, SharedRegion, Vfs, VfsFile};
 /// Wraps a `Vfs` or a file. Each `read_at` on the file at `slow_path` sleeps for `pause` first.
 /// Other files pass through unpaused, unless the wrapper was made with [`Slow::all`], which
 /// pauses every file.
+#[derive(Clone)]
 pub(crate) struct Slow<T> {
     inner: T,
     pause: Duration,

@@ -129,8 +129,11 @@ fn run_pin_hook(point: PinPoint) {
 /// This process's attachment to a database's coordination state.
 pub(crate) struct Coord<V: Vfs> {
     region: Box<dyn SharedRegion>,
-    /// A handle to every slot file. The handle at `slot` holds this process's lock.
-    slots: Vec<V::File>,
+    /// The file system and database path, to open another slot file when a liveness probe needs it.
+    vfs: V,
+    path: String,
+    /// This handle's own slot file. Its lock is held for as long as the handle lives.
+    own: V::File,
     slot: usize,
     /// Age, in monotonic nanoseconds, after which a reader's pin is expired. Only the
     /// lease holder uses it.
@@ -152,15 +155,13 @@ impl<V: Vfs> Coord<V> {
         let region = shm.map_shared(REGION_LEN)?;
         drop(shm);
 
-        let mut slots = Vec::with_capacity(MAX_SLOTS);
+        // Every slot file is created once, here. A handle opens only the slot it claims, and the
+        // others only when a liveness probe needs them.
         for index in 0..MAX_SLOTS {
             let name = slot_name(path, index);
-            let handle = if vfs.exists(&name)? {
-                vfs.open(&name)?
-            } else {
-                vfs.create(&name)?
-            };
-            slots.push(handle);
+            if !vfs.exists(&name)? {
+                drop(vfs.create(&name)?);
+            }
         }
         vfs.sync_dir(parent_dir(path))?;
 
@@ -185,10 +186,12 @@ impl<V: Vfs> Coord<V> {
         // snapshot exists until this writer publishes one.
         region.atomic_u64(SAFE_AT).store(0, SeqCst);
 
-        let slot = claim(&mut slots)?;
+        let (slot, own) = claim(vfs, path)?;
         let coord = Self {
             region,
-            slots,
+            vfs: vfs.clone(),
+            path: path.to_owned(),
+            own,
             slot,
             max_age,
         };
@@ -214,14 +217,12 @@ impl<V: Vfs> Coord<V> {
             ));
         }
 
-        let mut slots = Vec::with_capacity(MAX_SLOTS);
-        for index in 0..MAX_SLOTS {
-            slots.push(vfs.open(&slot_name(path, index))?);
-        }
-        let slot = claim(&mut slots)?;
+        let (slot, own) = claim(vfs, path)?;
         let coord = Self {
             region,
-            slots,
+            vfs: vfs.clone(),
+            path: path.to_owned(),
+            own,
             slot,
             // A reader never sweeps, so its limit is never used.
             max_age: u64::MAX,
@@ -360,7 +361,7 @@ impl<V: Vfs> Coord<V> {
 
     /// Current monotonic time, from the same clock every process uses.
     pub(crate) fn now(&self) -> u64 {
-        self.slots[self.slot].monotonic_nanos()
+        self.own.monotonic_nanos()
     }
 
     /// Expires every reader pinned for longer than the age limit. Each pin is replaced
@@ -444,10 +445,15 @@ impl<V: Vfs> Coord<V> {
         Ok(lowest)
     }
 
-    /// Whether another process holds the slot's lock. A free lock is taken and released
-    /// at once, which proves the owner is gone.
+    /// Whether another process holds the slot's lock. The slot file is opened for this probe and
+    /// closed after it. A free lock is taken and released at once, which proves the owner is gone.
+    /// A slot with no file has no owner.
     fn is_live(&mut self, index: usize) -> Result<bool> {
-        let handle = &mut self.slots[index];
+        let mut handle = match self.vfs.open(&slot_name(&self.path, index)) {
+            Ok(handle) => handle,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
         match handle.lock(LockMode::Shared) {
             Ok(()) => {
                 handle.unlock()?;
@@ -466,11 +472,14 @@ impl<V: Vfs> Drop for Coord<V> {
     }
 }
 
-/// Takes the first free slot whose lock this process can get.
-fn claim<F: VfsFile>(slots: &mut [F]) -> Result<usize> {
-    for (index, handle) in slots.iter_mut().enumerate() {
+/// Claims the first free slot. Each slot file is opened in turn and its exclusive lock taken. A
+/// slot that is held is closed again. Returns the slot's index and its open file, which holds the
+/// lock.
+fn claim<V: Vfs>(vfs: &V, path: &str) -> Result<(usize, V::File)> {
+    for index in 0..MAX_SLOTS {
+        let mut handle = vfs.open(&slot_name(path, index))?;
         match handle.lock(LockMode::Exclusive) {
-            Ok(()) => return Ok(index),
+            Ok(()) => return Ok((index, handle)),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
         }

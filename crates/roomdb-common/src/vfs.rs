@@ -9,7 +9,9 @@ use std::sync::atomic::AtomicU64;
 /// A file's name is part of the directory, not of the file. After [`Vfs::create`]
 /// or [`Vfs::remove`], the change is only guaranteed to survive a crash once
 /// [`Vfs::sync_dir`] returns `Ok`.
-pub trait Vfs {
+/// A file system. Implementations are cheap to clone: a handle keeps its own copy so it can open
+/// files after the call that created it.
+pub trait Vfs: Clone {
     /// Handle to an open file.
     type File: VfsFile;
 
