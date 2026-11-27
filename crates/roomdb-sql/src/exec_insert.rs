@@ -1,0 +1,45 @@
+//! INSERT: evaluates and checks every row, then writes them in order.
+
+use roomdb_common::Vfs;
+use roomdb_storage::{BTree, TxnId};
+
+use crate::bound_insert::BoundInsert;
+use crate::eval::eval;
+use crate::exec_error::ExecResult;
+use crate::row_ops::insert_row;
+use crate::row_schema::RowSchema;
+use crate::value::Value;
+
+/// Runs an INSERT inside `txn` and returns the number of rows written.
+///
+/// Every value expression is evaluated, and every full row is checked for type and NOT NULL, before
+/// the first write. A column that the statement does not name gets NULL. A run-time error or a
+/// type or NOT NULL error therefore leaves nothing written. A duplicate key or a unique value can
+/// still stop the statement after earlier rows are written, so the caller must roll back after an
+/// error.
+pub(crate) fn insert<V: Vfs>(
+    tree: &mut BTree<V>,
+    txn: TxnId,
+    insert: &BoundInsert,
+) -> ExecResult<u64> {
+    let name = &insert.table.name;
+    let width = insert.table.columns.len();
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(insert.rows.len());
+    for exprs in &insert.rows {
+        let mut row = vec![Value::Null; width];
+        for (expr, &column) in exprs.iter().zip(&insert.columns) {
+            row[column] = eval(expr, &[])?;
+        }
+        rows.push(row);
+    }
+
+    let schema = RowSchema::load(tree, txn, name)?;
+    for row in &rows {
+        schema.checked_row(row)?;
+    }
+
+    for row in &rows {
+        insert_row(tree, txn, name, row)?;
+    }
+    Ok(rows.len() as u64)
+}
