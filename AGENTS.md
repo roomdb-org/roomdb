@@ -149,8 +149,9 @@ runs with no transaction open in the process (the trim is logged, then the file 
 - Freeing free pages in the middle of the data file. Only the run of free pages at the end of
   the file is returned, and a live page above a free page blocks the rest.
 - A reader's snapshot has no cross-process write-skew protection beyond the safe-snapshot gate.
-- SQL binding, planning and execution (M4 phases 2 and 3). The parser is built (`roomdb-sql`).
-  Range iteration is part of phase 2.
+- SQL planning and execution (M4 phase 3), and the transactional catalog and range iteration
+  (M4 phase 2). The parser (`roomdb-sql`) and the binder and catalog model are built.
+  A bound statement is valid only for the catalog it was bound against.
 - The v2 wire protocol and the C API.
 - `get` returns a whole value. Only `get_chunks` (on `BTree`, `Transaction` and `Snapshot`) streams a value, and `Database` and `ReadOnly` have no streaming read. A chain belongs to one stored version: purge frees the chains
   of versions it cuts, a rolled-back put frees the chain it wrote, and `check` counts every
