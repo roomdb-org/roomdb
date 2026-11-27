@@ -8,50 +8,13 @@
 //! sqlparser field is a compile error here, not a silent change.
 
 use sqlparser::ast as sp;
-use sqlparser::dialect::Dialect;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::ast;
+use crate::drop_flags::DropFlags;
 use crate::error::{Error, Position, Result};
-
-/// The RoomDB dialect. It accepts ASCII identifiers and double-quoted identifiers only. Anything
-/// else, such as backticks or `$` names, is a tokenizer error.
-#[derive(Debug)]
-struct RoomDbDialect;
-
-impl Dialect for RoomDbDialect {
-    fn is_identifier_start(&self, ch: char) -> bool {
-        ch.is_ascii_alphabetic() || ch == '_'
-    }
-
-    fn is_identifier_part(&self, ch: char) -> bool {
-        ch.is_ascii_alphanumeric() || ch == '_'
-    }
-
-    fn is_delimited_identifier_start(&self, ch: char) -> bool {
-        ch == '"'
-    }
-
-    /// Lets `LIMIT offset, count` parse, so it can be refused by name rather than reported as a
-    /// syntax error.
-    fn supports_limit_comma(&self) -> bool {
-        true
-    }
-
-    /// Lets a name start with a digit, such as `1abc`, so the tokenizer reads it as one word.
-    /// [`refuse_lexical_forms`] then refuses it. Without this, sqlparser reads `1abc` as the
-    /// number `1` with the alias `abc`.
-    fn supports_numeric_prefix(&self) -> bool {
-        true
-    }
-
-    /// Lets `0x1F`, `0o17` and `0b101` tokenize as numbers, so [`refuse_lexical_forms`] can refuse
-    /// them by name. Without this they become blobs, the same as `x'1F'`, which stays a blob.
-    fn supports_non_decimal_integer_literals(&self) -> bool {
-        true
-    }
-}
+use crate::room_db_dialect::RoomDbDialect;
 
 /// Parses a script into RoomDB statements.
 pub(crate) fn parse(sql: &str) -> Result<Vec<ast::Statement>> {
@@ -64,7 +27,7 @@ pub(crate) fn parse(sql: &str) -> Result<Vec<ast::Statement>> {
 /// with a digit (`1abc`), which is a syntax error in standard SQL, and a hexadecimal, octal or
 /// binary integer (`0x1F`), which RoomDB does not support. Runs on the tokens alone, so the
 /// positions are the tokenizer's. If the tokenizer fails, the parser reports that error instead.
-fn refuse_lexical_forms(sql: &str) -> Result<()> {
+pub(crate) fn refuse_lexical_forms(sql: &str) -> Result<()> {
     let mut tokenizer = Tokenizer::new(&RoomDbDialect, sql);
     let Ok(tokens) = tokenizer.tokenize_with_location() else {
         return Ok(());
@@ -726,14 +689,6 @@ fn create_index(ci: &sp::CreateIndex) -> Result<ast::CreateIndex> {
     })
 }
 
-struct DropFlags {
-    cascade: bool,
-    restrict: bool,
-    purge: bool,
-    temporary: bool,
-    on_table: bool,
-}
-
 fn drop_statement(
     object_type: &sp::ObjectType,
     if_exists: bool,
@@ -1172,7 +1127,7 @@ fn from_clause(twj: &sp::TableWithJoins) -> Result<ast::FromClause> {
     })
 }
 
-fn join(item: &sp::Join) -> Result<ast::Join> {
+pub(crate) fn join(item: &sp::Join) -> Result<ast::Join> {
     let sp::Join {
         relation,
         global,
@@ -1526,7 +1481,7 @@ fn literal(value: &sp::Value) -> Result<ast::Literal> {
     })
 }
 
-fn number(text: &str) -> Result<ast::Literal> {
+pub(crate) fn number(text: &str) -> Result<ast::Literal> {
     if text.contains(['.', 'e', 'E']) {
         let value: f64 = text
             .parse()

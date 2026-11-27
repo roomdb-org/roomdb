@@ -20,10 +20,36 @@ mod tuple;
 mod wal;
 
 #[cfg(test)]
-mod tests;
-
+mod counts_tests;
+mod cursor;
+mod frame;
+mod header;
+mod limits;
 #[cfg(test)]
-mod tests_power;
+mod mslot_tests;
+mod open_snapshot;
+mod os_file;
+mod os_region;
+mod os_vfs;
+mod purge_stats;
+mod read_state;
+mod reader;
+mod removal;
+#[cfg(test)]
+mod run_tests;
+#[cfg(test)]
+mod slot_model_tests;
+#[cfg(test)]
+mod slot_tests;
+#[cfg(test)]
+mod snap_tests;
+mod span;
+mod split;
+mod state;
+mod system_clock;
+mod tuple_header;
+#[cfg(test)]
+mod wslot_tests;
 
 pub use btree::{BTree, Isolation, PurgeStats};
 pub use pager::{MAX_PAGE_SIZE, MIN_PAGE_SIZE, PageId};

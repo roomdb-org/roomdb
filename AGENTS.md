@@ -39,7 +39,7 @@ These come from the design doc. Where the code does not yet match, [Status](#sta
 | Crate | Role |
 |---|---|
 | `crates/roomdb-common` | `Vfs` and `VfsFile` traits, `Error`, and the `Clock`, `Rng` and `Task` traits |
-| `crates/roomdb-storage` | Pager, WAL, control file, engine, B+tree, coordination, and the OS backend (`os.rs`) |
+| `crates/roomdb-storage` | Pager, WAL, control file, engine, B+tree, coordination, and the OS backend (`os.rs`, `os_vfs.rs`, `os_file.rs`, `os_region.rs`, `system_clock.rs`) |
 | `crates/roomdb-sim` | Deterministic simulator: `SimVfs`, crash modes, `SplitMix64`, `SimClock` |
 | `crates/roomdb` | Public facade: `Database`, `Transaction`, `Snapshot`, `ReadOnly`, `Options` |
 
@@ -94,12 +94,24 @@ Mechanisms the code relies on:
 - **Toolchain.** `rust-toolchain.toml` pins Rust 1.100.0 with clippy and rustfmt. Edition 2024,
   resolver 3.
 - **Lints.** `unsafe_code` is denied workspace-wide. `roomdb-storage` and `roomdb-sim` forbid or
-  deny it at the crate root. `unsafe` appears only in `crates/roomdb-storage/src/os.rs`, for
-  `flock`, `mmap`, `munmap` and `clock_gettime`, each with a `SAFETY:` comment.
+  deny it at the crate root. `unsafe` appears only in `crates/roomdb-storage/src/os.rs` and
+  `os_region.rs`, for `flock`, `mmap`, `munmap` and `clock_gettime`, each with a `SAFETY:` comment.
 - **Determinism.** `clippy.toml` disallows `std::fs::File::open`, `File::create`,
   `remove_file`, `Instant::now`, `SystemTime::now`, `thread::spawn`, `thread::sleep`, and the
-  `HashMap` and `HashSet` types. Use `BTreeMap` and `BTreeSet`. Only `os.rs` may touch the OS
-  directly, and it carries a module-level `allow`.
+  `HashMap` and `HashSet` types. Use `BTreeMap` and `BTreeSet`. Only the OS backend may touch the OS
+  directly: `os.rs`, `os_vfs.rs`, `os_file.rs`, `os_region.rs` and `system_clock.rs` in
+  `roomdb-storage`. Each carries a module-level `allow`.
+- **Layout.** Each source file declares at most one struct, with its `impl` blocks. The file is
+  named after the struct in snake_case (`Pager` in `pager.rs`, `SimVfs` in `sim_vfs.rs`). All
+  source files sit flat in their crate's `src` directory. Enums, traits and free functions may
+  share a file with a struct. Test-only helper structs get their own `#[cfg(test)]` file in the
+  same flat directory.
+- **Test code.** Unit tests for a struct go in `{struct_name}_tests.rs`, beside its source file.
+  The source file declares them as `#[cfg(test)] #[path = "{struct_name}_tests.rs"] mod tests;`,
+  so the tests are a child module and can use the file's private items. A file with no struct
+  uses `{file_stem}_tests.rs`. A test goes with the struct whose public method it calls, so a
+  test that drives several structs belongs to the one at the top of the call. Integration tests under `crates/*/tests/` exercise the public API
+  and stay there. Each of those files still declares at most one struct.
 - **Simulation.** Tests open several `BTree` handles on one `SimVfs` to act as several
   processes. Simulation tests do not use threads. Use `SimVfs::crash` for crashes and
   `advance_clock` for time.

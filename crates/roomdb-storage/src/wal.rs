@@ -6,6 +6,7 @@
 
 use roomdb_common::{Error, Result, VfsFile};
 
+use crate::cursor::Cursor;
 use crate::pager::{PageId, corrupt, le32, le64};
 
 /// Log sequence number: the position of a record in the logical log.
@@ -276,41 +277,6 @@ fn put_u64(b: &mut Vec<u8>, v: u64) {
 fn put_bytes(b: &mut Vec<u8>, bytes: &[u8]) {
     put_u32(b, bytes.len() as u32);
     b.extend_from_slice(bytes);
-}
-
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl Cursor<'_> {
-    fn take(&mut self, n: usize) -> Result<&[u8]> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .filter(|&end| end <= self.bytes.len())
-            .ok_or_else(|| corrupt("record is truncated"))?;
-        let slice = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u32(&mut self) -> Result<u32> {
-        Ok(le32(self.take(4)?))
-    }
-
-    fn u64(&mut self) -> Result<u64> {
-        Ok(le64(self.take(8)?))
-    }
-
-    fn bytes(&mut self) -> Result<Vec<u8>> {
-        let n = self.u32()? as usize;
-        Ok(self.take(n)?.to_vec())
-    }
 }
 
 /// The log. Appends go to the end of the active file; `flush` makes them durable.

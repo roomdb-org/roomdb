@@ -1,35 +1,35 @@
 //! Storage tests, including the crash suite: committed data survives every crash,
 //! uncommitted data never does, and interleaved transactions never disturb each other.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use proptest::prelude::*;
 use roomdb_common::{Error, LockMode, Rng, Vfs, VfsFile};
 use roomdb_sim::{CrashMode, SimVfs, SplitMix64};
 
-use crate::tuple::TupleHeader;
+use crate::slot_model_tests::SlotModel;
 use crate::{BTree, TxnId};
 
-const PATH: &str = "db";
-const PAGE: u32 = 4096;
-const SLOTS: usize = 3;
+pub(crate) const PATH: &str = "db";
+pub(crate) const PAGE: u32 = 4096;
+pub(crate) const SLOTS: usize = 3;
 /// Stands in for a transaction id that is not open. The engine must reject it.
-const DEAD: TxnId = u64::MAX;
+pub(crate) const DEAD: TxnId = u64::MAX;
 
-fn model_entries(model: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn model_entries(model: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> {
     model.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
 /// How a crash treats unsynced writes.
 #[derive(Debug, Clone, Copy)]
-enum Pick {
+pub(crate) enum Pick {
     Drop,
     Keep(u64),
     Torn(u64),
 }
 
 impl Pick {
-    fn mode(self) -> CrashMode {
+    pub(crate) fn mode(self) -> CrashMode {
         match self {
             Pick::Drop => CrashMode::DropUnsynced,
             Pick::Keep(s) => CrashMode::KeepRandom(s),
@@ -39,7 +39,7 @@ impl Pick {
 }
 
 #[derive(Debug, Clone)]
-enum Op {
+pub(crate) enum Op {
     /// Starts a transaction in a slot. Ignored if the slot is busy.
     Begin(usize),
     Commit(usize),
@@ -53,18 +53,18 @@ enum Op {
     Check,
 }
 
-fn key() -> impl Strategy<Value = Vec<u8>> {
+pub(crate) fn key() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
         9 => prop::collection::vec(prop::sample::select(vec![b'a', b'b', b'c', 0u8, 0xFFu8]), 0..=12),
         1 => prop::collection::vec(any::<u8>(), 0..=512),
     ]
 }
 
-fn value() -> impl Strategy<Value = Vec<u8>> {
+pub(crate) fn value() -> impl Strategy<Value = Vec<u8>> {
     prop::collection::vec(any::<u8>(), 0..=1024)
 }
 
-fn pick() -> impl Strategy<Value = Pick> {
+pub(crate) fn pick() -> impl Strategy<Value = Pick> {
     prop_oneof![
         Just(Pick::Drop),
         any::<u64>().prop_map(Pick::Keep),
@@ -72,11 +72,11 @@ fn pick() -> impl Strategy<Value = Pick> {
     ]
 }
 
-fn slot() -> impl Strategy<Value = usize> {
+pub(crate) fn slot() -> impl Strategy<Value = usize> {
     0..SLOTS
 }
 
-fn op() -> impl Strategy<Value = Op> {
+pub(crate) fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         3 => slot().prop_map(Op::Begin),
         3 => slot().prop_map(Op::Commit),
@@ -91,18 +91,9 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-/// Model state for one open transaction. `touched` is every key it has written, which it
-/// locks. `snapshot` is the committed state when it began, which it reads for other keys.
-#[derive(Debug, Default)]
-struct SlotModel {
-    id: Option<TxnId>,
-    touched: BTreeSet<Vec<u8>>,
-    snapshot: BTreeMap<Vec<u8>, Vec<u8>>,
-}
-
 /// Forgets a transaction the tree has rolled back, and reverts the keys it wrote to their
 /// committed values. Used on rollback and on any conflict the lock model does not predict.
-fn revert_slot(
+pub(crate) fn revert_slot(
     slot: &mut SlotModel,
     committed: &BTreeMap<Vec<u8>, Vec<u8>>,
     live: &mut BTreeMap<Vec<u8>, Vec<u8>>,
@@ -295,7 +286,7 @@ proptest! {
 }
 
 #[test]
-fn rollback_of_one_transaction_leaves_neighbours_in_the_same_pages_intact() {
+pub(crate) fn rollback_of_one_transaction_leaves_neighbours_in_the_same_pages_intact() {
     // Keys share leaves, so byte-level undo would corrupt the neighbour. Logical undo must not.
     let vfs = SimVfs::new();
     let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
@@ -320,7 +311,7 @@ fn rollback_of_one_transaction_leaves_neighbours_in_the_same_pages_intact() {
 }
 
 #[test]
-fn writes_lock_keys_and_reads_see_the_snapshot() {
+pub(crate) fn writes_lock_keys_and_reads_see_the_snapshot() {
     let vfs = SimVfs::new();
     let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
     let a = tree.begin().unwrap();
@@ -337,123 +328,6 @@ fn writes_lock_keys_and_reads_see_the_snapshot() {
     let c = tree.begin().unwrap();
     assert_eq!(tree.get(c, b"k").unwrap(), Some(b"1".to_vec()));
     tree.commit(c).unwrap();
-}
-
-/// Serializable snapshot isolation: the anomalies it must refuse, and the ones it must allow.
-mod serializable {
-    use crate::btree::BTree;
-    use roomdb_common::Error;
-    use roomdb_sim::SimVfs;
-
-    const PAGE: u32 = 4096;
-
-    /// Write skew: each transaction reads both keys, then writes one of them. Under plain
-    /// snapshot isolation both would commit, and no serial order gives that result.
-    #[test]
-    fn write_skew_is_refused() {
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, "db", PAGE, 8).unwrap();
-        let setup = tree.begin().unwrap();
-        tree.put(setup, b"a", b"1").unwrap();
-        tree.put(setup, b"b", b"1").unwrap();
-        tree.commit(setup).unwrap();
-
-        let t1 = tree.begin().unwrap();
-        let t2 = tree.begin().unwrap();
-        for t in [t1, t2] {
-            assert_eq!(tree.get(t, b"a").unwrap(), Some(b"1".to_vec()));
-            assert_eq!(tree.get(t, b"b").unwrap(), Some(b"1".to_vec()));
-        }
-        tree.put(t1, b"a", b"0").unwrap();
-        assert!(
-            matches!(tree.put(t2, b"b", b"0"), Err(Error::Conflict(_))),
-            "the second writer must be refused"
-        );
-        tree.rollback(t2).unwrap();
-        tree.commit(t1).unwrap();
-
-        let check = tree.begin_snapshot().unwrap();
-        assert_eq!(tree.get(check, b"a").unwrap(), Some(b"0".to_vec()));
-        assert_eq!(tree.get(check, b"b").unwrap(), Some(b"1".to_vec()));
-        tree.commit(check).unwrap();
-    }
-
-    /// Transactions that touch disjoint keys have no dependency between them, so both commit.
-    #[test]
-    fn disjoint_transactions_both_commit() {
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, "db", PAGE, 8).unwrap();
-        let t1 = tree.begin().unwrap();
-        let t2 = tree.begin().unwrap();
-        assert_eq!(tree.get(t1, b"a").unwrap(), None);
-        assert_eq!(tree.get(t2, b"c").unwrap(), None);
-        tree.put(t1, b"b", b"1").unwrap();
-        tree.put(t2, b"d", b"2").unwrap();
-        tree.commit(t1).unwrap();
-        tree.commit(t2).unwrap();
-    }
-
-    /// First committer wins: a write to a key that changed after the transaction began is refused.
-    #[test]
-    fn first_committer_wins() {
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, "db", PAGE, 8).unwrap();
-        let t1 = tree.begin().unwrap();
-        let t2 = tree.begin().unwrap();
-        tree.put(t2, b"k", b"second").unwrap();
-        tree.commit(t2).unwrap();
-        assert!(matches!(
-            tree.put(t1, b"k", b"first"),
-            Err(Error::Conflict(_))
-        ));
-        tree.rollback(t1).unwrap();
-        let check = tree.begin().unwrap();
-        assert_eq!(tree.get(check, b"k").unwrap(), Some(b"second".to_vec()));
-        tree.commit(check).unwrap();
-    }
-
-    /// A read that skips a version written before the read began is a dependency too. Here
-    /// `r` reads `x` at its old value after `w` wrote and committed it, then writes `y`, which
-    /// `w` read. Each must serialize before the other, so `r`'s write is refused.
-    #[test]
-    fn reading_an_overwritten_version_is_a_dependency() {
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, "db", PAGE, 8).unwrap();
-        let setup = tree.begin().unwrap();
-        tree.put(setup, b"x", b"0").unwrap();
-        tree.put(setup, b"y", b"0").unwrap();
-        tree.commit(setup).unwrap();
-
-        let w = tree.begin().unwrap();
-        assert_eq!(tree.get(w, b"y").unwrap(), Some(b"0".to_vec()));
-        let r = tree.begin().unwrap();
-        tree.put(w, b"x", b"1").unwrap();
-        tree.commit(w).unwrap();
-        assert_eq!(tree.get(r, b"x").unwrap(), Some(b"0".to_vec()));
-        assert!(
-            matches!(tree.put(r, b"y", b"1"), Err(Error::Conflict(_))),
-            "the reader's write must be refused"
-        );
-        tree.rollback(r).unwrap();
-    }
-
-    /// Committed transactions that nothing overlaps are forgotten, so tracking stays small.
-    #[test]
-    fn dependency_tracking_is_pruned_after_commits() {
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, "db", PAGE, 8).unwrap();
-        for i in 0..500u32 {
-            let t = tree.begin().unwrap();
-            assert_eq!(tree.get(t, &i.to_be_bytes()).unwrap(), None);
-            tree.put(t, &i.to_be_bytes(), b"v").unwrap();
-            tree.commit(t).unwrap();
-        }
-        assert!(
-            tree.ssi_tracked() <= 2,
-            "tracking holds {} transactions",
-            tree.ssi_tracked()
-        );
-    }
 }
 
 /// The three isolation levels: what each one sees and refuses, and that key locks hold at every level.
@@ -961,7 +835,7 @@ mod isolation_levels {
 }
 
 #[test]
-fn uncommitted_changes_written_by_a_checkpoint_are_undone_after_a_crash() {
+pub(crate) fn uncommitted_changes_written_by_a_checkpoint_are_undone_after_a_crash() {
     for seed in 0..20 {
         let vfs = SimVfs::new();
         let mut tree = BTree::create(&vfs, PATH, PAGE, 4).unwrap();
@@ -988,7 +862,7 @@ fn uncommitted_changes_written_by_a_checkpoint_are_undone_after_a_crash() {
 }
 
 #[test]
-fn committed_data_survives_torn_page_writes() {
+pub(crate) fn committed_data_survives_torn_page_writes() {
     // Small cache, so eviction writes pages without syncing them. A crash then tears
     // some of those writes. Full page images in the log must repair them.
     for seed in 0..50 {
@@ -1027,7 +901,7 @@ fn committed_data_survives_torn_page_writes() {
 }
 
 #[test]
-fn thirty_thousand_keys_split_delete_and_survive_crash() {
+pub(crate) fn thirty_thousand_keys_split_delete_and_survive_crash() {
     let vfs = SimVfs::new();
     let mut tree = BTree::create(&vfs, PATH, PAGE, 32).unwrap();
     let n = 30_000u32;
@@ -1080,7 +954,7 @@ fn thirty_thousand_keys_split_delete_and_survive_crash() {
 }
 
 #[test]
-fn writes_need_a_transaction_and_ids_are_checked() {
+pub(crate) fn writes_need_a_transaction_and_ids_are_checked() {
     let vfs = SimVfs::new();
     let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
     assert!(matches!(
@@ -1099,7 +973,7 @@ fn writes_need_a_transaction_and_ids_are_checked() {
 }
 
 #[test]
-fn limits_and_page_sizes_are_enforced() {
+pub(crate) fn limits_and_page_sizes_are_enforced() {
     let vfs = SimVfs::new();
     assert!(matches!(
         BTree::create(&vfs, "a", 3000, 8),
@@ -1131,282 +1005,10 @@ fn limits_and_page_sizes_are_enforced() {
 }
 
 #[test]
-fn creating_over_an_existing_file_fails() {
+pub(crate) fn creating_over_an_existing_file_fails() {
     let vfs = SimVfs::new();
     BTree::create(&vfs, PATH, PAGE, 8).unwrap();
     assert!(BTree::create(&vfs, PATH, PAGE, 8).is_err());
-}
-
-#[allow(clippy::disallowed_methods)]
-mod os_backend {
-    use super::*;
-    use crate::os::OsVfs;
-
-    #[test]
-    fn monotonic_clock_is_shared_and_never_goes_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("clock.room");
-        std::fs::write(&path, b"x").unwrap();
-        let p = path.to_str().unwrap();
-        let vfs = OsVfs;
-        let a = vfs.open(p).unwrap();
-        let b = vfs.open(p).unwrap();
-        let first = a.monotonic_nanos();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let second = b.monotonic_nanos();
-        assert!(
-            second >= first + 4_000_000,
-            "clock did not advance: {first} -> {second}"
-        );
-    }
-
-    #[test]
-    fn coordination_is_shared_between_open_handles() {
-        use crate::coord::Coord;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.room");
-        let p = path.to_str().unwrap();
-        let vfs = OsVfs;
-        // Two attachments in one process are two open files, so they are two processes
-        // as far as flock and the shared mapping are concerned.
-        let age = crate::btree::DEFAULT_MAX_TRANSACTION_AGE_NANOS;
-        let mut writer = Coord::attach(&vfs, p, age).unwrap();
-        let reader = Coord::attach(&vfs, p, age).unwrap();
-        writer.set_stable(100);
-        reader.publish_snapshot(100);
-        writer.set_stable(200);
-        assert_eq!(writer.purge_horizon().unwrap(), 100);
-        reader.clear_snapshot();
-        assert_eq!(writer.purge_horizon().unwrap(), 200);
-    }
-
-    #[test]
-    fn round_trips_through_the_real_file_system() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.room");
-        let p = path.to_str().unwrap();
-        let vfs = OsVfs;
-        {
-            let mut tree = BTree::create(&vfs, p, 8192, 16).unwrap();
-            let t = tree.begin().unwrap();
-            for i in 0..2000u32 {
-                tree.put(t, &i.to_be_bytes(), &[i as u8; 64]).unwrap();
-            }
-            tree.commit(t).unwrap();
-            tree.checkpoint().unwrap();
-        }
-        let mut tree = BTree::open(&vfs, p, 16).unwrap();
-        tree.check().unwrap();
-        assert_eq!(tree.entries().unwrap().len(), 2000);
-        let t = tree.begin().unwrap();
-        assert_eq!(
-            tree.get(t, &7u32.to_be_bytes()).unwrap(),
-            Some(vec![7u8; 64])
-        );
-        tree.commit(t).unwrap();
-    }
-
-    #[test]
-    fn committed_work_survives_reopen_without_a_checkpoint() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.room");
-        let p = path.to_str().unwrap();
-        let vfs = OsVfs;
-        {
-            let mut tree = BTree::create(&vfs, p, PAGE, 8).unwrap();
-            let t = tree.begin().unwrap();
-            tree.put(t, b"k", b"v").unwrap();
-            tree.commit(t).unwrap();
-        }
-        let mut tree = BTree::open(&vfs, p, 8).unwrap();
-        assert_eq!(
-            tree.entries().unwrap(),
-            vec![(b"k".to_vec(), b"v".to_vec())]
-        );
-    }
-
-    #[test]
-    fn corrupted_page_is_reported_not_returned() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.room");
-        let p = path.to_str().unwrap();
-        let vfs = OsVfs;
-        {
-            let mut tree = BTree::create(&vfs, p, PAGE, 8).unwrap();
-            let t = tree.begin().unwrap();
-            tree.put(t, b"k", b"v").unwrap();
-            tree.commit(t).unwrap();
-            tree.checkpoint().unwrap();
-        }
-        // Page 1 is the root leaf and starts at offset `PAGE`. Flip one bit in its body.
-        // The checkpoint is recent, so recovery does not rewrite page 1 from the log.
-        let mut bytes = std::fs::read(p).unwrap();
-        bytes[PAGE as usize + 40] ^= 0x01;
-        std::fs::write(p, bytes).unwrap();
-
-        let mut tree = BTree::open(&vfs, p, 8).unwrap();
-        let t = tree.begin().unwrap();
-        assert!(matches!(tree.get(t, b"k"), Err(Error::Corrupt(_))));
-    }
-}
-
-mod tuple_headers {
-    use super::*;
-
-    #[test]
-    fn each_write_records_its_transaction_and_reads_return_payloads() {
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
-        let a = tree.begin().unwrap();
-        tree.put(a, b"k", b"first").unwrap();
-        tree.commit(a).unwrap();
-        assert_eq!(tree.writer_of(b"k").unwrap(), Some(a));
-
-        let b = tree.begin().unwrap();
-        tree.put(b, b"k", b"second").unwrap();
-        assert_eq!(tree.writer_of(b"k").unwrap(), Some(b));
-        tree.commit(b).unwrap();
-        assert_eq!(
-            tree.entries().unwrap(),
-            vec![(b"k".to_vec(), b"second".to_vec())]
-        );
-        assert_eq!(tree.writer_of(b"absent").unwrap(), None);
-    }
-
-    #[test]
-    fn largest_entries_still_split_into_pages() {
-        // Header adds 17 bytes per entry. Two largest entries (key 512, value 1024,
-        // header 17) must still fit one page after a split, so inserts keep working.
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, PATH, PAGE, 4).unwrap();
-        let t = tree.begin().unwrap();
-        for i in 0..60u32 {
-            let mut k = vec![0u8; 512];
-            k[..4].copy_from_slice(&i.to_be_bytes());
-            tree.put(t, &k, &[i as u8; 1024]).unwrap();
-        }
-        tree.commit(t).unwrap();
-        tree.check().unwrap();
-        assert_eq!(tree.entries().unwrap().len(), 60);
-    }
-}
-
-mod version_store {
-    use super::*;
-
-    fn payloads(chain: &[(TupleHeader, Vec<u8>)]) -> Vec<(TxnId, bool, Vec<u8>)> {
-        chain
-            .iter()
-            .map(|(h, p)| (h.writer, h.tombstone, p.clone()))
-            .collect()
-    }
-
-    #[test]
-    fn updates_and_deletes_keep_older_versions_reachable() {
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
-        let t1 = tree.begin().unwrap();
-        tree.put(t1, b"k", b"v1").unwrap();
-        tree.commit(t1).unwrap();
-        let t2 = tree.begin().unwrap();
-        tree.put(t2, b"k", b"v2").unwrap();
-        tree.commit(t2).unwrap();
-        let t3 = tree.begin().unwrap();
-        assert!(tree.delete(t3, b"k").unwrap());
-        tree.commit(t3).unwrap();
-
-        // A tombstone is the newest version; the key reads as absent.
-        assert_eq!(tree.entries().unwrap(), vec![]);
-        let chain = tree.version_chain(b"k").unwrap();
-        assert_eq!(
-            payloads(&chain),
-            vec![
-                (t3, true, vec![]),
-                (t2, false, b"v2".to_vec()),
-                (t1, false, b"v1".to_vec()),
-            ]
-        );
-        assert_eq!(
-            chain.last().unwrap().0.undo,
-            0,
-            "oldest version ends the chain"
-        );
-    }
-
-    #[test]
-    fn rolling_back_a_delete_restores_the_exact_version() {
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
-        let t1 = tree.begin().unwrap();
-        tree.put(t1, b"k", b"v1").unwrap();
-        tree.commit(t1).unwrap();
-        let before = tree.version_chain(b"k").unwrap();
-
-        let t2 = tree.begin().unwrap();
-        assert!(tree.delete(t2, b"k").unwrap());
-        tree.rollback(t2).unwrap();
-
-        assert_eq!(tree.version_chain(b"k").unwrap(), before);
-        assert_eq!(
-            tree.entries().unwrap(),
-            vec![(b"k".to_vec(), b"v1".to_vec())]
-        );
-    }
-
-    #[test]
-    fn deleting_twice_or_an_absent_key_writes_nothing() {
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
-        let t = tree.begin().unwrap();
-        assert!(!tree.delete(t, b"never").unwrap());
-        tree.put(t, b"k", b"v").unwrap();
-        assert!(tree.delete(t, b"k").unwrap());
-        assert!(!tree.delete(t, b"k").unwrap());
-        tree.commit(t).unwrap();
-        assert_eq!(tree.version_chain(b"k").unwrap().len(), 2);
-    }
-
-    #[test]
-    fn long_histories_span_many_undo_pages_and_survive_a_crash() {
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
-        for round in 0..200u32 {
-            let t = tree.begin().unwrap();
-            tree.put(t, b"hot", &vec![(round % 251) as u8; 900])
-                .unwrap();
-            tree.commit(t).unwrap();
-        }
-        let chain = tree.version_chain(b"hot").unwrap();
-        assert_eq!(chain.len(), 200, "every update kept its predecessor");
-        assert_eq!(chain[0].1, vec![199u8; 900]);
-        assert_eq!(chain[199].1, vec![0u8; 900]);
-        tree.check().unwrap();
-
-        drop(tree);
-        vfs.crash(CrashMode::Torn(11));
-        let mut tree = BTree::open(&vfs, PATH, 8).unwrap();
-        tree.check().unwrap();
-        assert_eq!(tree.version_chain(b"hot").unwrap().len(), 200);
-    }
-}
-
-#[test]
-fn regression_rollback_interrupted_by_a_torn_crash_keeps_the_free_list_sound() {
-    // Found by the interleaved model. The rollback's header change was torn off the
-    // log, so recovery undid it and then re-ran the inverse, which must see the
-    // restored header rather than its own stale copy.
-    let vfs = SimVfs::new();
-    let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
-    let a = tree.begin().unwrap();
-    let b = tree.begin().unwrap();
-    tree.put(b, &[b'a'; 12], &vec![7u8; 925]).unwrap();
-    tree.commit(a).unwrap();
-    tree.rollback(b).unwrap();
-    drop(tree);
-    vfs.crash(CrashMode::Torn(4664057492497843698));
-    let mut tree = BTree::open(&vfs, PATH, 8).unwrap();
-    tree.check().unwrap();
-    assert!(tree.entries().unwrap().is_empty());
 }
 
 mod snapshot_oracle {
@@ -1720,7 +1322,7 @@ mod snapshot_oracle {
 
 mod purge {
     use super::*;
-    use crate::tuple::TupleHeader;
+    use crate::tuple_header::TupleHeader;
 
     fn chain_len(tree: &mut BTree<SimVfs>, key: &[u8]) -> usize {
         tree.version_chain(key).unwrap().len()
@@ -1844,70 +1446,6 @@ mod purge {
     }
 }
 
-mod commit_table {
-    use super::*;
-
-    #[test]
-    fn purge_forgets_commits_that_no_version_refers_to() {
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
-        for i in 0..200u32 {
-            let t = tree.begin().unwrap();
-            tree.put(t, &i.to_be_bytes(), b"v").unwrap();
-            tree.commit(t).unwrap();
-        }
-        assert!(tree.commit_table_len() >= 200);
-        let stats = tree.purge().unwrap();
-        assert!(stats.commits_forgotten >= 200);
-        assert_eq!(
-            tree.commit_table_len(),
-            0,
-            "every value is frozen, so no writer is needed"
-        );
-        assert_eq!(tree.entries().unwrap().len(), 200);
-        tree.check().unwrap();
-    }
-
-    #[test]
-    fn writers_of_keys_still_locked_stay_in_the_table() {
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
-        let t = tree.begin().unwrap();
-        tree.put(t, b"k", b"committed").unwrap();
-        tree.commit(t).unwrap();
-        let writer = tree.begin().unwrap();
-        tree.put(writer, b"k", b"draft").unwrap();
-        tree.purge().unwrap();
-        // The locked key keeps its chain, so the committed writer it refers to must stay known.
-        assert_eq!(tree.commit_table_len(), 1);
-        tree.rollback(writer).unwrap();
-        assert_eq!(
-            tree.entries().unwrap(),
-            vec![(b"k".to_vec(), b"committed".to_vec())]
-        );
-        tree.check().unwrap();
-    }
-
-    #[test]
-    fn reopening_rebuilds_commits_and_purge_trims_them_again() {
-        let vfs = SimVfs::new();
-        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
-        for i in 0..50u32 {
-            let t = tree.begin().unwrap();
-            tree.put(t, &i.to_be_bytes(), b"v").unwrap();
-            tree.commit(t).unwrap();
-        }
-        tree.purge().unwrap();
-        drop(tree);
-        let mut tree = BTree::open(&vfs, PATH, 8).unwrap();
-        assert!(tree.commit_table_len() > 0, "rebuilt from the log");
-        tree.purge().unwrap();
-        assert_eq!(tree.commit_table_len(), 0);
-        assert_eq!(tree.entries().unwrap().len(), 50);
-        tree.check().unwrap();
-    }
-}
-
 mod write_lease {
     use super::*;
 
@@ -1964,7 +1502,7 @@ mod write_lease {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db.room");
         let p = path.to_str().unwrap();
-        let vfs = crate::os::OsVfs;
+        let vfs = crate::os_vfs::OsVfs;
         let first = BTree::create(&vfs, p, PAGE, 8).unwrap();
         assert!(matches!(BTree::open(&vfs, p, 8), Err(Error::Locked)));
         drop(first);
@@ -2352,978 +1890,6 @@ mod transaction_age {
     }
 }
 
-/// Truncating the log at checkpoints: what is cut, and what must still work after it.
-mod log_truncation {
-    use crate::btree::BTree;
-    use roomdb_sim::{CrashMode, SimVfs};
-
-    const PAGE: u32 = 4096;
-    const CACHE: usize = 16;
-
-    #[test]
-    fn checkpoint_truncates_the_log_and_recovery_still_works() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        let base_before = w.log_base();
-        for round in 0..20u32 {
-            let t = w.begin().unwrap();
-            for i in 0..50u32 {
-                w.put(t, &(round * 50 + i).to_be_bytes(), &[round as u8; 32])
-                    .unwrap();
-            }
-            w.commit(t).unwrap();
-            w.checkpoint().unwrap();
-        }
-        assert!(
-            w.log_base() > base_before,
-            "checkpoints did not truncate the log"
-        );
-        let expected = w.entries().unwrap();
-        drop(w);
-        vfs.crash(CrashMode::DropUnsynced);
-        let mut w = BTree::open(&vfs, "db", CACHE).unwrap();
-        w.check().unwrap();
-        assert_eq!(w.entries().unwrap(), expected);
-    }
-
-    #[test]
-    fn transaction_open_across_a_truncation_is_rolled_back_after_a_crash() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        let t = w.begin().unwrap();
-        w.put(t, b"loser", b"gone").unwrap();
-        // The checkpoint truncates the log, but must keep the open transaction's records.
-        w.checkpoint().unwrap();
-        for i in 0..200u32 {
-            let c = w.begin().unwrap();
-            w.put(c, &i.to_be_bytes(), b"kept").unwrap();
-            w.commit(c).unwrap();
-        }
-        w.checkpoint().unwrap();
-        drop(w);
-        vfs.crash(CrashMode::DropUnsynced);
-        let mut w = BTree::open(&vfs, "db", CACHE).unwrap();
-        w.check().unwrap();
-        assert_eq!(w.entries().unwrap().len(), 200);
-    }
-
-    #[test]
-    fn reader_follows_the_log_across_a_truncation() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        let t = w.begin().unwrap();
-        w.put(t, b"before", b"1").unwrap();
-        w.commit(t).unwrap();
-        w.checkpoint().unwrap();
-
-        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
-        let t = w.begin().unwrap();
-        w.put(t, b"after", b"2").unwrap();
-        w.commit(t).unwrap();
-        w.checkpoint().unwrap();
-        // The commit of `before` is now below the log's base, so the reader must take its
-        // status from the checkpoint.
-        assert!(w.log_base() > 1);
-
-        let s = r.begin_snapshot().unwrap();
-        assert_eq!(r.get(s, b"before").unwrap(), Some(b"1".to_vec()));
-        assert_eq!(r.get(s, b"after").unwrap(), Some(b"2".to_vec()));
-        r.commit(s).unwrap();
-    }
-
-    /// A checkpoint that fails after copying the log, before naming the copy, loses nothing:
-    /// the old log is still the active one, whatever the crash does to the copy.
-    #[test]
-    fn crash_between_the_log_copy_and_the_control_write_loses_nothing() {
-        for seed in 0..25u64 {
-            let vfs = SimVfs::new();
-            let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-            for round in 0..3u32 {
-                let t = w.begin().unwrap();
-                for i in 0..20u32 {
-                    w.put(t, &(round * 20 + i).to_be_bytes(), &[round as u8; 40])
-                        .unwrap();
-                }
-                w.commit(t).unwrap();
-            }
-            w.checkpoint().unwrap();
-            let t = w.begin().unwrap();
-            w.put(t, b"late", b"x").unwrap();
-            w.commit(t).unwrap();
-            let expected = w.entries().unwrap();
-
-            w.fail_next_checkpoint_after_copy();
-            assert!(w.checkpoint().is_err(), "the copy did not happen");
-            drop(w);
-            vfs.crash(CrashMode::Torn(seed));
-
-            let mut w = BTree::open(&vfs, "db", CACHE).unwrap();
-            w.check().unwrap();
-            assert_eq!(w.entries().unwrap(), expected, "seed {seed}");
-            w.checkpoint().unwrap();
-        }
-    }
-
-    /// The same failure without a crash: the writer carries on, and the next checkpoint
-    /// copies the log again and names the copy.
-    #[test]
-    fn failed_checkpoint_is_retried_by_the_next_one() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        let t = w.begin().unwrap();
-        w.put(t, b"a", b"1").unwrap();
-        w.commit(t).unwrap();
-        w.checkpoint().unwrap();
-        let t = w.begin().unwrap();
-        w.put(t, b"b", b"2").unwrap();
-        w.commit(t).unwrap();
-
-        w.fail_next_checkpoint_after_copy();
-        assert!(w.checkpoint().is_err());
-        w.checkpoint().unwrap();
-        let base = w.log_base();
-        drop(w);
-        let mut w = BTree::open(&vfs, "db", CACHE).unwrap();
-        // Opening checkpoints again, so the base can only have moved up.
-        assert!(w.log_base() >= base);
-        let s = w.begin_snapshot().unwrap();
-        assert_eq!(w.get(s, b"a").unwrap(), Some(b"1".to_vec()));
-        assert_eq!(w.get(s, b"b").unwrap(), Some(b"2".to_vec()));
-        w.commit(s).unwrap();
-    }
-
-    /// Truncation copies the live tail. Over a long run, the copies never exceed the bytes
-    /// written: each copy costs no more than the span it cuts away, and those spans add up
-    /// to the log's growth.
-    #[test]
-    fn log_copies_stay_within_the_bytes_written() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        let start = w.log_end();
-        let copied_before = crate::wal::copied_bytes();
-        for round in 0..300u32 {
-            let a = w.begin().unwrap();
-            for i in 0..5u32 {
-                w.put(a, &(round * 5 + i).to_be_bytes(), &[round as u8; 60])
-                    .unwrap();
-            }
-            // Open across the checkpoint, so it holds the cut back.
-            let b = w.begin().unwrap();
-            w.commit(a).unwrap();
-            w.checkpoint().unwrap();
-            w.commit(b).unwrap();
-        }
-        let written = w.log_end() - start;
-        let copied = crate::wal::copied_bytes() - copied_before;
-        assert!(
-            copied <= written,
-            "copied {copied} bytes after writing {written}"
-        );
-    }
-
-    /// The commit table would otherwise grow with every writer. Checkpoints purge once it is
-    /// large, so the table, and the checkpoint records that carry it, stay small.
-    #[test]
-    fn commit_table_stays_bounded_across_checkpoints() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        for i in 0..6000u32 {
-            let t = w.begin().unwrap();
-            w.put(t, &i.to_be_bytes(), b"v").unwrap();
-            w.commit(t).unwrap();
-        }
-        w.checkpoint().unwrap();
-        // Without purge the table would hold all 6000. Purge runs once it passes the limit.
-        assert!(
-            w.commit_table_len() <= 4096,
-            "commit table holds {}",
-            w.commit_table_len()
-        );
-        assert_eq!(w.entries().unwrap().len(), 6000);
-    }
-
-    /// A transaction open from the start pins the cut at its first record. Checkpoints
-    /// then have nothing to cut and copy nothing; the cost shows up as log growth instead,
-    /// which the transaction age limit bounds.
-    #[test]
-    fn long_open_transaction_stops_copies_and_the_log_grows() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        let held = w.begin().unwrap();
-        let start = w.log_end();
-        let copied_before = crate::wal::copied_bytes();
-        for round in 0..100u32 {
-            let t = w.begin().unwrap();
-            for i in 0..5u32 {
-                w.put(t, &(round * 5 + i).to_be_bytes(), &[round as u8; 60])
-                    .unwrap();
-            }
-            w.commit(t).unwrap();
-            w.checkpoint().unwrap();
-        }
-        assert_eq!(
-            crate::wal::copied_bytes(),
-            copied_before,
-            "checkpoints copied the tail"
-        );
-        assert!(
-            w.log_end() > start + 10_000,
-            "the log should grow while the transaction is open"
-        );
-        w.rollback(held).unwrap();
-        w.checkpoint().unwrap();
-        assert!(
-            w.log_base() > start,
-            "the log is cut once the transaction ends"
-        );
-    }
-
-    /// The copy-cost rule: a checkpoint copies the live tail only when the span it cuts away is at
-    /// least as long as the tail. Four transactions stay open and roll forward one at a time, so
-    /// the cut moves a little each round while the tail stays about four rounds long. Copying at
-    /// every checkpoint would copy that tail each round, about four times the bytes written. With
-    /// the rule, each copy is paid for by the span it cuts away, and the total stays within the
-    /// bytes written.
-    #[test]
-    fn copy_rule_stops_a_slowly_moving_cut_from_recopying_the_tail() {
-        const OPEN: usize = 4;
-        let vfs = SimVfs::new();
-        // A large cache keeps automatic checkpoints out of the run, so only the explicit ones copy.
-        let mut w = BTree::create(&vfs, "db", PAGE, 1024).unwrap();
-        let start = w.log_end();
-        let copied_before = crate::wal::copied_bytes();
-        let mut open = std::collections::VecDeque::new();
-        let mut copies = 0usize;
-        for round in 0..200u32 {
-            let t = w.begin().unwrap();
-            w.put(t, &round.to_be_bytes(), &[round as u8; 900]).unwrap();
-            w.commit(t).unwrap();
-            open.push_back(w.begin().unwrap());
-            if open.len() > OPEN {
-                let oldest = open.pop_front().unwrap();
-                w.commit(oldest).unwrap();
-            }
-            let base = w.log_base();
-            let before = crate::wal::copied_bytes();
-            w.checkpoint().unwrap();
-            let copied = crate::wal::copied_bytes() - before;
-            if copied > 0 {
-                copies += 1;
-                let cut_away = w.log_base() - base;
-                assert!(
-                    copied <= cut_away,
-                    "round {round}: copied {copied} bytes to cut away {cut_away}"
-                );
-            }
-        }
-        let written = w.log_end() - start;
-        let copied = crate::wal::copied_bytes() - copied_before;
-        assert!(
-            copies > 0,
-            "the rule should allow some copies once the cut has moved far enough"
-        );
-        assert!(
-            copied <= written,
-            "copied {copied} bytes after writing {written}"
-        );
-        for id in open {
-            w.commit(id).unwrap();
-        }
-        w.checkpoint().unwrap();
-        assert_eq!(w.entries().unwrap().len(), 200);
-    }
-}
-
-/// Undo size, its alert and the automatic purge. Pages are 4 KiB. Each update of a 900-byte
-/// value leaves one superseded version of about 900 bytes, so a page holds four of them.
-mod undo_retention {
-    use super::*;
-    use crate::btree::DEFAULT_MAX_TRANSACTION_AGE_NANOS;
-
-    const PAGE_BYTES: u64 = PAGE as u64;
-    /// A threshold no test reaches, so only an explicit purge runs.
-    const NEVER: u64 = 1 << 40;
-
-    fn create(vfs: &SimVfs, alert: u64, purge: u64) -> BTree<SimVfs> {
-        BTree::create_with_undo_limits(
-            vfs,
-            PATH,
-            PAGE,
-            8,
-            DEFAULT_MAX_TRANSACTION_AGE_NANOS,
-            alert,
-            purge,
-        )
-        .unwrap()
-    }
-
-    fn value(round: u32) -> Vec<u8> {
-        vec![(round % 251) as u8; 900]
-    }
-
-    /// Sets `key` in a transaction of its own.
-    fn update(tree: &mut BTree<SimVfs>, key: &[u8], round: u32) {
-        let t = tree.begin().unwrap();
-        tree.put(t, key, &value(round)).unwrap();
-        tree.commit(t).unwrap();
-    }
-
-    #[test]
-    fn undo_bytes_grow_with_updates_and_shrink_after_purge() {
-        let vfs = SimVfs::new();
-        let mut tree = create(&vfs, NEVER, NEVER);
-        assert_eq!(tree.undo_bytes().unwrap(), 0);
-        let mut previous = 0;
-        for round in 0..40 {
-            update(&mut tree, b"hot", round);
-            let now = tree.undo_bytes().unwrap();
-            assert!(now >= previous, "undo shrank without a purge");
-            previous = now;
-        }
-        assert!(
-            previous > 4 * PAGE_BYTES,
-            "40 updates left only {previous} bytes of undo"
-        );
-        let stats = tree.purge().unwrap();
-        assert!(stats.undo_pages_freed > 0);
-        // Nothing in the chain is reachable any more, the tail page included, so none remains.
-        assert_eq!(tree.undo_bytes().unwrap(), 0);
-        assert_eq!(tree.entries().unwrap(), vec![(b"hot".to_vec(), value(39))]);
-        tree.check().unwrap();
-    }
-
-    #[test]
-    fn alert_fires_above_the_threshold_and_not_at_or_below_it() {
-        let vfs = SimVfs::new();
-        let mut tree = create(&vfs, PAGE_BYTES, NEVER);
-        update(&mut tree, b"hot", 0);
-        assert_eq!(tree.undo_bytes().unwrap(), 0);
-        assert!(!tree.undo_over_alert().unwrap());
-        // The first superseded version fills exactly one page: at the threshold, not over it.
-        update(&mut tree, b"hot", 1);
-        assert_eq!(tree.undo_bytes().unwrap(), PAGE_BYTES);
-        assert!(
-            !tree.undo_over_alert().unwrap(),
-            "at the threshold is not over it"
-        );
-        // Every step must agree with the byte count, and the alert must rise on the step that passes it.
-        let mut round = 2;
-        while tree.undo_bytes().unwrap() <= PAGE_BYTES {
-            update(&mut tree, b"hot", round);
-            round += 1;
-            let over = tree.undo_over_alert().unwrap();
-            assert_eq!(over, tree.undo_bytes().unwrap() > PAGE_BYTES);
-        }
-        assert!(tree.undo_over_alert().unwrap());
-        assert!(tree.undo_bytes().unwrap() <= 2 * PAGE_BYTES);
-    }
-
-    #[test]
-    fn automatic_purge_keeps_undo_bounded_under_a_long_run_of_updates_with_no_reader() {
-        let vfs = SimVfs::new();
-        let purge_at = 3 * PAGE_BYTES;
-        let mut tree = create(&vfs, NEVER, purge_at);
-        let keys: [&[u8]; 3] = [b"a", b"b", b"c"];
-        let mut peak = 0;
-        for round in 0..3000u32 {
-            let key = keys[(round % 3) as usize];
-            let t = tree.begin().unwrap();
-            tree.put(t, key, &value(round)).unwrap();
-            let during = tree.undo_bytes().unwrap();
-            tree.commit(t).unwrap();
-            let after = tree.undo_bytes().unwrap();
-            // A write cannot reclaim the versions of the keys it holds, and one update adds at
-            // most one page, so during the write undo may be one page over the threshold. Once
-            // the write commits, it must be back under the threshold.
-            assert!(
-                during <= purge_at + PAGE_BYTES && after <= purge_at,
-                "update {round}: undo {during} bytes during the write, {after} after commit"
-            );
-            peak = peak.max(during);
-        }
-        assert!(
-            peak > PAGE_BYTES,
-            "undo never grew past one page, so purge did no work"
-        );
-        assert_eq!(tree.entries().unwrap().len(), 3);
-        tree.check().unwrap();
-    }
-
-    #[test]
-    fn automatic_purge_keeps_the_version_an_open_snapshot_needs() {
-        let vfs = SimVfs::new();
-        let purge_at = 3 * PAGE_BYTES;
-        let mut tree = create(&vfs, NEVER, purge_at);
-        update(&mut tree, b"hot", 0);
-        let snapshot = tree.begin_snapshot().unwrap();
-        for round in 1..=400 {
-            update(&mut tree, b"hot", round);
-            let bytes = tree.undo_bytes().unwrap();
-            assert!(bytes <= purge_at, "round {round}: undo is {bytes} bytes");
-            if round % 50 == 0 {
-                assert_eq!(
-                    tree.get(snapshot, b"hot").unwrap(),
-                    Some(value(0)),
-                    "round {round}"
-                );
-            }
-        }
-        assert_eq!(
-            tree.get(snapshot, b"hot").unwrap(),
-            Some(value(0)),
-            "an automatic purge removed the version the snapshot reads"
-        );
-        tree.purge().unwrap();
-        assert_eq!(
-            tree.version_chain(b"hot").unwrap().len(),
-            2,
-            "the head and the snapshot's version remain"
-        );
-        tree.commit(snapshot).unwrap();
-        tree.purge().unwrap();
-        assert_eq!(tree.version_chain(b"hot").unwrap().len(), 1);
-        tree.check().unwrap();
-    }
-
-    #[test]
-    fn zero_undo_thresholds_are_refused_before_any_file_is_made() {
-        let vfs = SimVfs::new();
-        for (alert, purge) in [(0, PAGE_BYTES), (PAGE_BYTES, 0)] {
-            let refused = BTree::create_with_undo_limits(
-                &vfs,
-                PATH,
-                PAGE,
-                8,
-                DEFAULT_MAX_TRANSACTION_AGE_NANOS,
-                alert,
-                purge,
-            );
-            assert!(matches!(refused, Err(Error::BadUndoThreshold)));
-        }
-        assert!(
-            BTree::create(&vfs, PATH, PAGE, 8).is_ok(),
-            "a refused create must leave no files behind"
-        );
-    }
-
-    #[test]
-    fn undo_size_and_the_alert_are_stored_in_the_file() {
-        let vfs = SimVfs::new();
-        let alert = 2 * PAGE_BYTES;
-        let mut tree = create(&vfs, alert, NEVER);
-        for round in 0..30 {
-            update(&mut tree, b"hot", round);
-        }
-        let before = tree.undo_bytes().unwrap();
-        assert!(before > alert);
-        tree.checkpoint().unwrap();
-        drop(tree);
-        // Open takes no thresholds, so the alert stored at creation is the one in force.
-        let mut tree = BTree::open(&vfs, PATH, 8).unwrap();
-        assert_eq!(tree.undo_bytes().unwrap(), before);
-        assert!(tree.undo_over_alert().unwrap());
-    }
-}
-
-/// Snapshots on read-only handles that are taken only at a safe point, and several snapshots
-/// on one handle. Each handle is a process: they share one simulated disk.
-mod safe_snapshots {
-    use std::collections::BTreeMap;
-
-    use crate::btree::BTree;
-    use roomdb_common::{Error, Vfs, VfsFile};
-    use roomdb_sim::SimVfs;
-
-    const PAGE: u32 = 4096;
-    const CACHE: usize = 16;
-    /// Keys in the multi-snapshot test: enough to split the root.
-    const N: u32 = 400;
-    /// The age limit the expiry test uses: one simulated second.
-    const AGE: u64 = 1_000_000_000;
-
-    fn key(i: u32) -> Vec<u8> {
-        i.to_be_bytes().to_vec()
-    }
-
-    fn value(i: u32, generation: u8) -> Vec<u8> {
-        vec![generation; 24 + (i as usize % 40)]
-    }
-
-    /// Every key below `keys` that the snapshot `s` reads, with its value.
-    fn read_all(r: &mut BTree<SimVfs>, s: u64, keys: u32) -> BTreeMap<Vec<u8>, Vec<u8>> {
-        let mut out = BTreeMap::new();
-        for i in 0..keys {
-            if let Some(v) = r.get(s, &key(i)).unwrap() {
-                out.insert(key(i), v);
-            }
-        }
-        out
-    }
-
-    /// The whole data file, as it lies on the simulated disk.
-    fn data_file(vfs: &SimVfs) -> Vec<u8> {
-        let file = vfs.open("db").unwrap();
-        let mut bytes = vec![0u8; file.size().unwrap() as usize];
-        file.read_at(&mut bytes, 0).unwrap();
-        bytes
-    }
-
-    /// Writer and reader on one disk, with `x` and `y` both 0 and committed.
-    fn writer_with_x_and_y(vfs: &SimVfs) -> BTree<SimVfs> {
-        let mut w = BTree::create(vfs, "db", PAGE, CACHE).unwrap();
-        let t = w.begin().unwrap();
-        w.put(t, b"x", b"0").unwrap();
-        w.put(t, b"y", b"0").unwrap();
-        w.commit(t).unwrap();
-        w
-    }
-
-    /// Fekete's read-only anomaly. T2 reads x and writes y and stays open. T3 writes x and
-    /// commits. A reader that snapshotted now would see x = 1 and y = 0, which no serial order
-    /// of T2 and T3 produces: T2 read the old x, so T2 precedes T3, yet the reader sees T3 and
-    /// not T2. The snapshot is refused while T2 is open, and after T2 ends it is serializable.
-    #[test]
-    fn fekete_anomaly_is_refused_while_the_writer_is_open() {
-        let vfs = SimVfs::new();
-        let mut w = writer_with_x_and_y(&vfs);
-        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
-
-        let t2 = w.begin().unwrap();
-        assert_eq!(w.get(t2, b"x").unwrap(), Some(b"0".to_vec()));
-        w.put(t2, b"y", b"1").unwrap();
-        let t3 = w.begin().unwrap();
-        w.put(t3, b"x", b"1").unwrap();
-        w.commit(t3).unwrap();
-
-        assert!(matches!(r.begin_snapshot(), Err(Error::Conflict(_))));
-
-        w.rollback(t2).unwrap();
-        let s = r.begin_snapshot().unwrap();
-        assert_eq!(r.get(s, b"x").unwrap(), Some(b"1".to_vec()));
-        assert_eq!(r.get(s, b"y").unwrap(), Some(b"0".to_vec()));
-        r.commit(s).unwrap();
-    }
-
-    /// The same schedule with T2 committing instead of rolling back. Once T2 has ended, the
-    /// reader sees both writers' changes.
-    #[test]
-    fn after_the_writer_commits_the_reader_sees_both_writes() {
-        let vfs = SimVfs::new();
-        let mut w = writer_with_x_and_y(&vfs);
-        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
-
-        let t2 = w.begin().unwrap();
-        assert_eq!(w.get(t2, b"x").unwrap(), Some(b"0".to_vec()));
-        w.put(t2, b"y", b"1").unwrap();
-        let t3 = w.begin().unwrap();
-        w.put(t3, b"x", b"1").unwrap();
-        w.commit(t3).unwrap();
-        assert!(matches!(r.begin_snapshot(), Err(Error::Conflict(_))));
-
-        w.commit(t2).unwrap();
-        let s = r.begin_snapshot().unwrap();
-        assert_eq!(r.get(s, b"x").unwrap(), Some(b"1".to_vec()));
-        assert_eq!(r.get(s, b"y").unwrap(), Some(b"1".to_vec()));
-        r.commit(s).unwrap();
-    }
-
-    /// A snapshot is taken only when no write transaction is open. The writer's rolled-back
-    /// change is never visible.
-    #[test]
-    fn a_snapshot_needs_a_moment_with_no_write_transaction() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
-
-        let t = w.begin().unwrap();
-        w.put(t, b"a", b"1").unwrap();
-        assert!(matches!(r.begin_snapshot(), Err(Error::Conflict(_))));
-        w.commit(t).unwrap();
-
-        let t = w.begin().unwrap();
-        w.put(t, b"a", b"2").unwrap();
-        assert!(matches!(r.begin_snapshot(), Err(Error::Conflict(_))));
-        w.rollback(t).unwrap();
-
-        let s = r.begin_snapshot().unwrap();
-        assert_eq!(r.get(s, b"a").unwrap(), Some(b"1".to_vec()));
-        r.commit(s).unwrap();
-    }
-
-    /// Snapshots the writer process takes for itself are read-only and do not hold readers back.
-    #[test]
-    fn writer_side_snapshots_do_not_block_readers() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        let t = w.begin().unwrap();
-        w.put(t, b"a", b"1").unwrap();
-        w.commit(t).unwrap();
-
-        let ws = w.begin_snapshot().unwrap();
-        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
-        let s = r.begin_snapshot().unwrap();
-        assert_eq!(r.get(s, b"a").unwrap(), Some(b"1".to_vec()));
-        r.commit(s).unwrap();
-        w.commit(ws).unwrap();
-    }
-
-    /// A writer that exits with a transaction open leaves no safe snapshot until the next open,
-    /// which recovers the database and publishes one.
-    #[test]
-    fn a_writer_that_exits_mid_transaction_blocks_snapshots_until_the_next_open() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
-        let t = w.begin().unwrap();
-        w.put(t, b"k", b"v").unwrap();
-        drop(w);
-
-        assert!(matches!(r.begin_snapshot(), Err(Error::Conflict(_))));
-        let mut w = BTree::open(&vfs, "db", CACHE).unwrap();
-        let s = r.begin_snapshot().unwrap();
-        assert_eq!(r.get(s, b"k").unwrap(), None);
-        r.commit(s).unwrap();
-        w.check().unwrap();
-    }
-
-    /// Two snapshots open on one handle, with a root split between them. Each keeps its own
-    /// state. Ending the newer one leaves the older readable, and so does ending one of two
-    /// snapshots at the same LSN.
-    #[test]
-    fn several_snapshots_on_one_handle_each_keep_their_own_state() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        let t = w.begin().unwrap();
-        for i in 0..5 {
-            w.put(t, &key(i), &value(i, 1)).unwrap();
-        }
-        w.commit(t).unwrap();
-        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
-        let s1 = r.begin_snapshot().unwrap();
-
-        let t = w.begin().unwrap();
-        for i in 0..5 {
-            w.put(t, &key(i), &value(i, 2)).unwrap();
-        }
-        for i in 5..N {
-            w.put(t, &key(i), &value(i, 2)).unwrap();
-        }
-        w.commit(t).unwrap();
-        let s2 = r.begin_snapshot().unwrap();
-        assert_ne!(s1, s2);
-        // Nothing was written after s2 began, so this checkpoint's position is s2's LSN. The
-        // older snapshot must hold it back.
-        w.checkpoint().unwrap();
-
-        let old: BTreeMap<Vec<u8>, Vec<u8>> = (0..5).map(|i| (key(i), value(i, 1))).collect();
-        let new: BTreeMap<Vec<u8>, Vec<u8>> = (0..N).map(|i| (key(i), value(i, 2))).collect();
-        assert_eq!(read_all(&mut r, s1, N), old);
-        assert_eq!(read_all(&mut r, s2, N), new);
-        assert_eq!(read_all(&mut r, s1, N), old);
-
-        // The writer changes the tree again while both snapshots are open. The batch rewrites
-        // the first five keys and adds keys past N, which splits the tree further. Then a
-        // checkpoint runs, which the older snapshot holds back.
-        let t = w.begin().unwrap();
-        for i in 0..5 {
-            w.put(t, &key(i), &value(i, 3)).unwrap();
-        }
-        for i in N..N + 150 {
-            w.put(t, &key(i), &value(i, 3)).unwrap();
-        }
-        w.commit(t).unwrap();
-        w.checkpoint().unwrap();
-        assert_eq!(
-            read_all(&mut r, s1, N + 150),
-            old,
-            "a later write showed in the older snapshot"
-        );
-        assert_eq!(
-            read_all(&mut r, s2, N + 150),
-            new,
-            "a later write showed in the newer snapshot"
-        );
-
-        r.commit(s2).unwrap();
-        assert_eq!(
-            read_all(&mut r, s1, N),
-            old,
-            "ending the newer snapshot disturbed the older"
-        );
-
-        // Taken after the batch, so these see the writer's latest state: keys 0..5 and the keys
-        // past N at generation 3, and the rest at generation 2.
-        let latest: BTreeMap<Vec<u8>, Vec<u8>> = (0..N + 150)
-            .map(|i| {
-                let generation = if !(5..N).contains(&i) { 3 } else { 2 };
-                (key(i), value(i, generation))
-            })
-            .collect();
-        let a = r.begin_snapshot().unwrap();
-        let b = r.begin_snapshot().unwrap();
-        assert_eq!(a, b, "snapshots at one LSN share an id");
-        r.commit(a).unwrap();
-        assert_eq!(read_all(&mut r, b, N + 150), latest);
-        assert_eq!(read_all(&mut r, s1, N + 150), old);
-        r.commit(b).unwrap();
-        r.commit(s1).unwrap();
-        w.check().unwrap();
-    }
-
-    /// A checkpoint writes no data page while an older snapshot is open, and the snapshot still
-    /// reads its old values. Once it ends, the next checkpoint writes the new data.
-    #[test]
-    fn checkpoint_is_held_back_by_an_older_snapshot_and_proceeds_after_it() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        const K: u32 = 200;
-        let t = w.begin().unwrap();
-        for i in 0..K {
-            w.put(t, &key(i), &value(i, 1)).unwrap();
-        }
-        w.commit(t).unwrap();
-        w.checkpoint().unwrap();
-
-        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
-        let s = r.begin_snapshot().unwrap();
-        let t = w.begin().unwrap();
-        for i in 0..K {
-            w.put(t, &key(i), &value(i, 2)).unwrap();
-        }
-        w.commit(t).unwrap();
-        let before = data_file(&vfs);
-
-        w.checkpoint().unwrap();
-        assert!(
-            data_file(&vfs) == before,
-            "a checkpoint wrote data pages while an older snapshot was open"
-        );
-        let old: BTreeMap<Vec<u8>, Vec<u8>> = (0..K).map(|i| (key(i), value(i, 1))).collect();
-        assert_eq!(read_all(&mut r, s, K), old);
-        r.commit(s).unwrap();
-
-        w.checkpoint().unwrap();
-        assert!(
-            data_file(&vfs) != before,
-            "the checkpoint did not proceed after the snapshot ended"
-        );
-        let s = r.begin_snapshot().unwrap();
-        let new: BTreeMap<Vec<u8>, Vec<u8>> = (0..K).map(|i| (key(i), value(i, 2))).collect();
-        assert_eq!(read_all(&mut r, s, K), new);
-        r.commit(s).unwrap();
-    }
-
-    /// Purge with a cross-process reader pinned. The purge horizon must be the reader's
-    /// snapshot while it is pinned, and the stable LSN after it ends. Reading the values alone
-    /// would not show the horizon: the reader rebuilds its pages from the log below its LSN, so
-    /// purge's later records are invisible to it either way.
-    #[test]
-    fn purge_horizon_is_the_pinned_readers_snapshot() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        let t = w.begin().unwrap();
-        for i in 0..100 {
-            w.put(t, &key(i), &value(i, 1)).unwrap();
-        }
-        w.commit(t).unwrap();
-        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
-        let s = r.begin_snapshot().unwrap();
-        let before = read_all(&mut r, s, 100);
-
-        let t = w.begin().unwrap();
-        for i in 0..100 {
-            w.put(t, &key(i), &value(i, 2)).unwrap();
-        }
-        w.commit(t).unwrap();
-        let stable = w.log_end();
-
-        assert_eq!(w.purge_horizon().unwrap(), s);
-        w.purge().unwrap();
-        assert_eq!(w.purge_horizon().unwrap(), s);
-        assert_eq!(
-            read_all(&mut r, s, 100),
-            before,
-            "purge changed what the pinned reader sees"
-        );
-
-        r.commit(s).unwrap();
-        assert_eq!(w.purge_horizon().unwrap(), stable);
-        w.check().unwrap();
-    }
-
-    /// The writer expires the handle's shared pin. Every snapshot the handle holds then fails
-    /// with `SnapshotTooOld`, until each holder ends. A new snapshot cannot reuse an LSN that
-    /// an expired holder still has open.
-    #[test]
-    fn expiry_ends_every_snapshot_the_handle_holds() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create_with_max_transaction_age(&vfs, "db", PAGE, CACHE, AGE).unwrap();
-        let t = w.begin().unwrap();
-        w.put(t, &key(0), &value(0, 1)).unwrap();
-        w.commit(t).unwrap();
-        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
-        let s1 = r.begin_snapshot().unwrap();
-
-        let t = w.begin().unwrap();
-        w.put(t, &key(0), &value(0, 2)).unwrap();
-        w.commit(t).unwrap();
-        let s2 = r.begin_snapshot().unwrap();
-
-        vfs.advance_clock(AGE + 1);
-        w.checkpoint().unwrap();
-
-        assert!(matches!(r.get(s1, &key(0)), Err(Error::SnapshotTooOld)));
-        assert!(matches!(r.get(s2, &key(0)), Err(Error::SnapshotTooOld)));
-        // Nothing was committed after s2, so a new snapshot would reuse its LSN. Refused.
-        assert!(matches!(r.begin_snapshot(), Err(Error::SnapshotTooOld)));
-        assert!(matches!(r.commit(s1), Err(Error::SnapshotTooOld)));
-        r.rollback(s2).unwrap();
-
-        let s3 = r.begin_snapshot().unwrap();
-        assert_eq!(r.get(s3, &key(0)).unwrap(), Some(value(0, 2)));
-        r.commit(s3).unwrap();
-    }
-}
-
-/// A crash during recovery. Recovery writes (it rolls back losers and checkpoints), so a crash
-/// in the middle of it must leave a database that the next open recovers exactly.
-mod crash_during_recovery {
-    use roomdb_sim::{CrashMode, SimVfs};
-
-    use super::{PAGE, PATH, model_entries};
-    use crate::BTree;
-
-    const CACHE: usize = 16;
-
-    /// Committed state: what every recovery must end with.
-    type Model = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
-
-    /// Builds a disk that recovery has real work on, then crashes it with `mode`. Returns the
-    /// disk, the committed state, and the id of the loser transaction that was left open.
-    ///
-    /// The loser overwrites committed keys and adds new ones. A checkpoint runs while it is open,
-    /// so its changes reach the data file and the log, which recovery must undo. Committed work
-    /// after the checkpoint gives recovery commits to redo.
-    fn crashed_disk(mode: CrashMode) -> (SimVfs, Model, u64) {
-        let vfs = SimVfs::new();
-        let mut model = Model::new();
-        let mut w = BTree::create(&vfs, PATH, PAGE, CACHE).unwrap();
-        let t = w.begin().unwrap();
-        for i in 0..40u32 {
-            let key = format!("a{i:03}").into_bytes();
-            let value = vec![b'A'; 40 + i as usize];
-            w.put(t, &key, &value).unwrap();
-            model.insert(key, value);
-        }
-        w.commit(t).unwrap();
-
-        let loser = w.begin().unwrap();
-        for i in 0..5u32 {
-            w.put(loser, format!("a{i:03}").as_bytes(), b"loser overwrite")
-                .unwrap();
-        }
-        for i in 0..30u32 {
-            w.put(loser, format!("l{i:03}").as_bytes(), &[b'L'; 60])
-                .unwrap();
-        }
-        w.checkpoint().unwrap();
-
-        let t = w.begin().unwrap();
-        for i in 0..40u32 {
-            let key = format!("b{i:03}").into_bytes();
-            let value = vec![b'B'; 30];
-            w.put(t, &key, &value).unwrap();
-            model.insert(key, value);
-        }
-        w.commit(t).unwrap();
-        drop(w);
-        vfs.crash(mode);
-        (vfs, model, loser)
-    }
-
-    /// Reopens with no fault armed. The database must check out, hold exactly the committed
-    /// state, and show no trace of the loser, then accept a new commit.
-    fn assert_recovers(vfs: &SimVfs, model: &Model, loser: u64, context: &str) {
-        let mut w = BTree::open(vfs, PATH, CACHE)
-            .unwrap_or_else(|e| panic!("{context}: reopen failed: {e:?}"));
-        w.check()
-            .unwrap_or_else(|e| panic!("{context}: check failed: {e:?}"));
-        assert_eq!(
-            w.entries().unwrap(),
-            model_entries(model),
-            "{context}: committed state"
-        );
-        for key in model.keys() {
-            assert_ne!(
-                w.writer_of(key).unwrap(),
-                Some(loser),
-                "{context}: loser write still visible under {key:?}"
-            );
-        }
-        let t = w.begin().unwrap();
-        w.put(t, b"after recovery", b"ok").unwrap();
-        w.commit(t).unwrap();
-        w.check().unwrap();
-    }
-
-    /// Interrupts recovery at every operation it takes. For each k, the fault is armed after k
-    /// operations, so the (k+1)th and every later one fail. The open must fail. Then the process
-    /// crashes again and the database must recover on a reopen with no fault. Returns how many
-    /// operations recovery takes on this disk.
-    fn interrupt_recovery_everywhere(mode: CrashMode, second: impl Fn(u64) -> CrashMode) -> u64 {
-        // Counting run: the operations of one uninterrupted recovery.
-        let (vfs, model, loser) = crashed_disk(mode);
-        let before = vfs.mutating_ops();
-        let w = BTree::open(&vfs, PATH, CACHE).unwrap();
-        let total = vfs.mutating_ops() - before;
-        drop(w);
-        assert!(total > 0, "recovery did nothing on {mode:?}");
-        assert_recovers(&vfs, &model, loser, &format!("{mode:?}, no interruption"));
-
-        // Exactly `total` operations are enough, and one fewer is not.
-        let (vfs, model, loser) = crashed_disk(mode);
-        vfs.fail_after(total);
-        BTree::open(&vfs, PATH, CACHE).expect("exactly the counted operations must suffice");
-        vfs.clear_fault();
-        assert_recovers(&vfs, &model, loser, &format!("{mode:?}, budget {total}"));
-
-        for k in 0..total {
-            let (vfs, model, loser) = crashed_disk(mode);
-            vfs.fail_after(k);
-            let attempt = BTree::open(&vfs, PATH, CACHE);
-            assert!(
-                attempt.is_err(),
-                "{mode:?}, k={k}: an injected fault during recovery was swallowed"
-            );
-            drop(attempt);
-            vfs.crash(second(k));
-            assert_recovers(
-                &vfs,
-                &model,
-                loser,
-                &format!("{mode:?}, interrupted at k={k}"),
-            );
-        }
-        total
-    }
-
-    #[test]
-    fn recovery_interrupted_at_every_operation_recovers_drop_unsynced() {
-        let total =
-            interrupt_recovery_everywhere(CrashMode::DropUnsynced, |_| CrashMode::DropUnsynced);
-        assert!(total >= 10, "recovery took only {total} operations");
-    }
-
-    #[test]
-    fn recovery_interrupted_at_every_operation_recovers_after_torn_crashes() {
-        for seed in 0..8u64 {
-            interrupt_recovery_everywhere(CrashMode::Torn(seed), |k| {
-                CrashMode::Torn(seed.wrapping_mul(0x9E37_79B9).wrapping_add(k))
-            });
-        }
-    }
-}
-
 /// Mid-read expiry. A reader on a read-only handle checks its shared pin before and after each
 /// read. A writer that expires the pin inside a read must make that read fail, not return a value.
 mod read_expiry {
@@ -3437,302 +2003,6 @@ mod read_expiry {
     }
 }
 
-/// Reclaiming free pages at the end of the file. A checkpoint that runs with no reader holding
-/// it back cuts the file to the last page in use, and the file grows again when pages are needed.
-mod reclaim {
-    use std::collections::BTreeMap;
-
-    use roomdb_common::{Vfs, VfsFile};
-    use roomdb_sim::{CrashMode, SimVfs};
-
-    use super::{PAGE, PATH, model_entries};
-    use crate::BTree;
-
-    /// Cache for the writer in these tests. It is large enough that no checkpoint runs on its
-    /// own, so each test decides when the checkpoint happens.
-    const BIG: usize = 1 << 14;
-    /// Cache for readers and for reopened trees.
-    const CACHE: usize = 16;
-    /// Keys loaded by each test.
-    const N: u32 = 1200;
-
-    type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-
-    fn key(i: u32) -> Vec<u8> {
-        format!("k{i:06}").into_bytes()
-    }
-
-    fn value(i: u32) -> Vec<u8> {
-        vec![b'v'; 60 + (i as usize % 40)]
-    }
-
-    fn file_len(vfs: &SimVfs) -> u64 {
-        vfs.open(PATH).unwrap().size().unwrap()
-    }
-
-    /// Every key below `N` that the snapshot `s` reads, with its value.
-    fn read_all(r: &mut BTree<SimVfs>, s: u64) -> Model {
-        let mut out = Model::new();
-        for i in 0..N {
-            if let Some(v) = r.get(s, &key(i)).unwrap() {
-                out.insert(key(i), v);
-            }
-        }
-        out
-    }
-
-    /// The keys that stay after `delete_the_tail_keys` on `n` loaded keys.
-    fn kept_keys(n: u32) -> Model {
-        (0..n / 10).map(|i| (key(i), value(i))).collect()
-    }
-
-    /// Loads `n` keys, commits them and checkpoints.
-    fn loaded(vfs: &SimVfs, n: u32) -> BTree<SimVfs> {
-        let mut w = BTree::create(vfs, PATH, PAGE, BIG).unwrap();
-        let t = w.begin().unwrap();
-        for i in 0..n {
-            w.put(t, &key(i), &value(i)).unwrap();
-        }
-        w.commit(t).unwrap();
-        w.checkpoint().unwrap();
-        w
-    }
-
-    /// Deletes every key from the last nine tenths of the `n` loaded keys and commits. Those keys
-    /// were inserted last, so their pages sit at the end of the file. The caller purges, which
-    /// frees the pages, and then decides when to checkpoint.
-    fn delete_the_tail_keys(w: &mut BTree<SimVfs>, n: u32) {
-        let t = w.begin().unwrap();
-        for i in n / 10..n {
-            assert!(w.delete(t, &key(i)).unwrap());
-        }
-        w.commit(t).unwrap();
-    }
-
-    #[test]
-    fn freed_pages_at_the_end_are_returned_to_the_file_at_a_checkpoint() {
-        let vfs = SimVfs::new();
-        let mut w = loaded(&vfs, N);
-        delete_the_tail_keys(&mut w, N);
-        w.purge().unwrap();
-        let before_len = file_len(&vfs);
-        let before_pages = w.page_count();
-
-        w.checkpoint().unwrap();
-        let pages = w.page_count();
-        assert!(
-            pages < before_pages,
-            "no page was reclaimed: {pages} pages before and after"
-        );
-        assert!(file_len(&vfs) < before_len, "the file did not shrink");
-        assert_eq!(file_len(&vfs), pages * PAGE as u64);
-        w.check().unwrap();
-        assert_eq!(w.entries().unwrap(), model_entries(&kept_keys(N)));
-    }
-
-    #[test]
-    fn keys_inserted_after_the_shrink_reuse_the_pages_and_the_file_grows_again() {
-        let vfs = SimVfs::new();
-        let mut w = loaded(&vfs, N);
-        delete_the_tail_keys(&mut w, N);
-        w.purge().unwrap();
-        w.checkpoint().unwrap();
-        let shrunk_len = file_len(&vfs);
-        let shrunk_pages = w.page_count();
-
-        let mut expected = kept_keys(N);
-        let t = w.begin().unwrap();
-        for i in N..N + 1500 {
-            w.put(t, &key(i), &value(i)).unwrap();
-            expected.insert(key(i), value(i));
-        }
-        w.commit(t).unwrap();
-        w.checkpoint().unwrap();
-        assert!(
-            w.page_count() > shrunk_pages,
-            "no page was added after the shrink"
-        );
-        assert!(file_len(&vfs) > shrunk_len, "the file did not grow again");
-        assert_eq!(file_len(&vfs), w.page_count() * PAGE as u64);
-        w.check().unwrap();
-        assert_eq!(w.entries().unwrap(), model_entries(&expected));
-
-        // The grown file reopens with the same contents.
-        drop(w);
-        let mut w = BTree::open(&vfs, PATH, CACHE).unwrap();
-        w.check().unwrap();
-        assert_eq!(w.entries().unwrap(), model_entries(&expected));
-    }
-
-    /// The tail deletes are checkpointed before the reader pins its snapshot, so the leaves
-    /// that the purge frees hold their last state in the data file alone. The reader still
-    /// needs those leaves, since its snapshot predates the purge. The checkpoint must wait,
-    /// the file keeps its length while the snapshot is open, and the snapshot keeps reading.
-    /// After the snapshot ends, the next checkpoint cuts the file.
-    #[test]
-    fn a_pinned_reader_blocks_the_truncation_until_it_ends() {
-        let vfs = SimVfs::new();
-        let mut w = loaded(&vfs, N);
-        delete_the_tail_keys(&mut w, N);
-        w.checkpoint().unwrap();
-        let kept = kept_keys(N);
-
-        let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
-        let s = r.begin_snapshot().unwrap();
-        assert_eq!(read_all(&mut r, s), kept);
-
-        // The purge frees the tail leaves after the snapshot, and nothing is flushed yet.
-        w.purge().unwrap();
-        let before_len = file_len(&vfs);
-        let before_pages = w.page_count();
-        w.checkpoint().unwrap();
-        assert_eq!(
-            file_len(&vfs),
-            before_len,
-            "the file changed while a reader held an old snapshot"
-        );
-        assert_eq!(w.page_count(), before_pages);
-        assert_eq!(read_all(&mut r, s), kept, "the pinned snapshot changed");
-
-        r.commit(s).unwrap();
-        w.checkpoint().unwrap();
-        assert!(
-            w.page_count() < before_pages,
-            "no page was reclaimed after the reader ended"
-        );
-        assert_eq!(file_len(&vfs), w.page_count() * PAGE as u64);
-        w.check().unwrap();
-        assert_eq!(w.entries().unwrap(), model_entries(&kept));
-        let s = r.begin_snapshot().unwrap();
-        assert_eq!(read_all(&mut r, s), kept);
-        r.commit(s).unwrap();
-    }
-
-    /// No checkpoint trims while a transaction is open in this process, because undoing that
-    /// transaction could need the pages the trim removes. The next checkpoint after it ends does.
-    #[test]
-    fn an_open_transaction_postpones_the_trim_to_the_next_checkpoint() {
-        let vfs = SimVfs::new();
-        let mut w = loaded(&vfs, N);
-        delete_the_tail_keys(&mut w, N);
-        w.purge().unwrap();
-        let pages = w.page_count();
-
-        let open = w.begin().unwrap();
-        w.checkpoint().unwrap();
-        assert_eq!(w.page_count(), pages, "a trim ran with a transaction open");
-        w.commit(open).unwrap();
-
-        w.checkpoint().unwrap();
-        assert!(w.page_count() < pages);
-        assert_eq!(file_len(&vfs), w.page_count() * PAGE as u64);
-        w.check().unwrap();
-        assert_eq!(w.entries().unwrap(), model_entries(&kept_keys(N)));
-    }
-
-    /// Undo pages are pages too. Live undo pages are in use, so the trim never removes them and
-    /// the chain still checks after a reopen.
-    #[test]
-    fn undo_pages_are_never_reclaimed() {
-        let vfs = SimVfs::new();
-        let mut w = loaded(&vfs, N);
-        for round in 1..=4u8 {
-            let t = w.begin().unwrap();
-            for i in 0..300 {
-                w.put(t, &key(i), &[b'0' + round; 80]).unwrap();
-            }
-            w.commit(t).unwrap();
-        }
-        w.checkpoint().unwrap();
-        assert_eq!(file_len(&vfs), w.page_count() * PAGE as u64);
-        w.check().unwrap();
-        drop(w);
-
-        let mut w = BTree::open(&vfs, PATH, CACHE).unwrap();
-        w.check().unwrap();
-        let entries = w.entries().unwrap();
-        assert_eq!(entries.len(), N as usize);
-        assert!(entries[..300].iter().all(|(_, v)| v == &vec![b'4'; 80]));
-    }
-
-    /// Keys for the crash sweep. Each run rebuilds the disk, so this stays small.
-    const CRASH_N: u32 = 300;
-
-    /// Runs one trimming checkpoint with a fault at every operation of it. After each, the
-    /// disk crashes with `mode(k)`. The reopened tree must check out, hold the committed keys,
-    /// and never be shorter than its header claims.
-    fn crash_at_every_operation_of_a_trimming_checkpoint(mode: impl Fn(u64) -> CrashMode) {
-        // A fresh disk with the tail freed and no checkpoint since.
-        let build = || {
-            let vfs = SimVfs::new();
-            let mut w = loaded(&vfs, CRASH_N);
-            delete_the_tail_keys(&mut w, CRASH_N);
-            w.purge().unwrap();
-            (vfs, w)
-        };
-        let kept = kept_keys(CRASH_N);
-
-        // Counting run: how many operations the trimming checkpoint takes.
-        let (vfs, mut w) = build();
-        let before_pages = w.page_count();
-        let start = vfs.mutating_ops();
-        w.checkpoint().unwrap();
-        let total = vfs.mutating_ops() - start;
-        assert!(
-            w.page_count() < before_pages,
-            "the counted checkpoint must trim"
-        );
-        assert!(total > 0);
-        drop(w);
-
-        for k in 0..total {
-            let (vfs, mut w) = build();
-            vfs.fail_after(k);
-            let attempt = w.checkpoint();
-            assert!(attempt.is_err(), "k={k}: an injected fault was swallowed");
-            drop(w);
-            vfs.crash(mode(k));
-            let context = format!("{:?} interrupted at k={k} of {total}", mode(k));
-            let mut w = BTree::open(&vfs, PATH, CACHE)
-                .unwrap_or_else(|e| panic!("{context}: reopen failed: {e:?}"));
-            w.check()
-                .unwrap_or_else(|e| panic!("{context}: check failed: {e:?}"));
-            assert_eq!(
-                w.entries().unwrap(),
-                model_entries(&kept),
-                "{context}: entries"
-            );
-            assert!(
-                file_len(&vfs) >= w.page_count() * PAGE as u64,
-                "{context}: the file is shorter than the header claims"
-            );
-        }
-    }
-
-    #[test]
-    fn crash_at_every_operation_of_a_trimming_checkpoint_recovers() {
-        crash_at_every_operation_of_a_trimming_checkpoint(|_| CrashMode::DropUnsynced);
-    }
-
-    #[test]
-    fn crash_during_a_trimming_checkpoint_recovers_after_random_survival() {
-        for seed in 0..3u64 {
-            crash_at_every_operation_of_a_trimming_checkpoint(move |k| {
-                CrashMode::KeepRandom(seed.wrapping_mul(0x9E37_79B9).wrapping_add(k))
-            });
-        }
-    }
-
-    #[test]
-    fn crash_during_a_trimming_checkpoint_recovers_after_torn_writes() {
-        for seed in 0..3u64 {
-            crash_at_every_operation_of_a_trimming_checkpoint(move |k| {
-                CrashMode::Torn(seed.wrapping_mul(0x9E37_79B9).wrapping_add(k))
-            });
-        }
-    }
-}
-
 /// Snapshot and read-committed transactions, modelled exactly. Both take key locks, so a write to a
 /// key another open transaction holds is refused. A snapshot transaction is also refused a write to
 /// a key that a commit changed after it began (first committer wins), and that refusal dooms it.
@@ -3800,19 +2070,7 @@ mod weak_levels_oracle {
         ]
     }
 
-    /// One open transaction. `touched` is every key it holds the lock on. `wrote` is the subset
-    /// whose current version it replaced, which its commit makes committed. `snapshot` is the
-    /// committed state when it began, used by a snapshot transaction for keys it has not touched.
-    #[derive(Debug, Default)]
-    struct WSlot {
-        id: Option<TxnId>,
-        level: Isolation,
-        begin_seq: u64,
-        snapshot: Map,
-        touched: BTreeSet<Vec<u8>>,
-        wrote: BTreeSet<Vec<u8>>,
-        doomed: bool,
-    }
+    use crate::wslot_tests::WSlot;
 
     /// What the transaction in `slot` must see for `key`: its own write if it has one, otherwise the
     /// snapshot for a snapshot transaction, or the newest committed value for read committed.
@@ -4133,21 +2391,7 @@ mod mixed_levels_oracle {
         ]
     }
 
-    /// One open transaction. `touched` is every key it holds the lock on, and `wrote` is the subset
-    /// it changed, which its commit makes committed. `snapshot` is the committed state when it
-    /// began. `doomed` means a first-committer refusal, which the model predicts. `peer` means
-    /// another serializable transaction was open at the same time (see the module comment).
-    #[derive(Debug, Default)]
-    struct MSlot {
-        id: Option<TxnId>,
-        level: Isolation,
-        begin_seq: u64,
-        snapshot: Map,
-        touched: BTreeSet<Vec<u8>>,
-        wrote: BTreeSet<Vec<u8>>,
-        doomed: bool,
-        peer: bool,
-    }
+    use crate::mslot_tests::MSlot;
 
     /// What the transaction in `slot` must see for `key`: its own write if it has one, otherwise
     /// the snapshot for a serializable or snapshot transaction, or the newest commit for read
@@ -4663,5 +2907,317 @@ mod mixed_levels_oracle {
             MOp::Check,
         ];
         assert_eq!(run(&ops, 4).unwrap(), 1);
+    }
+}
+
+// Power-loss harness: several simulated processes on one disk.
+pub(crate) mod power {
+    //! Power loss with several simulated processes.
+    //!
+    //! The processes are [`BTree`] handles on one [`SimVfs`]. The writer holds the write lease and
+    //! runs up to [`SLOTS`] write transactions at once, and [`READERS`] read-only handles run beside
+    //! it. A seeded generator picks which process runs its next operation. Between any two
+    //! operations the power may fail. A power loss drops every handle (their processes are dead),
+    //! applies a [`CrashMode`] to the disk, and recovers: a read-only handle opened on the crashed
+    //! files first, then the writer with [`BTree::open`], then the readers with
+    //! [`BTree::open_read_only`]. Dropping a handle writes nothing to the disk (`Coord` clears shared
+    //! memory, and the file handles release their locks), so dropping before the crash is the same as
+    //! a power cut.
+    //!
+    //! The model is the committed state. It changes only when a commit returns `Ok`. The invariants:
+    //!
+    //! - Durability: after each recovery the writer's entries equal the committed state. Writes whose
+    //!   commit returned `Ok` are visible, and nothing else is.
+    //! - Structure: `BTree::check` passes on the reopened writer.
+    //! - Reader safety: a snapshot read that succeeds returns the committed state at the snapshot's
+    //!   point. A snapshot begins only while no writer transaction is open. A read-only handle that
+    //!   is opened on the crashed files, before recovery, takes no snapshot.
+    //! - Liveness: after recovery a writer transaction commits, and each reader takes a snapshot.
+    //!   At the end of each seed a checkpoint lets a fresh snapshot begin.
+    //!
+    //! The writer's transactions follow the rules of `interleaved_transactions_are_isolated_and_durable`
+    //! in `btree_tests.rs`: a key is locked by one open transaction, a write to a key another transaction
+    //! holds is refused and changes nothing, and a refusal for any other reason dooms the transaction.
+
+    use std::collections::BTreeMap;
+    use std::fmt::Debug;
+
+    use roomdb_common::{Error, Rng};
+    use roomdb_sim::{CrashMode, SimVfs, SplitMix64};
+
+    use crate::BTree;
+    use crate::counts_tests::Counts;
+    use crate::run_tests::Run;
+    use crate::snap_tests::Snap;
+
+    pub(crate) const PATH: &str = "db";
+    pub(crate) const PAGE: u32 = 4096;
+    /// Small, so dirty pages outgrow the cache and the writer checkpoints while transactions are open.
+    pub(crate) const CACHE: usize = 8;
+    /// Write transactions the writer process runs at once.
+    pub(crate) const SLOTS: usize = 3;
+    /// Read-only processes beside the writer.
+    pub(crate) const READERS: usize = 2;
+    /// Workload keys are `0..KEYS`. Key `PROBE` is written by the liveness check after each recovery.
+    pub(crate) const KEYS: u32 = 40;
+    pub(crate) const PROBE: u32 = KEYS;
+    pub(crate) const SEEDS: u64 = 40;
+    pub(crate) const STEPS: usize = 200;
+    /// Snapshots a reader holds at once.
+    pub(crate) const MAX_READER_SNAPS: usize = 3;
+    /// A power loss happens on average once in this many steps.
+    pub(crate) const CRASH_ONE_IN: u64 = 40;
+
+    pub(crate) type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    /// Key `i`. Key lengths vary, up to 300 bytes, which is under page/8 for 4 KiB pages.
+    pub(crate) fn key(i: u32) -> Vec<u8> {
+        let mut k = format!("key{i:03}").into_bytes();
+        let n = k.len() + (i as usize % 4) * 100;
+        k.resize(n, b'#');
+        k
+    }
+
+    pub(crate) fn entries_of(map: &Map) -> Vec<(Vec<u8>, Vec<u8>)> {
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Which crash modes a run draws from.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Family {
+        Any,
+        Drop,
+        Keep,
+        Torn,
+    }
+
+    impl Family {
+        /// The crash mode for one power loss. The seed of a random mode is drawn from `rng`.
+        pub(crate) fn mode(self, rng: &mut SplitMix64) -> CrashMode {
+            let kind = match self {
+                Family::Any => rng.next_u64() % 3,
+                Family::Drop => 0,
+                Family::Keep => 1,
+                Family::Torn => 2,
+            };
+            match kind {
+                0 => CrashMode::DropUnsynced,
+                1 => CrashMode::KeepRandom(rng.next_u64()),
+                _ => CrashMode::Torn(rng.next_u64()),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Act {
+        Begin,
+        Put,
+        Delete,
+        Get,
+        Commit,
+        Rollback,
+        Checkpoint,
+        Purge,
+        SnapBegin,
+        SnapRead,
+        SnapEnd,
+    }
+
+    /// What a full read through a snapshot showed.
+    pub(crate) enum Read {
+        /// Every key matched the snapshot's committed state.
+        Ok,
+        /// The tree refused a read with a conflict. The refusal is not a wrong answer.
+        Refused,
+        /// A read failed or returned a value other than the committed state.
+        Wrong(String),
+    }
+
+    /// Reads every workload key through `snap` and checks each against the snapshot's committed state.
+    pub(crate) fn snapshot_mismatch(tree: &mut BTree<SimVfs>, snap: &Snap) -> Read {
+        for i in 0..=PROBE {
+            let k = key(i);
+            let got = match tree.get(snap.id, &k) {
+                Ok(got) => got,
+                Err(Error::Conflict(_)) => return Read::Refused,
+                Err(e) => return Read::Wrong(format!("get through snapshot {}: {e:?}", snap.id)),
+            };
+            let want = snap.state.get(&k);
+            if got.as_deref() != want.map(Vec::as_slice) {
+                return Read::Wrong(format!(
+                    "snapshot {} key {i}: read {}, the committed state at the snapshot has {}",
+                    snap.id,
+                    show(got.as_deref()),
+                    show(want.map(Vec::as_slice)),
+                ));
+            }
+        }
+        Read::Ok
+    }
+
+    /// For a snapshot that must read: a refusal or a wrong read is a failure.
+    pub(crate) fn must_read(run: &Run, verdict: Read, what: &str) {
+        match verdict {
+            Read::Ok => {}
+            Read::Refused => run.fail(format!("{what}: the read was refused")),
+            Read::Wrong(d) => run.fail(format!("{what}: {d}")),
+        }
+    }
+
+    /// A value, shown by its length and the write it came from.
+    pub(crate) fn show(v: Option<&[u8]>) -> String {
+        match v {
+            None => "no value".to_owned(),
+            Some(b) => {
+                let seq = b
+                    .get(..8)
+                    .map(|p| u64::from_be_bytes(p.try_into().expect("eight bytes")))
+                    .unwrap_or(0);
+                format!("a {}-byte value from write {seq}", b.len())
+            }
+        }
+    }
+
+    /// The first few keys that are missing, unexpected, or changed.
+    pub(crate) fn describe_diff(got: &[(Vec<u8>, Vec<u8>)], want: &Map) -> String {
+        let got: Map = got.iter().cloned().collect();
+        let missing: Vec<String> = want
+            .keys()
+            .filter(|k| !got.contains_key(*k))
+            .take(3)
+            .map(|k| format!("{:?}", String::from_utf8_lossy(k)))
+            .collect();
+        let unexpected: Vec<String> = got
+            .keys()
+            .filter(|k| !want.contains_key(*k))
+            .take(3)
+            .map(|k| format!("{:?}", String::from_utf8_lossy(k)))
+            .collect();
+        let changed: Vec<String> = want
+            .iter()
+            .filter(|(k, v)| got.get(*k).is_some_and(|g| g != *v))
+            .take(3)
+            .map(|(k, _)| format!("{:?}", String::from_utf8_lossy(k)))
+            .collect();
+        format!("missing {missing:?}, unexpected {unexpected:?}, changed {changed:?}")
+    }
+
+    pub(crate) fn run_seed(seed: u64, family: Family) -> Counts {
+        let mut run = Run::new(seed, family);
+        for step in 0..STEPS {
+            run.step_no = step;
+            run.act();
+        }
+        run.step_no = STEPS;
+        run.finish();
+        run.counts
+    }
+
+    pub(crate) fn run_family(family: Family) -> Counts {
+        let mut total = Counts::default();
+        for seed in 0..SEEDS {
+            total.merge(&run_seed(seed, family));
+        }
+        eprintln!("{family:?}: {:?}", total.0);
+        total
+    }
+
+    /// Asserts that a run reached each event the invariants are about. Without this, a harness that
+    /// never crashed with a transaction open would pass.
+    pub(crate) fn assert_exercised(c: &Counts) {
+        for what in [
+            "power loss",
+            "power loss with a writer transaction open",
+            "power loss with a reader snapshot open",
+            "pre-recovery reader refused at open",
+            "recovery",
+            "commit ok",
+            "writer put",
+            "checkpoint truncated the log",
+            "reader snapshot begun",
+            "reader snapshot refused: writer transaction open",
+            "reader snapshot read",
+            "writer snapshot read",
+        ] {
+            assert!(c.get(what) > 0, "the run never reached: {what}");
+        }
+    }
+
+    /// Invariants: durability, structure, reader safety and liveness, with every crash mode.
+    #[test]
+    pub(crate) fn power_loss_with_mixed_crash_modes_keeps_committed_state_and_reader_safety() {
+        assert_exercised(&run_family(Family::Any));
+    }
+
+    /// The same invariants, with every power loss dropping all unsynced writes.
+    #[test]
+    pub(crate) fn power_loss_dropping_unsynced_writes_keeps_committed_state() {
+        assert_exercised(&run_family(Family::Drop));
+    }
+
+    /// The same invariants, with every power loss keeping a random subset of unsynced writes.
+    #[test]
+    pub(crate) fn power_loss_keeping_random_unsynced_writes_keeps_committed_state() {
+        assert_exercised(&run_family(Family::Keep));
+    }
+
+    /// The same invariants, with every power loss tearing unsynced writes at random lengths.
+    #[test]
+    pub(crate) fn power_loss_tearing_unsynced_writes_keeps_committed_state() {
+        assert_exercised(&run_family(Family::Torn));
+    }
+
+    /// Reader safety at an unsafe point, deterministically: a writer transaction is open after
+    /// recovery, and its uncommitted write has been checkpointed into the data file. A read-only
+    /// handle opened then must refuse a snapshot.
+    #[test]
+    pub(crate) fn reader_refuses_snapshots_while_a_recovered_writer_has_a_transaction_open() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, PATH, PAGE, CACHE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"kept", b"1").unwrap();
+        w.commit(t).unwrap();
+        drop(w);
+        vfs.crash(CrashMode::DropUnsynced);
+
+        let mut w = BTree::open(&vfs, PATH, CACHE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"in-flight", b"2").unwrap();
+        w.checkpoint().unwrap();
+
+        let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+        assert!(
+            matches!(r.begin_snapshot(), Err(Error::Conflict(_))),
+            "a snapshot was taken at an unsafe point"
+        );
+
+        w.commit(t).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s, b"in-flight").unwrap(), Some(b"2".to_vec()));
+        r.commit(s).unwrap();
+    }
+
+    /// Recovery rolls back losers: a write that a checkpoint put into the data file, from a
+    /// transaction that never committed, is gone after a power loss.
+    #[test]
+    pub(crate) fn losers_checkpointed_before_power_loss_are_gone_after_recovery() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, PATH, PAGE, CACHE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"kept", b"1").unwrap();
+        w.commit(t).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"loser", b"2").unwrap();
+        w.checkpoint().unwrap();
+        drop(w);
+        vfs.crash(CrashMode::DropUnsynced);
+
+        let mut w = BTree::open(&vfs, PATH, CACHE).unwrap();
+        w.check().unwrap();
+        assert_eq!(
+            w.entries().unwrap(),
+            vec![(b"kept".to_vec(), b"1".to_vec())],
+            "an uncommitted write survived recovery"
+        );
     }
 }

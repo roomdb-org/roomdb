@@ -12,6 +12,7 @@
 use roomdb_common::{Error, Result};
 
 use crate::pager::{PAGE_HEADER_LEN, PageId};
+use crate::reader::Reader;
 
 pub(crate) const TYPE_LEAF: u8 = 1;
 pub(crate) const TYPE_INTERNAL: u8 = 2;
@@ -174,35 +175,4 @@ pub(crate) fn split_internal(sizes: &[usize], page_size: usize) -> Result<usize>
 fn put_bytes(image: &mut [u8], pos: &mut usize, bytes: &[u8]) {
     image[*pos..*pos + bytes.len()].copy_from_slice(bytes);
     *pos += bytes.len();
-}
-
-struct Reader<'a> {
-    image: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .filter(|&end| end <= self.image.len())
-            .ok_or_else(|| Error::Corrupt("node entry runs past the end of its page".into()))?;
-        let bytes = &self.image[self.pos..end];
-        self.pos = end;
-        Ok(bytes)
-    }
-
-    fn bytes_u16(&mut self) -> Result<&'a [u8]> {
-        let len = self.take(2)?;
-        let len = u16::from_le_bytes([len[0], len[1]]) as usize;
-        self.take(len)
-    }
-
-    fn u64(&mut self) -> Result<PageId> {
-        let b = self.take(8)?;
-        let mut arr = [0u8; 8];
-        arr.copy_from_slice(b);
-        Ok(u64::from_le_bytes(arr))
-    }
 }

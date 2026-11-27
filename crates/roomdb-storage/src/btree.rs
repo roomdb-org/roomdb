@@ -33,6 +33,9 @@ use crate::coord::Coord;
 use crate::engine::{Engine, FROZEN, Limits, undo_page_of};
 use crate::node::{Node, split_internal, split_leaf};
 use crate::pager::{PageId, check_page_size, corrupt};
+pub use crate::purge_stats::PurgeStats;
+use crate::removal::Removal;
+use crate::split::Split;
 use crate::ssi::{Doom, Ssi};
 use crate::tuple::{self, TupleHeader};
 use crate::wal::{Lsn, Record, TxnId};
@@ -90,19 +93,6 @@ impl<V: Vfs> fmt::Debug for BTree<V> {
     }
 }
 
-/// A child split that the parent must absorb.
-struct Split {
-    sep: Vec<u8>,
-    right: PageId,
-}
-
-/// Outcome of a physical removal below some node.
-struct Removal {
-    found: bool,
-    /// The node freed its own page because it became empty.
-    empty: bool,
-}
-
 /// The isolation level of a read-write transaction, chosen when it begins and fixed for its life.
 ///
 /// Every level takes the key lock on a write, so a write to a key another open transaction
@@ -131,19 +121,6 @@ pub enum Isolation {
     /// the read, plus the transaction's own writes. There is no snapshot, no dependency tracking
     /// and no first-committer check, so non-repeatable reads and lost updates are allowed.
     ReadCommitted,
-}
-
-/// What a purge reclaimed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PurgeStats {
-    /// Superseded versions that no snapshot can reach any more.
-    pub versions_cut: usize,
-    /// Keys whose newest version was a tombstone visible to everyone.
-    pub keys_removed: usize,
-    /// Undo pages that held no reachable record.
-    pub undo_pages_freed: usize,
-    /// Commit-status entries that no reachable version refers to any more.
-    pub commits_forgotten: usize,
 }
 
 /// Where a version is stored: in its leaf entry, or in the undo area.
@@ -1811,3 +1788,7 @@ fn parent_dir(path: &str) -> &str {
         None => ".",
     }
 }
+
+#[cfg(test)]
+#[path = "btree_tests.rs"]
+pub(crate) mod tests;

@@ -14,9 +14,27 @@
 
 #![forbid(unsafe_code)]
 
+mod assignment;
 pub mod ast;
+mod column_def;
+mod create_index;
+mod create_table;
+mod delete;
+mod drop_flags;
+mod drop_index;
+mod drop_table;
 mod error;
+mod foreign_key;
+mod from_clause;
+mod insert;
+mod join;
+mod order_by_item;
 mod parse;
+mod position;
+mod room_db_dialect;
+mod select;
+mod table_ref;
+mod update;
 
 pub use error::{Error, Position, Result};
 

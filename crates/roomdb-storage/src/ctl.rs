@@ -7,19 +7,12 @@
 use roomdb_common::{Error, Result, VfsFile};
 
 use crate::pager::{le32, le64};
-use crate::wal::Lsn;
+pub(crate) use crate::state::State;
 
 const MAGIC: &[u8; 8] = b"ROOMCTL2";
 const SLOT_LEN: u64 = 512;
 /// magic (8) + sequence (8) + LSN (8) + active log (8) + checksum (4).
 const SLOT_BODY_LEN: usize = 36;
-
-/// What the control file records: the newest checkpoint, and the active log file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct State {
-    pub(crate) checkpoint: Lsn,
-    pub(crate) active: usize,
-}
 
 #[derive(Debug)]
 pub(crate) struct Ctl<F: VfsFile> {

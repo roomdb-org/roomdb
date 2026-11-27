@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 use roomdb_common::{Error, Result, VfsFile};
 
+use crate::frame::Frame;
 use crate::wal::Lsn;
 
 /// Smallest page size. Also the amount read to discover a file's real page size.
@@ -77,12 +78,6 @@ pub(crate) fn checksum_ok(image: &[u8]) -> bool {
 pub(crate) fn stamp(image: &mut [u8]) {
     let crc = crc32c::crc32c(&image[8..]);
     image[4..8].copy_from_slice(&crc.to_le_bytes());
-}
-
-#[derive(Debug)]
-struct Frame {
-    image: Vec<u8>,
-    dirty: bool,
 }
 
 #[derive(Debug)]

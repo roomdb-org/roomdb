@@ -22,11 +22,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use roomdb_common::{Error, Result, VfsFile};
 
 use crate::ctl::Ctl;
+pub(crate) use crate::header::Header;
+pub(crate) use crate::limits::Limits;
 use crate::node::Node;
+pub(crate) use crate::open_snapshot::OpenSnapshot;
 use crate::pager::{
     PAGE_HEADER_LEN, PageId, Pager, TYPE_FREE, check_page_size, corrupt, lsn_of, set_lsn, u32_at,
     u64_at,
 };
+pub(crate) use crate::read_state::ReadState;
 use crate::wal::{Lsn, Record, TxnId, Wal};
 
 const MAGIC: &[u8; 8] = b"ROOMDB01";
@@ -49,36 +53,6 @@ thread_local! {
     static FAIL_AFTER_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The file header, held in page 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Header {
-    pub(crate) page_size: usize,
-    pub(crate) root: PageId,
-    pub(crate) page_count: u64,
-    pub(crate) free_head: PageId,
-    /// Undo page that receives the next superseded version. Zero before the first.
-    pub(crate) undo_tail: PageId,
-    /// Bytes used in the tail undo page, after its header.
-    pub(crate) undo_used: u32,
-    /// How long a reader in another process may hold a snapshot before the writer expires it.
-    pub(crate) max_transaction_age: u64,
-    /// Undo pages in the chain, tail included. Changed in the same write as `undo_tail`, so
-    /// the undo size is known without walking the chain. Zero exactly when `undo_tail` is zero.
-    pub(crate) undo_pages: u64,
-    /// Undo size in bytes above which an alert is raised. Never zero.
-    pub(crate) undo_alert_bytes: u64,
-    /// Undo size in bytes above which the writer purges on its own. Never zero.
-    pub(crate) undo_purge_bytes: u64,
-}
-
-/// Settings written into the file header at creation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Limits {
-    pub(crate) max_transaction_age: u64,
-    pub(crate) undo_alert_bytes: u64,
-    pub(crate) undo_purge_bytes: u64,
-}
-
 #[derive(Debug)]
 pub(crate) struct Engine<F: VfsFile> {
     pager: Pager<F>,
@@ -95,32 +69,9 @@ pub(crate) struct Engine<F: VfsFile> {
     reader: Option<ReadState>,
 }
 
-/// What a read-only engine knows about the log.
-#[derive(Debug)]
-pub(crate) struct ReadState {
-    /// Every page change in the log, per page, in LSN order.
-    changes: BTreeMap<PageId, Vec<Change>>,
-    /// Log position up to which `changes` and the commit table are complete.
-    scanned: Lsn,
-    /// The snapshot the reads in progress use. Set by `use_snapshot` before each read, and
-    /// zero when none has been chosen.
-    snapshot: Lsn,
-    /// Open snapshots, by LSN. Two snapshots taken at the same LSN share one entry.
-    snapshots: BTreeMap<Lsn, OpenSnapshot>,
-}
-
-/// One LSN with snapshots open at it.
-#[derive(Debug)]
-struct OpenSnapshot {
-    /// How many snapshots are open at this LSN. The entry goes when the count reaches zero.
-    holders: usize,
-    /// The file header as of this LSN, so the header is reloaded only once per snapshot.
-    header: Header,
-}
-
 /// One change to a page, as the log recorded it.
 #[derive(Debug)]
-enum Change {
+pub(crate) enum Change {
     /// A full page image, logged before the page's first change after a checkpoint.
     Image { lsn: Lsn, image: Vec<u8> },
     /// Bytes written at `offset` by the change logged at `lsn`.
@@ -661,13 +612,13 @@ impl<F: VfsFile> Engine<F> {
                     "injected failure after the log copy",
                 )));
             }
-            self.ctl.write(crate::ctl::State {
+            self.ctl.write(crate::state::State {
                 checkpoint: lsn,
                 active: target,
             })?;
             self.wal.activate(target, cut);
         } else {
-            self.ctl.write(crate::ctl::State {
+            self.ctl.write(crate::state::State {
                 checkpoint: lsn,
                 active: self.wal.active(),
             })?;
@@ -1191,3 +1142,7 @@ fn changed_range(old: &[u8], new: &[u8]) -> Option<(usize, usize)> {
     let last = old.iter().zip(new).rposition(|(a, b)| a != b)?;
     Some((first, last + 1))
 }
+
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod tests;

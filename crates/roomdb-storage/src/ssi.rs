@@ -27,15 +27,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::span::Span;
 use crate::wal::TxnId;
-
-/// When a tracked transaction began and, once it commits, when it did. Log positions order
-/// both, because a transaction's id is the LSN of its begin record.
-#[derive(Debug, Clone, Copy)]
-struct Span {
-    begin: u64,
-    commit: Option<u64>,
-}
 
 /// Whether two transactions were both running at some point, so one may have seen the other's
 /// effects or been overtaken by them.
@@ -255,3 +248,7 @@ impl Ssi {
         self.tracked.len()
     }
 }
+
+#[cfg(test)]
+#[path = "ssi_tests.rs"]
+mod tests;

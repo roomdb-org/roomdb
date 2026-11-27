@@ -106,41 +106,33 @@ fn until_done<T>(mut op: impl FnMut() -> Result<T>) -> (T, u32) {
 }
 
 /// A small deterministic generator, so each thread's choices depend only on its seed.
-struct Lcg(u64);
-
-impl Lcg {
-    fn draw(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        self.0 >> 33
-    }
+fn next_draw(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    *state >> 33
 }
 
-#[derive(Default)]
-struct Counts {
-    committed: AtomicU64,
-    declined: AtomicU64,
-    retries: AtomicU64,
-}
+/// Per-run counters, indexed by the constants below.
+type Counts = [AtomicU64; 3];
+const COMMITTED: usize = 0;
+const DECLINED: usize = 1;
+const RETRIES: usize = 2;
 
 /// One writer thread: random transfers, each retried until it commits or is declined.
 fn transfer_loop(db: &Database<OsVfs>, seed: u64, counts: &Counts) {
-    let mut rng = Lcg(seed);
+    let mut rng = seed;
     for _ in 0..TRANSFERS_PER_THREAD {
-        let from = (rng.draw() % u64::from(ACCOUNTS)) as u32;
-        let to = (from + 1 + (rng.draw() % u64::from(ACCOUNTS - 1)) as u32) % ACCOUNTS;
-        let amount = rng.draw() % 50 + 1;
+        let from = (next_draw(&mut rng) % u64::from(ACCOUNTS)) as u32;
+        let to = (from + 1 + (next_draw(&mut rng) % u64::from(ACCOUNTS - 1)) as u32) % ACCOUNTS;
+        let amount = next_draw(&mut rng) % 50 + 1;
         let (moved, retries) = until_done(|| transfer(db, from, to, amount));
         if moved {
-            counts.committed.fetch_add(1, Ordering::Relaxed);
+            counts[COMMITTED].fetch_add(1, Ordering::Relaxed);
         } else {
-            counts.declined.fetch_add(1, Ordering::Relaxed);
+            counts[DECLINED].fetch_add(1, Ordering::Relaxed);
         }
-        counts
-            .retries
-            .fetch_add(u64::from(retries), Ordering::Relaxed);
+        counts[RETRIES].fetch_add(u64::from(retries), Ordering::Relaxed);
     }
 }
 
@@ -181,8 +173,8 @@ fn serializable_transfers_keep_the_total_and_every_snapshot_sums_to_it() {
     let total = sum_accounts(|key| db.get(key)).expect("read after the run");
     assert_eq!(total, TOTAL, "the total changed after the run");
 
-    let committed = counts.committed.load(Ordering::Relaxed);
-    let declined = counts.declined.load(Ordering::Relaxed);
+    let committed = counts[COMMITTED].load(Ordering::Relaxed);
+    let declined = counts[DECLINED].load(Ordering::Relaxed);
     assert_eq!(
         committed + declined,
         u64::from(THREADS * TRANSFERS_PER_THREAD),
@@ -191,7 +183,7 @@ fn serializable_transfers_keep_the_total_and_every_snapshot_sums_to_it() {
     assert!(committed > 0, "no transfer committed");
     eprintln!(
         "serializable: {committed} committed, {declined} declined, {} retries, {} snapshots",
-        counts.retries.load(Ordering::Relaxed),
+        counts[RETRIES].load(Ordering::Relaxed),
         snapshots.load(Ordering::Relaxed),
     );
 }
@@ -311,7 +303,7 @@ fn read_only_handle_sees_the_total_while_writers_commit() {
         snapshots.load(Ordering::Relaxed),
         overlapped.load(Ordering::Relaxed),
         conflicts.load(Ordering::Relaxed),
-        counts.committed.load(Ordering::Relaxed),
-        counts.retries.load(Ordering::Relaxed),
+        counts[COMMITTED].load(Ordering::Relaxed),
+        counts[RETRIES].load(Ordering::Relaxed),
     );
 }
