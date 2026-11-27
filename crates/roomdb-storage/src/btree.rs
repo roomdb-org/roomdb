@@ -708,8 +708,8 @@ impl<V: Vfs> BTree<V> {
     /// Publishes the stable LSN and the safe LSN, and returns the stable LSN. The log is made
     /// durable first, so a process that starts after a power loss never reads past the durable
     /// log at an LSN published here. The safe LSN is the stable LSN only when no read-write
-    /// transaction is open, and zero otherwise. The stable LSN is set first, so a reader that
-    /// sees a safe LSN also sees a stable LSN at least as new.
+    /// transaction is open, and zero otherwise. The stable LSN is stored first, but no reader in
+    /// another process reads it, so that order is not relied on across processes.
     fn publish_stable(&mut self) -> Result<Lsn> {
         self.eng.sync_log()?;
         let at = self.eng.log_end();

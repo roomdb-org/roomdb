@@ -172,8 +172,9 @@ impl<V: Vfs> Coord<V> {
     }
 
     /// Publishes the safe LSN: the stable LSN while no read-write transaction is active, and
-    /// zero while one is. Called by the lease holder after `set_stable`, so a reader that
-    /// sees a safe LSN also sees a stable LSN at least as new.
+    /// zero while one is. Called by the lease holder after `set_stable`. Readers in other
+    /// processes read only the safe LSN, so the order of the two stores is not relied on across
+    /// processes. The writer's own horizon reads see both stores, since it runs them in program order.
     pub(crate) fn set_safe(&self, lsn: u64) {
         self.region.atomic_u64(SAFE_AT).store(lsn, SeqCst);
     }
