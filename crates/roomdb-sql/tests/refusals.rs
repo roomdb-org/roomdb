@@ -180,9 +180,8 @@ fn refuses_aggregates_outside_select_list_and_order_by() {
 }
 
 #[test]
-fn refuses_limit_that_is_not_a_literal() {
-    assert_unsupported("SELECT a FROM t LIMIT a", "LIMIT");
-    assert_unsupported("SELECT a FROM t LIMIT 1 + 1", "LIMIT");
+fn refuses_limit_offset_comma_count() {
+    // `LIMIT a` and `LIMIT 1 + 1` now parse, and the binder checks them.
     assert_unsupported("SELECT a FROM t LIMIT 1, 2", "LIMIT offset, count");
 }
 

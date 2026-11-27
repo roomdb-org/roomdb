@@ -5,7 +5,9 @@ mod common;
 use common::one;
 use proptest::prelude::*;
 use roomdb_sql::ast::{DataType, JoinKind, ReferentialAction};
-use roomdb_sql::bound::{BoundConstraint, BoundExpr, BoundExprKind, BoundStatement};
+use roomdb_sql::bound::{
+    BoundConstraint, BoundExpr, BoundExprKind, BoundLimit, BoundOrderByItem, BoundStatement,
+};
 use roomdb_sql::{Column, Error, InMemoryCatalog, Index, Table, bind};
 
 // ---------------------------------------------------------------------------
@@ -388,15 +390,23 @@ fn join_condition_must_be_boolean() {
 fn arithmetic_on_text_is_a_type_mismatch() {
     assert_eq!(
         bind_err("SELECT name + 1 FROM users"),
-        mismatch("+", "INTEGER", "TEXT")
+        mismatch("+", "INTEGER or REAL", "TEXT")
     );
 }
 
 #[test]
-fn arithmetic_on_real_is_a_type_mismatch() {
+fn arithmetic_on_boolean_is_a_type_mismatch() {
     assert_eq!(
-        bind_err("SELECT score * 2 FROM users"),
-        mismatch("*", "INTEGER", "REAL")
+        bind_err("SELECT active * 2 FROM users"),
+        mismatch("*", "INTEGER or REAL", "BOOLEAN")
+    );
+    assert_eq!(
+        bind_err("SELECT -active FROM users"),
+        mismatch("unary -", "INTEGER or REAL", "BOOLEAN")
+    );
+    assert_eq!(
+        bind_err("SELECT +name FROM users"),
+        mismatch("unary +", "INTEGER or REAL", "TEXT")
     );
 }
 
@@ -404,6 +414,53 @@ fn arithmetic_on_real_is_a_type_mismatch() {
 fn integer_arithmetic_binds_to_integer() {
     let select = select_of(bind_ok("SELECT age * 2 + 1, -age FROM users"));
     assert_eq!(select.projection[0].expr.data_type, DataType::Integer);
+    assert_eq!(select.projection[1].expr.data_type, DataType::Integer);
+}
+
+#[test]
+fn real_arithmetic_binds_to_real_when_either_side_is_real() {
+    let cases = [
+        "SELECT score * 2 FROM users",
+        "SELECT 2 * score FROM users",
+        "SELECT score + score FROM users",
+        "SELECT score - 0.5 FROM users",
+        "SELECT score / 4 FROM users",
+        "SELECT age + 1.5 FROM users",
+        "SELECT 1.5 + 2 FROM users",
+        "SELECT NULL + 1.5 FROM users",
+        "SELECT -score, +score FROM users",
+    ];
+    for sql in cases {
+        let select = select_of(bind_ok(sql));
+        for item in &select.projection {
+            assert_eq!(item.expr.data_type, DataType::Real, "`{sql}`");
+        }
+    }
+}
+
+#[test]
+fn integer_and_null_arithmetic_stays_integer() {
+    let select = select_of(bind_ok("SELECT age / 3, +age, NULL + 1, -NULL FROM users"));
+    let types: Vec<DataType> = select
+        .projection
+        .iter()
+        .map(|item| item.expr.data_type)
+        .collect();
+    assert_eq!(
+        types,
+        vec![
+            DataType::Integer,
+            DataType::Integer,
+            DataType::Integer,
+            DataType::Null
+        ]
+    );
+}
+
+#[test]
+fn division_by_zero_binds_because_it_is_a_runtime_error() {
+    let select = select_of(bind_ok("SELECT score / 0, age / 0 FROM users"));
+    assert_eq!(select.projection[0].expr.data_type, DataType::Real);
     assert_eq!(select.projection[1].expr.data_type, DataType::Integer);
 }
 
@@ -449,21 +506,258 @@ fn aggregate_is_refused_by_name() {
 }
 
 #[test]
-fn group_by_order_by_and_limit_are_refused_by_name() {
+fn group_by_is_refused_by_name() {
+    assert_eq!(
+        bind_err("SELECT id FROM users GROUP BY id"),
+        Error::Unsupported {
+            construct: "GROUP BY".to_owned()
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// SELECT: ORDER BY and LIMIT
+// ---------------------------------------------------------------------------
+
+fn order_by_of(sql: &str) -> Vec<BoundOrderByItem> {
+    select_of(bind_ok(sql)).order_by
+}
+
+fn limit_of(sql: &str) -> Option<BoundLimit> {
+    select_of(bind_ok(sql)).limit
+}
+
+/// The message of an [`Error::InvalidLimit`], panicking on any other error.
+fn invalid_limit(sql: &str) -> String {
+    match bind_err(sql) {
+        Error::InvalidLimit { message } => message,
+        other => panic!("`{sql}` should be an invalid LIMIT, got {other:?}"),
+    }
+}
+
+#[test]
+fn order_by_a_column_binds_to_a_column_key() {
+    let items = order_by_of("SELECT id FROM users ORDER BY age");
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].expr.kind,
+        BoundExprKind::Column {
+            relation: 0,
+            column: 2
+        }
+    );
+    assert_eq!(items[0].expr.data_type, DataType::Integer);
+    assert!(!items[0].descending);
+}
+
+#[test]
+fn order_by_an_expression_over_columns_binds_to_its_type() {
+    let items = order_by_of("SELECT id FROM users ORDER BY age * 2 + 1, score / 2");
+    assert_eq!(items[0].expr.data_type, DataType::Integer);
+    assert_eq!(items[1].expr.data_type, DataType::Real);
+}
+
+#[test]
+fn order_by_across_a_join_resolves_each_relation() {
+    let items = order_by_of(
+        "SELECT u.id FROM users u JOIN orders o ON u.id = o.user_id ORDER BY o.amount DESC",
+    );
+    assert_eq!(
+        items[0].expr.kind,
+        BoundExprKind::Column {
+            relation: 1,
+            column: 2
+        }
+    );
+    assert!(items[0].descending);
+}
+
+#[test]
+fn order_by_two_items_keeps_their_order_and_directions() {
+    let items = order_by_of("SELECT id FROM users ORDER BY name DESC, id ASC, age");
+    let keys: Vec<(usize, bool)> = items
+        .iter()
+        .map(|item| match &item.expr.kind {
+            BoundExprKind::Column { column, .. } => (*column, item.descending),
+            other => panic!("expected a column key, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(keys, vec![(1, true), (0, false), (2, false)]);
+}
+
+#[test]
+fn order_by_unknown_column_is_an_unknown_column() {
+    assert_eq!(
+        bind_err("SELECT id FROM users ORDER BY nope"),
+        Error::UnknownColumn {
+            table: None,
+            name: "nope".to_owned()
+        }
+    );
+}
+
+#[test]
+fn order_by_aggregate_is_refused_by_name() {
+    assert_eq!(
+        bind_err("SELECT id FROM users ORDER BY COUNT(*)"),
+        Error::Unsupported {
+            construct: "aggregate function COUNT".to_owned()
+        }
+    );
+}
+
+#[test]
+fn order_by_column_position_is_refused_by_name() {
+    assert_eq!(
+        bind_err("SELECT id FROM users ORDER BY 1"),
+        Error::Unsupported {
+            construct: "ORDER BY column position".to_owned()
+        }
+    );
+}
+
+#[test]
+fn order_by_an_output_alias_is_refused_even_when_a_column_has_the_same_name() {
+    // An unqualified name that matches an output alias must not fall through to a FROM column.
     let cases = [
-        ("SELECT id FROM users GROUP BY id", "GROUP BY"),
-        ("SELECT id FROM users ORDER BY id", "ORDER BY"),
-        ("SELECT id FROM users LIMIT 1", "LIMIT"),
+        "SELECT age + 1 AS next FROM users ORDER BY next",
+        "SELECT age AS id FROM users ORDER BY id",
+        "SELECT age AS id FROM users ORDER BY \"id\"",
     ];
-    for (sql, construct) in cases {
+    for sql in cases {
         assert_eq!(
             bind_err(sql),
             Error::Unsupported {
-                construct: construct.to_owned()
+                construct: "ORDER BY on a select alias".to_owned()
             },
             "`{sql}`"
         );
     }
+}
+
+#[test]
+fn order_by_a_qualified_name_is_a_column_even_when_an_alias_matches() {
+    let items = order_by_of("SELECT age AS id FROM users ORDER BY users.id");
+    assert_eq!(
+        items[0].expr.kind,
+        BoundExprKind::Column {
+            relation: 0,
+            column: 0
+        }
+    );
+}
+
+#[test]
+fn order_by_the_expression_of_an_aliased_item_binds_over_columns() {
+    let items = order_by_of("SELECT age + 1 AS next FROM users ORDER BY age + 1");
+    assert_eq!(items[0].expr.data_type, DataType::Integer);
+}
+
+#[test]
+fn limit_binds_to_its_folded_count() {
+    assert_eq!(
+        limit_of("SELECT id FROM users LIMIT 10"),
+        Some(BoundLimit { count: 10 })
+    );
+    assert_eq!(
+        limit_of("SELECT id FROM users LIMIT 0"),
+        Some(BoundLimit { count: 0 })
+    );
+    assert_eq!(
+        limit_of("SELECT id FROM users LIMIT 1 + 1"),
+        Some(BoundLimit { count: 2 })
+    );
+    assert_eq!(
+        limit_of("SELECT id FROM users LIMIT 2 * 3 - 1"),
+        Some(BoundLimit { count: 5 })
+    );
+    assert_eq!(
+        limit_of("SELECT id FROM users LIMIT 10 / 3"),
+        Some(BoundLimit { count: 3 })
+    );
+    assert_eq!(limit_of("SELECT id FROM users"), None);
+}
+
+#[test]
+fn limit_that_is_negative_is_refused() {
+    let message = invalid_limit("SELECT id FROM users LIMIT -1");
+    assert!(message.contains("non-negative"), "{message}");
+    invalid_limit("SELECT id FROM users LIMIT 2 - 3");
+}
+
+#[test]
+fn limit_that_refers_to_a_column_is_refused() {
+    assert_eq!(
+        invalid_limit("SELECT id FROM users LIMIT age"),
+        "LIMIT cannot refer to a column"
+    );
+    assert_eq!(
+        invalid_limit("SELECT id FROM users LIMIT age + 1"),
+        "LIMIT cannot refer to a column"
+    );
+}
+
+#[test]
+fn limit_with_an_unknown_column_is_an_unknown_column() {
+    assert_eq!(
+        bind_err("SELECT id FROM users LIMIT nope"),
+        Error::UnknownColumn {
+            table: None,
+            name: "nope".to_owned()
+        }
+    );
+}
+
+#[test]
+fn limit_of_real_is_a_type_mismatch() {
+    assert_eq!(
+        bind_err("SELECT id FROM users LIMIT 1.5"),
+        mismatch("LIMIT", "INTEGER", "REAL")
+    );
+    assert_eq!(
+        bind_err("SELECT id FROM users LIMIT 1 + 0.5"),
+        mismatch("LIMIT", "INTEGER", "REAL")
+    );
+}
+
+#[test]
+fn limit_of_other_types_is_a_type_mismatch() {
+    assert_eq!(
+        bind_err("SELECT id FROM users LIMIT 'x'"),
+        mismatch("LIMIT", "INTEGER", "TEXT")
+    );
+    assert_eq!(
+        bind_err("SELECT id FROM users LIMIT TRUE"),
+        mismatch("LIMIT", "INTEGER", "BOOLEAN")
+    );
+    assert_eq!(
+        bind_err("SELECT id FROM users LIMIT NULL"),
+        mismatch("LIMIT", "INTEGER", "NULL")
+    );
+}
+
+#[test]
+fn limit_whose_value_is_null_is_a_type_mismatch() {
+    assert_eq!(
+        bind_err("SELECT id FROM users LIMIT NULL + 1"),
+        mismatch("LIMIT", "INTEGER", "NULL")
+    );
+}
+
+#[test]
+fn limit_division_by_zero_and_overflow_are_refused() {
+    assert_eq!(
+        invalid_limit("SELECT id FROM users LIMIT 1 / 0"),
+        "division by zero in LIMIT"
+    );
+    assert_eq!(
+        invalid_limit("SELECT id FROM users LIMIT 9223372036854775807 + 1"),
+        "LIMIT overflows INTEGER"
+    );
+    assert_eq!(
+        invalid_limit("SELECT id FROM users LIMIT -9223372036854775807 - 2"),
+        "LIMIT overflows INTEGER"
+    );
 }
 
 #[test]

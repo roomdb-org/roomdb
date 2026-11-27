@@ -2,7 +2,7 @@
 
 use crate::ast::{AggregateFunc, BinaryOp, DataType, Expr, Literal, UnaryOp};
 use crate::bind_support::unsupported;
-use crate::bind_types::{common_type, mismatch, require_boolean, require_integer};
+use crate::bind_types::{arithmetic_type, common_type, mismatch, require_boolean, require_numeric};
 use crate::bound_expr::BoundExpr;
 use crate::bound_expr_kind::BoundExprKind;
 use crate::error::Result;
@@ -59,11 +59,11 @@ fn bind_unary(scope: &Scope, op: UnaryOp, operand: &Expr) -> Result<BoundExpr> {
             DataType::Boolean
         }
         UnaryOp::Neg => {
-            require_integer(&operand, "unary -")?;
+            require_numeric(&operand, "unary -")?;
             operand.data_type
         }
         UnaryOp::Plus => {
-            require_integer(&operand, "unary +")?;
+            require_numeric(&operand, "unary +")?;
             operand.data_type
         }
     };
@@ -102,13 +102,9 @@ fn bind_binary(scope: &Scope, op: BinaryOp, left: &Expr, right: &Expr) -> Result
             DataType::Boolean
         }
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
-            require_integer(&left, symbol)?;
-            require_integer(&right, symbol)?;
-            if left.data_type == DataType::Null && right.data_type == DataType::Null {
-                DataType::Null
-            } else {
-                DataType::Integer
-            }
+            require_numeric(&left, symbol)?;
+            require_numeric(&right, symbol)?;
+            arithmetic_type(left.data_type, right.data_type)
         }
         BinaryOp::Mod => return Err(unsupported("operator %")),
     };

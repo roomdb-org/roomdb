@@ -16,6 +16,6 @@ pub struct Select {
     pub group_by: Vec<Expr>,
     /// The `ORDER BY` items.
     pub order_by: Vec<OrderByItem>,
-    /// The `LIMIT` count.
-    pub limit: Option<u64>,
+    /// The `LIMIT` count, as written. The binder checks it.
+    pub limit: Option<Expr>,
 }
