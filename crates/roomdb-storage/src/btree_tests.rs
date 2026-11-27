@@ -2002,6 +2002,42 @@ mod read_expiry {
             "got {result:?}, expected SnapshotTooOld"
         );
     }
+
+    /// The writer expires the snapshot while a chain is streaming, after the first chunk was passed
+    /// on. The next page must not be passed on: the stream stops with SnapshotTooOld.
+    #[test]
+    fn expiry_while_a_chain_streams_stops_before_the_next_chunk() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create_with_max_transaction_age(&vfs, PATH, PAGE, CACHE, LIMIT).unwrap();
+        let old: Vec<u8> = (0..30_000).map(|i| (i % 251) as u8).collect();
+        let t = w.begin().unwrap();
+        w.put(t, b"k", &old).unwrap();
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+        let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        let writer = Rc::new(RefCell::new(w));
+        let mut calls = 0;
+        let result = r.get_chunks(s, b"k", |_chunk| {
+            calls += 1;
+            if calls == 1 {
+                let mut w = writer.borrow_mut();
+                let t = w.begin().unwrap();
+                w.put(t, b"k", b"new").unwrap();
+                w.commit(t).unwrap();
+                vfs.advance_clock(2 * LIMIT);
+                w.checkpoint().unwrap();
+            }
+            Ok(())
+        });
+        assert!(
+            matches!(result, Err(Error::SnapshotTooOld)),
+            "got {result:?}, expected SnapshotTooOld"
+        );
+        assert_eq!(calls, 1, "a chunk was passed on after the snapshot expired");
+        r.rollback(s).unwrap();
+        drop(writer);
+    }
 }
 
 /// Snapshot and read-committed transactions, modelled exactly. Both take key locks, so a write to a
@@ -3235,6 +3271,8 @@ mod overflow_values {
     use crate::Isolation;
     use crate::btree::MAX_VALUE_LEN;
     use crate::overflow;
+    use crate::pager::PageId;
+    use crate::tuple;
     use roomdb_sim::CrashMode;
 
     /// A value of `len` bytes that is not a repetition of one byte, so a misplaced chunk shows.
@@ -3419,6 +3457,303 @@ mod overflow_values {
         let mut tree = BTree::open(&vfs, PATH, 16).unwrap();
         assert_eq!(read(&mut tree, b"k"), None);
         tree.check().unwrap();
+    }
+
+    /// Reads `key` with `get_chunks` in transaction `t`. Returns whether the key has a value, and the
+    /// chunks it was passed, in order.
+    fn chunks(tree: &mut BTree<SimVfs>, t: TxnId, key: &[u8]) -> (bool, Vec<Vec<u8>>) {
+        let mut parts = Vec::new();
+        let found = tree
+            .get_chunks(t, key, |chunk| {
+                parts.push(chunk.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        (found, parts)
+    }
+
+    /// The chunk lengths `get_chunks` passes on for a value of `len` bytes: one chunk when the value
+    /// is inline, and otherwise one per page of its chain, full pages first.
+    fn chunk_lengths(len: usize) -> Vec<usize> {
+        let inline = PAGE as usize / 4;
+        let cap = overflow::capacity(PAGE as usize);
+        if len <= inline {
+            return vec![len];
+        }
+        let mut lens = vec![cap; len / cap];
+        if !len.is_multiple_of(cap) {
+            lens.push(len % cap);
+        }
+        lens
+    }
+
+    /// The pages of the overflow chain of the value under `key`, in order.
+    fn chain_of(tree: &mut BTree<SimVfs>, key: &[u8]) -> Vec<PageId> {
+        let stored = tree.stored_of(key).unwrap().unwrap();
+        let (header, _) = tuple::decode(&stored).unwrap();
+        let mut pages = Vec::new();
+        let mut id = header.overflow;
+        while id != 0 {
+            pages.push(id);
+            let image = tree.eng.read(id).unwrap();
+            id = u64::from_le_bytes(
+                image[overflow::NEXT_AT..overflow::NEXT_AT + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+        }
+        pages
+    }
+
+    /// Rewrites page `id` in a committed transaction, after `edit` has changed its image.
+    fn rewrite_page(tree: &mut BTree<SimVfs>, id: PageId, edit: impl FnOnce(&mut [u8])) {
+        let mut image = tree.eng.read(id).unwrap();
+        edit(&mut image[..]);
+        let t = tree.begin().unwrap();
+        tree.eng.write(t, id, image).unwrap();
+        tree.commit(t).unwrap();
+    }
+
+    /// Both reads fail on the corrupt chain of `key`, and `get_chunks` passes on no chunk.
+    fn assert_corrupt(tree: &mut BTree<SimVfs>, key: &[u8]) {
+        let t = tree.begin().unwrap();
+        let mut calls = 0;
+        let streamed = tree.get_chunks(t, key, |_| {
+            calls += 1;
+            Ok(())
+        });
+        assert!(streamed.is_err(), "a corrupt chain streamed: {streamed:?}");
+        assert_eq!(
+            calls, 0,
+            "a chunk was passed on before the chain was found corrupt"
+        );
+        assert!(tree.get(t, key).is_err(), "get returned a corrupt chain");
+        tree.commit(t).unwrap();
+    }
+
+    #[test]
+    fn chunks_match_get_and_follow_the_pages_at_the_inline_boundary() {
+        let (_vfs, mut tree) = tree();
+        let inline = PAGE as usize / 4;
+        let cap = overflow::capacity(PAGE as usize);
+        let lengths = [
+            0,
+            1,
+            inline - 1,
+            inline,
+            inline + 1,
+            cap,
+            cap + 1,
+            2 * cap,
+            3 * cap + 17,
+        ];
+        for (i, len) in lengths.into_iter().enumerate() {
+            let key = format!("k{i}");
+            let v = value(len, i as u8);
+            commit_put(&mut tree, key.as_bytes(), &v);
+            let r = tree.begin().unwrap();
+            let (found, parts) = chunks(&mut tree, r, key.as_bytes());
+            assert!(found, "length {len}");
+            let lens: Vec<usize> = parts.iter().map(Vec::len).collect();
+            assert_eq!(lens, chunk_lengths(len), "chunk lengths for {len} bytes");
+            assert_eq!(parts.concat(), v, "chunks for {len} bytes");
+            assert_eq!(
+                tree.get(r, key.as_bytes()).unwrap(),
+                Some(v),
+                "get for {len} bytes"
+            );
+            tree.commit(r).unwrap();
+        }
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn an_absent_or_deleted_key_passes_on_no_chunk() {
+        let (_vfs, mut tree) = tree();
+        let v = value(20_000, 13);
+        commit_put(&mut tree, b"gone", &v);
+        let before = tree.begin_with(Isolation::Snapshot).unwrap();
+        let t = tree.begin().unwrap();
+        assert!(tree.delete(t, b"gone").unwrap());
+        tree.commit(t).unwrap();
+        let after = tree.begin().unwrap();
+        assert_eq!(chunks(&mut tree, after, b"gone"), (false, vec![]));
+        assert_eq!(chunks(&mut tree, after, b"never"), (false, vec![]));
+        // The snapshot taken before the delete still sees the value, chunk by chunk.
+        let (found, parts) = chunks(&mut tree, before, b"gone");
+        assert!(found);
+        assert_eq!(parts.concat(), v);
+        tree.commit(after).unwrap();
+        tree.commit(before).unwrap();
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn a_transaction_streams_its_own_writes() {
+        let (_vfs, mut tree) = tree();
+        let small = value(5000, 9);
+        let first = value(20_000, 1);
+        let second = value(9000, 2);
+        commit_put(&mut tree, b"k", &small);
+        let t = tree.begin().unwrap();
+        tree.put(t, b"k", &first).unwrap();
+        assert_eq!(chunks(&mut tree, t, b"k").1.concat(), first);
+        tree.put(t, b"k", &second).unwrap();
+        assert_eq!(chunks(&mut tree, t, b"k").1.concat(), second);
+        assert!(tree.delete(t, b"k").unwrap());
+        assert_eq!(chunks(&mut tree, t, b"k"), (false, vec![]));
+        tree.rollback(t).unwrap();
+        assert_eq!(read(&mut tree, b"k"), Some(small));
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn snapshot_and_serializable_readers_stream_the_version_they_began_with() {
+        let (_vfs, mut tree) = tree();
+        let old = value(12_000, 1);
+        let new = value(30_000, 2);
+        commit_put(&mut tree, b"k", &old);
+        let snap = tree.begin_with(Isolation::Snapshot).unwrap();
+        let ser = tree.begin().unwrap();
+        let committed = tree.begin_with(Isolation::ReadCommitted).unwrap();
+        commit_put(&mut tree, b"k", &new);
+        assert_eq!(chunks(&mut tree, snap, b"k").1.concat(), old);
+        assert_eq!(chunks(&mut tree, ser, b"k").1.concat(), old);
+        assert_eq!(chunks(&mut tree, committed, b"k").1.concat(), new);
+        tree.commit(snap).unwrap();
+        tree.commit(ser).unwrap();
+        tree.commit(committed).unwrap();
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn a_closure_error_stops_the_stream_and_is_returned() {
+        let (_vfs, mut tree) = tree();
+        let cap = overflow::capacity(PAGE as usize);
+        commit_put(&mut tree, b"k", &value(5 * cap, 3));
+        let r = tree.begin().unwrap();
+        let mut calls = 0;
+        let err = tree
+            .get_chunks(r, b"k", |_| {
+                calls += 1;
+                if calls == 2 {
+                    Err(Error::Conflict("stop at the second chunk".to_string()))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Conflict(m) if m == "stop at the second chunk"),
+            "got {err:?}"
+        );
+        assert_eq!(calls, 2, "the stream went on after the closure failed");
+        tree.commit(r).unwrap();
+    }
+
+    #[test]
+    fn a_page_claiming_more_data_than_fits_fails_before_any_chunk() {
+        let (_vfs, mut tree) = tree();
+        let cap = overflow::capacity(PAGE as usize);
+        commit_put(&mut tree, b"k", &value(3 * cap + 17, 4));
+        let last = *chain_of(&mut tree, b"k").last().unwrap();
+        rewrite_page(&mut tree, last, |image| {
+            image[overflow::USED_AT..overflow::USED_AT + 4]
+                .copy_from_slice(&((cap + 1) as u32).to_le_bytes());
+        });
+        assert_corrupt(&mut tree, b"k");
+    }
+
+    #[test]
+    fn a_chain_that_ends_at_a_page_past_the_file_fails_before_any_chunk() {
+        let (_vfs, mut tree) = tree();
+        let cap = overflow::capacity(PAGE as usize);
+        commit_put(&mut tree, b"k", &value(3 * cap + 17, 5));
+        let last = *chain_of(&mut tree, b"k").last().unwrap();
+        let past = tree.page_count() + 10;
+        rewrite_page(&mut tree, last, |image| {
+            image[overflow::NEXT_AT..overflow::NEXT_AT + 8].copy_from_slice(&past.to_le_bytes());
+        });
+        assert_corrupt(&mut tree, b"k");
+    }
+
+    #[test]
+    fn a_chain_that_loops_fails_before_any_chunk() {
+        let (_vfs, mut tree) = tree();
+        let cap = overflow::capacity(PAGE as usize);
+        commit_put(&mut tree, b"k", &value(3 * cap + 17, 6));
+        let pages = chain_of(&mut tree, b"k");
+        let (first, last) = (pages[0], *pages.last().unwrap());
+        rewrite_page(&mut tree, last, |image| {
+            image[overflow::NEXT_AT..overflow::NEXT_AT + 8].copy_from_slice(&first.to_le_bytes());
+        });
+        assert_corrupt(&mut tree, b"k");
+    }
+
+    #[test]
+    fn a_read_only_handle_streams_a_chain_the_writer_committed() {
+        let vfs = SimVfs::new();
+        let mut writer = BTree::create(&vfs, PATH, PAGE, 16).unwrap();
+        let v = value(30_000, 12);
+        commit_put(&mut writer, b"k", &v);
+        let mut reader = BTree::open_read_only(&vfs, PATH, 16).unwrap();
+        let s = reader.begin_snapshot().unwrap();
+        let (found, parts) = chunks(&mut reader, s, b"k");
+        assert!(found);
+        let lens: Vec<usize> = parts.iter().map(Vec::len).collect();
+        assert_eq!(lens, chunk_lengths(v.len()));
+        assert_eq!(parts.concat(), v);
+        reader.commit(s).unwrap();
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 100, ..ProptestConfig::default() })]
+
+        /// Each step commits a put or a delete, or rolls a put back, on one of three keys. After each
+        /// step, for every key, `get_chunks` passes on the value that `get` returns and the model
+        /// holds, in chunks of the page layout's lengths.
+        #[test]
+        fn chunked_reads_match_get_and_the_model(
+            steps in proptest::collection::vec((0u8..3, 0usize..SIZES.len(), 0u8..3), 1..15),
+        ) {
+            let (_vfs, mut tree) = tree();
+            let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            for (n, (action, size, key)) in steps.into_iter().enumerate() {
+                let key = vec![b'k', key];
+                let v = value(SIZES[size], n as u8);
+                let t = tree.begin().unwrap();
+                match action {
+                    0 => {
+                        tree.put(t, &key, &v).unwrap();
+                        tree.commit(t).unwrap();
+                        model.insert(key, v);
+                    }
+                    1 => {
+                        tree.delete(t, &key).unwrap();
+                        tree.commit(t).unwrap();
+                        model.remove(&key);
+                    }
+                    _ => {
+                        tree.put(t, &key, &v).unwrap();
+                        tree.rollback(t).unwrap();
+                    }
+                }
+                let r = tree.begin().unwrap();
+                for k in [b"k\0".to_vec(), b"k\x01".to_vec(), b"k\x02".to_vec()] {
+                    let (found, parts) = chunks(&mut tree, r, &k);
+                    let got = tree.get(r, &k).unwrap();
+                    let want = model.get(&k).cloned();
+                    prop_assert_eq!(found, want.is_some(), "presence of {:?} after step {}", k, n);
+                    prop_assert_eq!(&got, &want);
+                    prop_assert_eq!(parts.concat(), want.clone().unwrap_or_default());
+                    if let Some(w) = &want {
+                        let lens: Vec<usize> = parts.iter().map(Vec::len).collect();
+                        prop_assert_eq!(lens, chunk_lengths(w.len()));
+                    }
+                }
+                tree.commit(r).unwrap();
+            }
+        }
     }
 
     /// Sizes that straddle the inline limit, the chain boundaries, and the largest value.

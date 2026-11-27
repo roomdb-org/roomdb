@@ -25,6 +25,14 @@ impl<V: Vfs> Snapshot<V> {
         lock(&self.tree).get(self.id, key)
     }
 
+    /// Streams the value `key` had when the snapshot began to `visit`, one chunk at a time. Returns
+    /// whether the key had a value. The chunks are those of [`Snapshot::get`]'s value, in order. If
+    /// `visit` returns an error, the stream stops and that error is returned. `visit` runs while the
+    /// database is locked, so it must not call into the same database.
+    pub fn get_chunks(&self, key: &[u8], visit: impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
+        lock(&self.tree).get_chunks(self.id, key, visit)
+    }
+
     /// Ends the snapshot. Dropping it has the same effect.
     pub fn end(mut self) -> Result<()> {
         self.finished = true;

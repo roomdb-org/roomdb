@@ -205,6 +205,39 @@ fn doom_failure(txn: TxnId, reason: Doom) -> Error {
     }
 }
 
+/// Where the value of a visible version is: copied out of the stored tuple when it is inline, or
+/// in the overflow chain that starts at the given page.
+enum Located {
+    Inline(Vec<u8>),
+    Chain(PageId),
+}
+
+/// Passes the value at `located` to `visit`: one chunk for an inline value, and one chunk per page
+/// for an overflow value. `checked` validates the whole chain before the first chunk is passed on.
+/// Returns whether there is a value.
+fn deliver<F: VfsFile>(
+    eng: &mut Engine<F>,
+    located: Option<Located>,
+    checked: bool,
+    visit: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<bool> {
+    match located {
+        None => Ok(false),
+        Some(Located::Inline(payload)) => {
+            visit(&payload)?;
+            Ok(true)
+        }
+        Some(Located::Chain(first)) => {
+            if checked {
+                overflow::visit_checked_chain(eng, first, visit)?;
+            } else {
+                overflow::visit_chain(eng, first, visit)?;
+            }
+            Ok(true)
+        }
+    }
+}
+
 /// Commit-status entries above which a checkpoint purges first, so the checkpoint record
 /// stays small.
 const COMMIT_TABLE_LIMIT: usize = 4096;
@@ -858,35 +891,78 @@ impl<V: Vfs> BTree<V> {
     /// decides the version: the snapshot for serializable and snapshot transactions, and the
     /// newest committed version for read committed. The transaction's own writes are always seen.
     pub fn get(&mut self, txn: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut out = Vec::new();
+        let found = self.visit_value(txn, key, false, &mut |chunk: &[u8]| -> Result<()> {
+            out.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(found.then_some(out))
+    }
+
+    /// Streams the value stored under `key`, as `txn` sees it, to `visit` in order. An inline value
+    /// is passed on as one chunk. An overflow value is passed on as one chunk per page of its chain.
+    /// Returns whether the key has a value. The visibility rules are those of [`BTree::get`].
+    ///
+    /// The whole chain is checked before the first chunk is passed on, so a corrupt chain fails
+    /// with an error and `visit` is not called for it. If `visit` returns an error, the stream stops
+    /// and that error is returned. `visit` runs while this tree is borrowed, so it cannot call back
+    /// into the same tree.
+    pub fn get_chunks(
+        &mut self,
+        txn: TxnId,
+        key: &[u8],
+        mut visit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        self.visit_value(txn, key, true, &mut visit)
+    }
+
+    /// Passes the value of `key` that `txn` sees to `visit`, chunk by chunk. Returns whether there is
+    /// a value. `checked` validates an overflow chain before its first chunk is passed on.
+    fn visit_value(
+        &mut self,
+        txn: TxnId,
+        key: &[u8],
+        checked: bool,
+        visit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<bool> {
         if self.is_read_only() {
             if self.expired_snapshots.contains_key(&txn) {
                 return Err(Error::SnapshotTooOld);
             }
             if self.read_only.contains(&txn) {
-                return self.read_snapshot(txn, key);
+                return self.read_snapshot(txn, key, checked, visit);
             }
             // A read-only handle has no transactions of its own, only snapshots.
             return Err(Error::NoTransaction);
         }
         self.check_alive(txn)?;
         if self.read_only.contains(&txn) {
-            return self.read_snapshot(txn, key);
+            return self.read_snapshot(txn, key, checked, visit);
         }
         // Reads take no lock. The level decides which version is visible.
         self.check_not_doomed(txn)?;
-        match self.isolation_of(txn) {
-            Isolation::Serializable => self.snapshot_get(txn, key),
-            level => Ok(self.read_at(txn, key, level)?.0),
-        }
+        let located = match self.isolation_of(txn) {
+            Isolation::Serializable => self.snapshot_locate(txn, key)?,
+            level => self.locate_at(txn, key, level)?.0,
+        };
+        deliver(&mut self.eng, located, checked, visit)
     }
 
-    /// Reads `key` in a snapshot. On a read-only handle the shared pin must hold before and
-    /// after the read. If the writer expired it, every snapshot of the handle ends and the read
-    /// fails, so a page the checkpoint overwrote is never returned.
-    fn read_snapshot(&mut self, txn: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// Passes the value of `key` in a snapshot to `visit`. On a read-only handle the shared pin must
+    /// hold before and after the read, and before each chunk is passed on. If the writer expired it,
+    /// every snapshot of the handle ends and the read fails, so a page the checkpoint overwrote is
+    /// never returned.
+    fn read_snapshot(
+        &mut self,
+        txn: TxnId,
+        key: &[u8],
+        checked: bool,
+        visit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<bool> {
         if !self.is_read_only() {
             self.check_not_doomed(txn)?;
-            return self.snapshot_get(txn, key);
+            let located = self.snapshot_locate(txn, key)?;
+            return deliver(&mut self.eng, located, checked, visit);
         }
         let Some(held) = self.published else {
             return Err(Error::SnapshotTooOld);
@@ -900,52 +976,72 @@ impl<V: Vfs> BTree<V> {
         // Each snapshot's pages and header are rebuilt for its own LSN, so the engine is
         // pointed at this one before it reads.
         self.eng.use_snapshot(txn)?;
-        let value = self.snapshot_get(txn, key);
+        let located = self.snapshot_locate(txn, key);
+        let mut expired = false;
+        let result = match located {
+            Err(e) => Err(e),
+            Ok(located) => {
+                // A chunk is passed on only if the pin held when its page was read.
+                let coord = &self.coord;
+                let mut gated = |chunk: &[u8]| -> Result<()> {
+                    if !coord.pin_valid(held) {
+                        expired = true;
+                        return Err(Error::SnapshotTooOld);
+                    }
+                    visit(chunk)
+                };
+                deliver(&mut self.eng, located, checked, &mut gated)
+            }
+        };
         #[cfg(test)]
         run_read_hook(ReadPoint::AfterRead);
-        if !self.coord.pin_valid(held) {
+        if expired || !self.coord.pin_valid(held) {
             self.expire_pins();
             return Err(Error::SnapshotTooOld);
         }
-        value
+        result
     }
 
-    /// The value of `key` for a serializable transaction, which records its read as a dependency
-    /// and refuses it if the dependency makes a pivot. See [`Isolation::Serializable`].
-    fn snapshot_get(&mut self, reader: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// Locates the version of `key` that a serializable transaction reads. The read is recorded as a
+    /// dependency, and it is refused if the dependency makes a pivot. See [`Isolation::Serializable`].
+    fn snapshot_locate(&mut self, reader: TxnId, key: &[u8]) -> Result<Option<Located>> {
         self.eng.last_of(reader)?;
         self.ssi.read(reader, key);
         // Versions the reader cannot see were written after it began: they are the
         // dependencies its read creates.
-        let (value, skipped) = self.read_at(reader, key, Isolation::Serializable)?;
+        let (located, skipped) = self.locate_at(reader, key, Isolation::Serializable)?;
         let pivots = self.ssi.overwritten(reader, &skipped);
         if self.ssi.resolve(reader, &pivots) {
             self.ssi.doom(reader, Doom::Pivot);
             return Err(serialization_failure(reader));
         }
-        Ok(value)
+        Ok(located)
     }
 
-    /// The value of `key` that `reader` sees at `level`, and the writers of the versions it
-    /// skipped. Walks the versions from newest to oldest and returns the first visible one.
-    fn read_at(
+    /// Finds the version of `key` that `reader` sees at `level`, and the writers of the versions it
+    /// skipped. Walks the versions from newest to oldest and stops at the first visible one. The
+    /// result is where its value is: inline, or the first page of its overflow chain. A tombstone,
+    /// or no version at all, gives `None`.
+    fn locate_at(
         &mut self,
         reader: TxnId,
         key: &[u8],
         level: Isolation,
-    ) -> Result<(Option<Vec<u8>>, Vec<TxnId>)> {
+    ) -> Result<(Option<Located>, Vec<TxnId>)> {
         self.eng.last_of(reader)?;
         let mut skipped = Vec::new();
-        let mut value = None;
+        let mut located = None;
         if let Some(mut stored) = self.stored_of(key)? {
             loop {
                 let (header, payload) = tuple::decode(&stored)?;
                 if self.is_visible(reader, header.writer, level) {
-                    value = Some(if header.tombstone {
+                    located = if header.tombstone {
                         None
+                    } else if header.overflow == 0 {
+                        Some(Located::Inline(payload.to_vec()))
                     } else {
-                        Some(self.payload_of(&header, payload)?)
-                    });
+                        Some(Located::Chain(header.overflow))
+                    };
                     break;
                 }
                 skipped.push(header.writer);
@@ -955,7 +1051,7 @@ impl<V: Vfs> BTree<V> {
                 stored = self.eng.read_undo(header.undo)?;
             }
         }
-        Ok((value.flatten(), skipped))
+        Ok((located, skipped))
     }
 
     /// The value a version holds: its payload when inline, or the contents of its overflow chain.

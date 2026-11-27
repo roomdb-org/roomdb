@@ -28,6 +28,15 @@ impl<V: Vfs> Transaction<V> {
         lock(&self.tree).get(self.id, key)
     }
 
+    /// Streams the value for `key`, as [`Transaction::get`] sees it, to `visit` one chunk at a time.
+    /// Returns whether the key has a value. A large value arrives one page at a time, so it is never
+    /// held whole. A corrupt value fails before `visit` is called. If `visit` returns an error, the
+    /// stream stops and that error is returned. `visit` runs while the database is locked, so it
+    /// must not call into the same database.
+    pub fn get_chunks(&self, key: &[u8], visit: impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
+        lock(&self.tree).get_chunks(self.id, key, visit)
+    }
+
     /// Inserts or replaces `key`. Locks the key until the transaction ends.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
         lock(&self.tree).put(self.id, key, value)
