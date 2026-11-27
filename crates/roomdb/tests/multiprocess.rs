@@ -24,10 +24,16 @@ const OPENING: u64 = 1_000;
 const TRANSFERS: u32 = 200;
 /// The writer checkpoints this often, so readers get windows with no write transaction open.
 const CHECKPOINT_EVERY: u32 = 10;
-/// Snapshot attempts the bank reader makes before it stops, if the writer is still running.
-const MAX_SNAPSHOT_ATTEMPTS: u32 = 100_000;
+/// Snapshot attempts a reader makes before it gives up on a writer that is still running. It is a
+/// guard against a hung writer, not a budget: a refused attempt costs a few atomic loads, so a
+/// small budget can end the loop inside one checkpoint cycle, before the writer has finished.
+const MAX_SNAPSHOT_ATTEMPTS: u32 = 10_000_000;
 const LOSER_KEYS: u32 = 50;
 const KEYS: u32 = 20;
+/// Rounds the sequence writer runs. Each round holds two transactions open at once.
+const SEQ_ROUNDS: u32 = 150;
+/// The sequence writer checkpoints after this many rounds.
+const SEQ_CHECKPOINT_EVERY: u32 = 4;
 
 fn role_is(role: &str) -> bool {
     std::env::var(ROLE_VAR).is_ok_and(|value| value == role)
@@ -187,6 +193,132 @@ fn bank_invariant_holds_for_every_snapshot_while_another_process_transfers() {
     assert!(taken > 0, "no snapshot succeeded");
     let last = snapshot_total(&reader).expect("snapshot after the writer exits");
     assert_eq!(last, total);
+}
+
+/// Name of the file where the sequence writer records its progress.
+fn progress_path(path: &str) -> String {
+    format!("{path}-progress")
+}
+
+/// Records one progress report: a step number, which differs for every report, whether a
+/// transaction is open, and the last round whose commit has returned. The file is replaced by
+/// rename, so a reader never sees a partly written report.
+fn publish_progress(path: &str, step: u64, open: bool, round: u64) {
+    let tmp = format!("{path}-progress-tmp");
+    let text = format!("{step} {} {round}", u8::from(open));
+    std::fs::write(&tmp, text).expect("write progress");
+    std::fs::rename(&tmp, progress_path(path)).expect("publish progress");
+}
+
+/// The last report as (step, open, round). Before the first report it is (0, false, 0).
+fn read_progress(path: &str) -> (u64, bool, u64) {
+    match std::fs::read_to_string(progress_path(path)) {
+        Ok(text) => {
+            let mut fields = text
+                .split_whitespace()
+                .map(|f| f.parse::<u64>().expect("progress field is a number"));
+            let step = fields.next().expect("progress has a step");
+            let open = fields.next().expect("progress has an open flag") == 1;
+            let round = fields.next().expect("progress has a round");
+            (step, open, round)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, false, 0),
+        Err(e) => panic!("read progress: {e}"),
+    }
+}
+
+/// Reads `seq` and `pending` from one new snapshot. The sequence writer sets both in every round.
+fn seq_pair(reader: &ReadOnly<OsVfs>) -> Result<(u64, u64), Error> {
+    let snapshot = reader.snapshot()?;
+    let seq = balance_of(&snapshot.get(b"seq")?.expect("seq is in every snapshot"));
+    let pending = balance_of(
+        &snapshot
+            .get(b"pending")?
+            .expect("pending is in every snapshot"),
+    );
+    Ok((seq, pending))
+}
+
+/// Two transactions of one writer are open at once in each round: a long one writes `pending`,
+/// a short one writes `seq` and commits while the long one is open, then the long one commits.
+/// Every snapshot another process takes must show a whole round, so `seq` equals `pending`. A
+/// safe LSN published while the long transaction is open shows the short transaction's `seq`
+/// beside the old `pending`, so that is the check a broken gate fails. The reader also checks
+/// three things. A snapshot taken while the writer reports a transaction open, with no report in
+/// between, must be refused, since the safe LSN is zero then. Every round reported committed
+/// before the snapshot began is visible. Snapshots never move backwards.
+#[test]
+fn snapshot_in_another_process_shows_whole_rounds_while_the_writer_holds_two_transactions_open() {
+    let dir = TempDir::new().expect("temporary directory");
+    let path = db_file(&dir);
+    let db = Database::create(&OsVfs, &path, Options::default()).unwrap();
+    db.put(b"seq", &balance_bytes(0)).unwrap();
+    db.put(b"pending", &balance_bytes(0)).unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let mut writer = Worker::start("child_seq_writer", "seq-writer", &path, SEQ_ROUNDS);
+    writer.await_ready();
+    let reader = Database::open_read_only(&OsVfs, &path, Options::default()).unwrap();
+
+    let (mut taken, mut overlapped, mut conflicts) = (0u32, 0u32, 0u32);
+    let mut newest = 0u64;
+    for _ in 0..MAX_SNAPSHOT_ATTEMPTS {
+        let running = writer.is_running();
+        // Read before the snapshot is taken: a round reported here had returned from commit, and
+        // a transaction reported open here had begun.
+        let before = read_progress(&path);
+        match seq_pair(&reader) {
+            Ok((seq, pending)) => {
+                // If the report is unchanged after the snapshot, the transaction was open for the
+                // whole time the snapshot was being taken, so the snapshot must have been refused.
+                let after = read_progress(&path);
+                assert!(
+                    !(before.1 && after.0 == before.0),
+                    "a snapshot succeeded while a transaction was open (report {before:?})"
+                );
+                assert_eq!(
+                    seq, pending,
+                    "a snapshot showed seq of round {seq} beside pending of round {pending}"
+                );
+                assert!(
+                    seq >= before.2,
+                    "a snapshot at round {seq} missed round {}, which had committed",
+                    before.2
+                );
+                assert!(
+                    seq >= newest,
+                    "a snapshot went back from round {newest} to round {seq}"
+                );
+                newest = seq;
+                taken += 1;
+                if running {
+                    overlapped += 1;
+                }
+            }
+            Err(Error::Conflict(_)) => conflicts += 1,
+            Err(e) => panic!("a snapshot failed with an unexpected error: {e:?}"),
+        }
+        if !running {
+            break;
+        }
+    }
+    eprintln!(
+        "sequence: {taken} snapshots taken, {overlapped} while the writer ran, {conflicts} refused"
+    );
+    writer.finish();
+
+    assert!(taken > 0, "no snapshot succeeded");
+    assert!(overlapped > 0, "no snapshot overlapped the writer");
+    assert!(
+        conflicts > 0,
+        "no snapshot was refused while the writer held a transaction"
+    );
+    let (seq, pending) = seq_pair(&reader).expect("snapshot after the writer exits");
+    assert_eq!(
+        (seq, pending),
+        (u64::from(SEQ_ROUNDS), u64::from(SEQ_ROUNDS))
+    );
 }
 
 #[test]
@@ -413,6 +545,39 @@ fn child_open_transaction() {
     }
     println!("READY");
     park_until_killed();
+}
+
+/// Child: the sequence writer. Each round opens a long transaction that writes `pending`, then a
+/// short one that writes `seq` and commits while the long one is open, then commits the long one.
+/// It reports its progress at each step, and checkpoints every few rounds.
+#[test]
+fn child_seq_writer() {
+    if !role_is("seq-writer") {
+        return;
+    }
+    let path = child_path();
+    let db = Database::open(&OsVfs, &path, Options::default()).unwrap();
+    println!("READY");
+    let mut step = 0u64;
+    for round in 1..=u64::from(child_count()) {
+        let long = db.begin().unwrap();
+        long.put(b"pending", &balance_bytes(round)).unwrap();
+        // From here until the long commit starts, a transaction is open.
+        step += 1;
+        publish_progress(&path, step, true, round - 1);
+        let short = db.begin().unwrap();
+        short.put(b"seq", &balance_bytes(round)).unwrap();
+        short.commit().unwrap();
+        // The long commit is about to start, so the reader makes no claim about this step.
+        step += 1;
+        publish_progress(&path, step, false, round - 1);
+        long.commit().unwrap();
+        step += 1;
+        publish_progress(&path, step, false, round);
+        if round % u64::from(SEQ_CHECKPOINT_EVERY) == 0 {
+            db.checkpoint().unwrap();
+        }
+    }
 }
 
 /// Child: overwrites every key in one committed transaction, then checkpoints.
