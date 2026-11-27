@@ -25,7 +25,9 @@ These come from the design doc. Where the code does not yet match, [Status](#sta
   undo log that is logged in the WAL.
 - **Undo retention.** The default maximum transaction age is 10 minutes, and older transactions
   abort. Undo growing past 1 GiB should raise an alert. Both limits are configurable.
-- **SQL.** Parsing uses sqlparser-rs v0.64.0, pinned, with a custom RoomDB dialect.
+- **SQL.** Parsing uses sqlparser-rs v0.64.0, pinned, with a custom RoomDB dialect, lowered into RoomDB's own AST. Constructs outside the v1 subset are refused by name. Unquoted identifiers fold to lowercase; quoted identifiers keep their case. `1abc` (an unquoted name starting with a digit), `0x1F`, `0o17` and `0b101` (non-decimal integers), and `ORDER BY ALL` are refused. HAVING, DISTINCT, OFFSET, IN, BETWEEN, CASE and CAST are refused until the executor lands, and then supported in M4 phase 3. LIKE and string aliases stay refused.
+- **Write conflicts.** A write to a key another open transaction holds fails at once with `Error::Conflict`. Writes never wait, so there is no deadlock detection in v1. Callers retry. The SQL layer reports this as a retryable error.
+- **Range reads.** Range iteration is built in M4 phase 2, with the SQL executor. It is not an M1 item.
 - **Cross-process cache coherence.** Readers in other processes use a WAL-based snapshot path.
   The writer does not write dirty pages except at checkpoints, and a checkpoint waits for readers
   older than it. See `docs/reader-age-limit.md` and `docs/log-truncation.md`.
@@ -131,14 +133,17 @@ runs with no transaction open in the process (the trim is logged, then the file 
   transaction is allowed.
 - Serializability across processes for write skew. The safe-snapshot gate is tested for readers,
   but no test shows write skew refused across two processes.
-- Predicate and range reads. The tree has only key reads, so phantoms are not tracked.
+- Range reads. The tree has only key reads until M4 phase 2. Phantoms are not tracked, so a
+  range read has no protection against phantoms.
 - Freeing free pages in the middle of the data file. Only the run of free pages at the end of
   the file is returned, and a live page above a free page blocks the rest.
 - A reader's snapshot has no cross-process write-skew protection beyond the safe-snapshot gate.
-- The SQL layer, including the sqlparser-rs integration.
+- SQL binding, planning and execution (M4 phases 2 and 3). The parser is built (`roomdb-sql`).
+  Range iteration is part of phase 2.
 - The v2 wire protocol and the C API.
 - Overflow pages. Values above page/4 are rejected.
-- Continuous integration. There is no CI configuration.
+- Continuous integration has never run. `.github/workflows/ci.yml` exists but is unverified until
+  it runs on GitHub.
 - Automated testing on Linux. The code compiles for Linux, but only macOS has been exercised.
 - Loom or shuttle testing of latches. The facade uses one mutex and the tree has no latch code yet.
 
