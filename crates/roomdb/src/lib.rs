@@ -1,8 +1,10 @@
 //! RoomDB: an embeddable, transactional database.
 //!
-//! M2 provides an ordered key-value store with atomic transactions, a write-ahead
-//! log, checkpoints and crash recovery. SQL and concurrent transactions arrive in
-//! later milestones; see the design doc.
+//! A [`Database`] is a shared handle. Clones refer to the same database in this
+//! process, and several transactions and snapshots can be open at once. Write
+//! transactions lock the keys they touch; a conflicting access fails at once with
+//! [`Error::Conflict`] rather than waiting. A [`Snapshot`] reads the data committed
+//! when it began and never conflicts with a writer.
 //!
 //! ```
 //! use roomdb::{Database, Options, OsVfs, Vfs};
@@ -11,27 +13,29 @@
 //! # std::fs::create_dir_all(&dir).unwrap();
 //! # let path = dir.join("doc.room").to_str().unwrap().to_owned();
 //! let vfs = OsVfs;
-//! let mut db = Database::create(&vfs, &path, Options::default()).unwrap();
-//! let mut tx = db.begin().unwrap();
+//! let db = Database::create(&vfs, &path, Options::default()).unwrap();
+//! let tx = db.begin().unwrap();
 //! tx.put(b"greeting", b"hello").unwrap();
 //! tx.commit().unwrap();
 //! db.checkpoint().unwrap();
 //! drop(db);
 //!
-//! let mut db = Database::open(&vfs, &path, Options::default()).unwrap();
+//! let db = Database::open(&vfs, &path, Options::default()).unwrap();
 //! assert_eq!(db.get(b"greeting").unwrap(), Some(b"hello".to_vec()));
-//! # for suffix in ["", "-wal", "-ctl"] {
+//! # for suffix in ["", "-wal", "-ctl", "-lock"] {
 //! #     vfs.remove(&format!("{path}{suffix}")).unwrap();
 //! # }
 //! ```
 
 #![forbid(unsafe_code)]
 
+use std::sync::{Arc, Mutex, MutexGuard};
+
 pub use roomdb_common::{Error, Result, Vfs, VfsFile};
 pub use roomdb_storage::os::{OsFile, OsVfs, SystemClock};
+pub use roomdb_storage::{PurgeStats, TxnId};
 
 use roomdb_storage::BTree;
-use roomdb_storage::TxnId;
 
 /// Settings for creating or opening a database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,125 +55,204 @@ impl Default for Options {
     }
 }
 
-/// An ordered, transactional key-value database.
+/// A shared handle to an ordered, transactional key-value database.
 ///
-/// A database is three files: the data file at `path`, and its log and control
-/// file beside it (`path-wal`, `path-ctl`). Copy or remove all three together.
-#[derive(Debug)]
+/// A database is three files: the data file at `path`, and its log, control file
+/// and lock file beside it (`path-wal`, `path-ctl`, `path-lock`). Copy or remove
+/// all of them together. Only one process may hold a database open at a time.
 pub struct Database<V: Vfs> {
-    tree: BTree<V>,
+    tree: Arc<Mutex<BTree<V>>>,
+}
+
+impl<V: Vfs> Clone for Database<V> {
+    /// Another handle to the same open database.
+    fn clone(&self) -> Self {
+        Self {
+            tree: Arc::clone(&self.tree),
+        }
+    }
+}
+
+impl<V: Vfs> std::fmt::Debug for Database<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Database").finish_non_exhaustive()
+    }
+}
+
+fn lock<V: Vfs>(tree: &Mutex<BTree<V>>) -> MutexGuard<'_, BTree<V>> {
+    tree.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl<V: Vfs> Database<V> {
     /// Creates a new database. Fails if any of its files already exist.
     pub fn create(vfs: &V, path: &str, options: Options) -> Result<Self> {
+        let tree = BTree::create(vfs, path, options.page_size, options.cache_pages)?;
         Ok(Self {
-            tree: BTree::create(vfs, path, options.page_size, options.cache_pages)?,
+            tree: Arc::new(Mutex::new(tree)),
         })
     }
 
     /// Opens a database, recovering it first if the last run did not shut down cleanly.
+    /// Fails with [`Error::Locked`] if another process has it open for writing.
     /// The page size is read from the file; `options.page_size` is ignored.
     pub fn open(vfs: &V, path: &str, options: Options) -> Result<Self> {
+        let tree = BTree::open(vfs, path, options.cache_pages)?;
         Ok(Self {
-            tree: BTree::open(vfs, path, options.cache_pages)?,
+            tree: Arc::new(Mutex::new(tree)),
         })
     }
 
-    /// Starts a transaction. Dropping it without committing rolls it back.
-    pub fn begin(&mut self) -> Result<Transaction<'_, V>> {
-        let id = self.tree.begin()?;
+    /// Starts a read-write transaction. Several may be open at once.
+    /// Dropping it without committing rolls it back.
+    pub fn begin(&self) -> Result<Transaction<V>> {
+        let id = lock(&self.tree).begin()?;
         Ok(Transaction {
-            tree: &mut self.tree,
+            tree: Arc::clone(&self.tree),
             id,
             finished: false,
         })
     }
 
-    /// Returns the value for `key`, if present.
-    pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut tx = self.begin()?;
-        let value = tx.get(key)?;
-        tx.commit()?;
-        Ok(value)
+    /// Starts a read-only snapshot. It sees the data committed before this call,
+    /// whatever writers do afterwards, and it never waits for or conflicts with them.
+    pub fn snapshot(&self) -> Result<Snapshot<V>> {
+        let id = lock(&self.tree).begin_snapshot()?;
+        Ok(Snapshot {
+            tree: Arc::clone(&self.tree),
+            id,
+            finished: false,
+        })
+    }
+
+    /// Returns the latest committed value for `key`, read in its own short transaction.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let snapshot = self.snapshot()?;
+        snapshot.get(key)
     }
 
     /// Inserts or replaces `key` in its own transaction.
-    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        let mut tx = self.begin()?;
+    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        let tx = self.begin()?;
         tx.put(key, value)?;
         tx.commit()
     }
 
     /// Removes `key` in its own transaction. Returns whether it was present.
-    pub fn delete(&mut self, key: &[u8]) -> Result<bool> {
-        let mut tx = self.begin()?;
+    pub fn delete(&self, key: &[u8]) -> Result<bool> {
+        let tx = self.begin()?;
         let removed = tx.delete(key)?;
         tx.commit()?;
         Ok(removed)
     }
 
     /// Writes a checkpoint. This bounds how much log recovery must replay after a crash.
-    pub fn checkpoint(&mut self) -> Result<()> {
-        self.tree.checkpoint()
+    pub fn checkpoint(&self) -> Result<()> {
+        lock(&self.tree).checkpoint()
+    }
+
+    /// Reclaims old versions that no open snapshot can read. See [`PurgeStats`].
+    pub fn purge(&self) -> Result<PurgeStats> {
+        lock(&self.tree).purge()
     }
 
     /// Largest key accepted, in bytes.
     pub fn max_key_len(&self) -> usize {
-        self.tree.max_key_len()
+        lock(&self.tree).max_key_len()
     }
 
     /// Largest value accepted, in bytes.
     pub fn max_value_len(&self) -> usize {
-        self.tree.max_value_len()
+        lock(&self.tree).max_value_len()
     }
 }
 
-/// An open transaction. Commit it to make its changes durable; otherwise it is rolled back.
-///
-/// The facade allows one transaction at a time, because it borrows the database.
-/// The storage layer already supports several open transactions by id.
-#[derive(Debug)]
-pub struct Transaction<'a, V: Vfs> {
-    tree: &'a mut BTree<V>,
+/// An open read-write transaction. Commit it to make its changes durable;
+/// otherwise it is rolled back when dropped.
+pub struct Transaction<V: Vfs> {
+    tree: Arc<Mutex<BTree<V>>>,
     id: TxnId,
     finished: bool,
 }
 
-impl<V: Vfs> Transaction<'_, V> {
+impl<V: Vfs> std::fmt::Debug for Transaction<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transaction")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<V: Vfs> Transaction<V> {
     /// Returns the value for `key`, including changes made in this transaction.
-    pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.tree.get(self.id, key)
+    /// Locks the key until the transaction ends.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        lock(&self.tree).get(self.id, key)
     }
 
-    /// Inserts or replaces `key`.
-    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.tree.put(self.id, key, value)
+    /// Inserts or replaces `key`. Locks the key until the transaction ends.
+    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        lock(&self.tree).put(self.id, key, value)
     }
 
-    /// Removes `key`. Returns whether it was present.
-    pub fn delete(&mut self, key: &[u8]) -> Result<bool> {
-        self.tree.delete(self.id, key)
+    /// Removes `key`. Returns whether it was present. Locks the key until the transaction ends.
+    pub fn delete(&self, key: &[u8]) -> Result<bool> {
+        lock(&self.tree).delete(self.id, key)
     }
 
     /// Makes the transaction's changes durable. Returns once they are in the log on disk.
     pub fn commit(mut self) -> Result<()> {
         self.finished = true;
-        self.tree.commit(self.id)
+        lock(&self.tree).commit(self.id)
     }
 
     /// Discards the transaction's changes.
     pub fn rollback(mut self) -> Result<()> {
         self.finished = true;
-        self.tree.rollback(self.id)
+        lock(&self.tree).rollback(self.id)
     }
 }
 
-impl<V: Vfs> Drop for Transaction<'_, V> {
+impl<V: Vfs> Drop for Transaction<V> {
     fn drop(&mut self) {
         if !self.finished {
             // Nothing useful to do with an error in drop; recovery rolls back any leftovers.
-            let _ = self.tree.rollback(self.id);
+            let _ = lock(&self.tree).rollback(self.id);
+        }
+    }
+}
+
+/// A read-only snapshot. It has no write methods, so writes cannot be attempted in it.
+pub struct Snapshot<V: Vfs> {
+    tree: Arc<Mutex<BTree<V>>>,
+    id: TxnId,
+    finished: bool,
+}
+
+impl<V: Vfs> std::fmt::Debug for Snapshot<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<V: Vfs> Snapshot<V> {
+    /// Returns the value `key` had when the snapshot began.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        lock(&self.tree).get(self.id, key)
+    }
+
+    /// Ends the snapshot. Dropping it has the same effect.
+    pub fn end(mut self) -> Result<()> {
+        self.finished = true;
+        lock(&self.tree).commit(self.id)
+    }
+}
+
+impl<V: Vfs> Drop for Snapshot<V> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = lock(&self.tree).commit(self.id);
         }
     }
 }
@@ -189,22 +272,22 @@ mod tests {
     #[test]
     fn committed_writes_survive_a_crash_and_uncommitted_ones_do_not() {
         let vfs = SimVfs::new();
-        let mut db = Database::create(&vfs, "db", small()).unwrap();
+        let db = Database::create(&vfs, "db", small()).unwrap();
         db.put(b"kept", b"1").unwrap();
         {
-            let mut tx = db.begin().unwrap();
+            let tx = db.begin().unwrap();
             tx.put(b"lost", b"2").unwrap();
             // Dropped without commit: rolled back.
         }
         {
-            let mut tx = db.begin().unwrap();
+            let tx = db.begin().unwrap();
             tx.put(b"also-kept", b"3").unwrap();
             tx.commit().unwrap();
         }
         drop(db);
 
         vfs.crash(CrashMode::DropUnsynced);
-        let mut db = Database::open(&vfs, "db", Options::default()).unwrap();
+        let db = Database::open(&vfs, "db", Options::default()).unwrap();
         assert_eq!(db.get(b"kept").unwrap(), Some(b"1".to_vec()));
         assert_eq!(db.get(b"lost").unwrap(), None);
         assert_eq!(db.get(b"also-kept").unwrap(), Some(b"3".to_vec()));
@@ -213,11 +296,63 @@ mod tests {
     #[test]
     fn explicit_rollback_discards_changes() {
         let vfs = SimVfs::new();
-        let mut db = Database::create(&vfs, "db", small()).unwrap();
+        let db = Database::create(&vfs, "db", small()).unwrap();
         db.put(b"a", b"1").unwrap();
-        let mut tx = db.begin().unwrap();
+        let tx = db.begin().unwrap();
         tx.put(b"a", b"2").unwrap();
         tx.rollback().unwrap();
         assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
+
+    #[test]
+    fn several_transactions_are_open_at_once_and_conflict_only_on_shared_keys() {
+        let vfs = SimVfs::new();
+        let db = Database::create(&vfs, "db", small()).unwrap();
+        let t1 = db.begin().unwrap();
+        let t2 = db.begin().unwrap();
+        t1.put(b"a", b"from t1").unwrap();
+        t2.put(b"b", b"from t2").unwrap();
+        assert!(matches!(t2.get(b"a"), Err(Error::Conflict(_))));
+        t1.commit().unwrap();
+        assert_eq!(t2.get(b"a").unwrap(), Some(b"from t1".to_vec()));
+        t2.commit().unwrap();
+        assert_eq!(db.get(b"b").unwrap(), Some(b"from t2".to_vec()));
+    }
+
+    #[test]
+    fn a_snapshot_keeps_its_view_while_writers_commit() {
+        let vfs = SimVfs::new();
+        let db = Database::create(&vfs, "db", small()).unwrap();
+        db.put(b"k", b"old").unwrap();
+        let snapshot = db.snapshot().unwrap();
+        db.put(b"k", b"new").unwrap();
+        assert_eq!(snapshot.get(b"k").unwrap(), Some(b"old".to_vec()));
+        assert_eq!(db.get(b"k").unwrap(), Some(b"new".to_vec()));
+        snapshot.end().unwrap();
+    }
+
+    #[test]
+    fn clones_share_one_database_and_a_second_open_is_refused() {
+        let vfs = SimVfs::new();
+        let db = Database::create(&vfs, "db", small()).unwrap();
+        let other = db.clone();
+        db.put(b"shared", b"yes").unwrap();
+        assert_eq!(other.get(b"shared").unwrap(), Some(b"yes".to_vec()));
+        assert!(matches!(
+            Database::open(&vfs, "db", small()),
+            Err(Error::Locked)
+        ));
+    }
+
+    #[test]
+    fn purge_is_available_on_the_facade() {
+        let vfs = SimVfs::new();
+        let db = Database::create(&vfs, "db", small()).unwrap();
+        for v in [b"1", b"2", b"3"] {
+            db.put(b"k", v).unwrap();
+        }
+        let stats = db.purge().unwrap();
+        assert_eq!(stats.versions_cut, 2);
+        assert_eq!(db.get(b"k").unwrap(), Some(b"3".to_vec()));
     }
 }
