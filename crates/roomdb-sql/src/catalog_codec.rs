@@ -1,31 +1,37 @@
 //! Byte layout of the catalog rows for tables and indexes.
 //!
 //! Every row starts with [`FORMAT_VERSION`] and a kind byte. Strings are a big-endian `u32` length
-//! followed by UTF-8 bytes. Counts are big-endian `u32`s. A table row ends with the names of the
-//! indexes on the table, so dropping the table can find them with point reads only.
+//! followed by UTF-8 bytes. Counts and ids are big-endian `u32`s. A table row ends with the names of
+//! the indexes on the table, so dropping the table can find them with point reads only.
 //!
 //! Decoding checks the version, the kind, the name against the key, and that no bytes are left
-//! over. Any mismatch is a corrupt-row error.
+//! over. Any mismatch is a corrupt-row error. Version 1 rows had no ids, so a version 1 row is
+//! refused, not read with a default id.
 
 use crate::ast::DataType;
 use crate::catalog_error::{CatalogError, CatalogResult};
 use crate::catalog_reader::CatalogReader;
 use crate::column::Column;
 use crate::index::Index;
+use crate::stored_index::StoredIndex;
+use crate::stored_table::StoredTable;
 use crate::table::Table;
 
 /// The first byte of every catalog row. A row with another version is refused.
-pub(crate) const FORMAT_VERSION: u8 = 1;
+///
+/// Version 2 added the table and index ids that row keys are built from. Version 1 rows are refused.
+pub(crate) const FORMAT_VERSION: u8 = 2;
 
 const KIND_TABLE: u8 = 1;
 const KIND_INDEX: u8 = 2;
 const FLAG_NULLABLE: u8 = 0b01;
 const FLAG_PRIMARY_KEY: u8 = 0b10;
 
-/// Encodes the row for `table`, with the names of the indexes that are on it.
-pub(crate) fn encode_table_row(table: &Table, index_names: &[String]) -> Vec<u8> {
+/// Encodes the row for `table` with id `id`, and the names of the indexes that are on it.
+pub(crate) fn encode_table_row(id: u32, table: &Table, index_names: &[String]) -> Vec<u8> {
     let mut out = vec![FORMAT_VERSION, KIND_TABLE];
     put_string(&mut out, &table.name);
+    out.extend_from_slice(&id.to_be_bytes());
     put_count(&mut out, table.columns.len());
     for column in &table.columns {
         put_string(&mut out, &column.name);
@@ -46,9 +52,8 @@ pub(crate) fn encode_table_row(table: &Table, index_names: &[String]) -> Vec<u8>
     out
 }
 
-/// Decodes the row stored under the key of table `name`. Returns the table and the names of its
-/// indexes.
-pub(crate) fn decode_table_row(name: &str, bytes: &[u8]) -> CatalogResult<(Table, Vec<String>)> {
+/// Decodes the row stored under the key of table `name`.
+pub(crate) fn decode_table_row(name: &str, bytes: &[u8]) -> CatalogResult<StoredTable> {
     let mut reader = CatalogReader::new(bytes);
     expect_header(&mut reader, KIND_TABLE)?;
     let stored_name = reader.string()?;
@@ -57,6 +62,7 @@ pub(crate) fn decode_table_row(name: &str, bytes: &[u8]) -> CatalogResult<(Table
             "table row for `{name}` holds the name `{stored_name}`"
         )));
     }
+    let id = reader.u32()?;
     let column_count = reader.u32()?;
     let mut columns = Vec::new();
     for _ in 0..column_count {
@@ -79,19 +85,21 @@ pub(crate) fn decode_table_row(name: &str, bytes: &[u8]) -> CatalogResult<(Table
         index_names.push(reader.string()?);
     }
     reader.finish()?;
-    Ok((
-        Table {
+    Ok(StoredTable {
+        id,
+        table: Table {
             name: stored_name,
             columns,
         },
         index_names,
-    ))
+    })
 }
 
-/// Encodes the row for `index`.
-pub(crate) fn encode_index_row(index: &Index) -> Vec<u8> {
+/// Encodes the row for `index` with id `id`.
+pub(crate) fn encode_index_row(id: u32, index: &Index) -> Vec<u8> {
     let mut out = vec![FORMAT_VERSION, KIND_INDEX];
     put_string(&mut out, &index.name);
+    out.extend_from_slice(&id.to_be_bytes());
     put_string(&mut out, &index.table);
     put_count(&mut out, index.columns.len());
     for column in &index.columns {
@@ -102,7 +110,7 @@ pub(crate) fn encode_index_row(index: &Index) -> Vec<u8> {
 }
 
 /// Decodes the row stored under the key of index `name`.
-pub(crate) fn decode_index_row(name: &str, bytes: &[u8]) -> CatalogResult<Index> {
+pub(crate) fn decode_index_row(name: &str, bytes: &[u8]) -> CatalogResult<StoredIndex> {
     let mut reader = CatalogReader::new(bytes);
     expect_header(&mut reader, KIND_INDEX)?;
     let stored_name = reader.string()?;
@@ -111,6 +119,7 @@ pub(crate) fn decode_index_row(name: &str, bytes: &[u8]) -> CatalogResult<Index>
             "index row for `{name}` holds the name `{stored_name}`"
         )));
     }
+    let id = reader.u32()?;
     let table = reader.string()?;
     let column_count = reader.u32()?;
     let mut columns = Vec::new();
@@ -123,11 +132,14 @@ pub(crate) fn decode_index_row(name: &str, bytes: &[u8]) -> CatalogResult<Index>
         _ => return Err(CatalogError::corrupt("index unique flag is not 0 or 1")),
     };
     reader.finish()?;
-    Ok(Index {
-        name: stored_name,
-        table,
-        columns,
-        unique,
+    Ok(StoredIndex {
+        id,
+        index: Index {
+            name: stored_name,
+            table,
+            columns,
+            unique,
+        },
     })
 }
 

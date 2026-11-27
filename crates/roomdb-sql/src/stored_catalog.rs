@@ -19,8 +19,8 @@ use crate::table::Table;
 /// [`StoredCatalog::finish`] after binding and before trusting the result. The binder can report
 /// `UnknownTable` for a table that exists but could not be read.
 ///
-/// Each lookup is a point read. Listing every table needs a range scan, which is not available
-/// yet.
+/// Each lookup is a point read. Listing every table and index is done by [`crate::list_tables`]
+/// and [`crate::list_indexes`], which take the transaction directly.
 pub struct StoredCatalog<'a, V: Vfs> {
     tree: RefCell<&'a mut BTree<V>>,
     txn: TxnId,
@@ -76,11 +76,11 @@ impl<'a, V: Vfs> StoredCatalog<'a, V> {
 
 impl<V: Vfs> Catalog for StoredCatalog<'_, V> {
     fn table(&self, name: &str) -> Option<Table> {
-        self.lookup(|tree, txn| Ok(load_table(tree, txn, name)?.map(|(table, _)| table)))
+        self.lookup(|tree, txn| Ok(load_table(tree, txn, name)?.map(|stored| stored.table)))
     }
 
     fn index(&self, name: &str) -> Option<Index> {
-        self.lookup(|tree, txn| load_index(tree, txn, name))
+        self.lookup(|tree, txn| Ok(load_index(tree, txn, name)?.map(|stored| stored.index)))
     }
 }
 

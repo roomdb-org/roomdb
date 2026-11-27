@@ -15,6 +15,7 @@ pub const CATALOG_PREFIX: u8 = 0xff;
 
 const TABLE_TAG: u8 = b't';
 const INDEX_TAG: u8 = b'i';
+const COUNTER_TAG: u8 = b'n';
 
 /// The key of the row for the table `name`.
 pub(crate) fn table_key(name: &str) -> Vec<u8> {
@@ -24,6 +25,22 @@ pub(crate) fn table_key(name: &str) -> Vec<u8> {
 /// The key of the row for the index `name`.
 pub(crate) fn index_key(name: &str) -> Vec<u8> {
     tagged_key(INDEX_TAG, name)
+}
+
+/// The key of the counter that hands out table and index ids. Its value is the next id, as a
+/// big-endian `u32`.
+pub(crate) fn counter_key() -> Vec<u8> {
+    vec![CATALOG_PREFIX, COUNTER_TAG]
+}
+
+/// The prefix shared by every table row key. The name follows it.
+pub(crate) fn table_prefix() -> Vec<u8> {
+    vec![CATALOG_PREFIX, TABLE_TAG]
+}
+
+/// The prefix shared by every index row key. The name follows it.
+pub(crate) fn index_prefix() -> Vec<u8> {
+    vec![CATALOG_PREFIX, INDEX_TAG]
 }
 
 /// Refuses a user key that falls in the catalog's reserved space.

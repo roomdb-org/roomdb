@@ -53,6 +53,12 @@ fn is_corrupt(error: &CatalogError) -> bool {
     )
 }
 
+/// The definition and index names of table `name`, as `txn` sees it.
+fn table_of(tree: &mut BTree<SimVfs>, txn: TxnId, name: &str) -> (Table, Vec<String>) {
+    let stored = load_table(tree, txn, name).unwrap().unwrap();
+    (stored.table, stored.index_names)
+}
+
 /// Creates `users` with an index `by_name` and commits.
 fn create_users_with_index(tree: &mut BTree<SimVfs>) {
     let txn = tree.begin().unwrap();
@@ -88,7 +94,7 @@ fn if_not_exists_is_a_no_op_that_keeps_the_original_definition() {
         columns: Vec::new(),
     };
     assert!(!create_table(&mut tree, txn, &other, true).unwrap());
-    let (stored, _) = load_table(&mut tree, txn, "users").unwrap().unwrap();
+    let (stored, _) = table_of(&mut tree, txn, "users");
     assert_eq!(stored, users());
     tree.commit(txn).unwrap();
 }
@@ -124,7 +130,7 @@ fn drop_removes_the_table_and_its_indexes_and_a_recreated_table_does_not_inherit
     let txn = tree.begin().unwrap();
     create_table(&mut tree, txn, &users(), false).unwrap();
     assert!(load_index(&mut tree, txn, "by_name").unwrap().is_none());
-    let (_, index_names) = load_table(&mut tree, txn, "users").unwrap().unwrap();
+    let (_, index_names) = table_of(&mut tree, txn, "users");
     assert!(index_names.is_empty());
     tree.commit(txn).unwrap();
 }
@@ -174,7 +180,7 @@ fn duplicate_index_is_refused_and_if_not_exists_is_a_no_op() {
         }
     ));
     assert!(!create_index(&mut tree, txn, &name_index("by_name"), true).unwrap());
-    let (_, index_names) = load_table(&mut tree, txn, "users").unwrap().unwrap();
+    let (_, index_names) = table_of(&mut tree, txn, "users");
     assert_eq!(
         index_names,
         vec!["by_name".to_owned()],
@@ -192,7 +198,7 @@ fn drop_index_updates_the_table_and_missing_drops_are_handled() {
     let txn = tree.begin().unwrap();
     assert!(drop_index(&mut tree, txn, "by_name", false).unwrap());
     assert!(load_index(&mut tree, txn, "by_name").unwrap().is_none());
-    let (_, index_names) = load_table(&mut tree, txn, "users").unwrap().unwrap();
+    let (_, index_names) = table_of(&mut tree, txn, "users");
     assert!(index_names.is_empty());
 
     let error = drop_index(&mut tree, txn, "by_name", false).unwrap_err();
@@ -230,11 +236,14 @@ fn rollback_of_a_drop_restores_the_table_and_its_index() {
     tree.rollback(txn).unwrap();
 
     let txn = tree.begin().unwrap();
-    let (table, index_names) = load_table(&mut tree, txn, "users").unwrap().unwrap();
+    let (table, index_names) = table_of(&mut tree, txn, "users");
     assert_eq!(table, users());
     assert_eq!(index_names, vec!["by_name".to_owned()]);
     assert_eq!(
-        load_index(&mut tree, txn, "by_name").unwrap().unwrap(),
+        load_index(&mut tree, txn, "by_name")
+            .unwrap()
+            .unwrap()
+            .index,
         name_index("by_name")
     );
     tree.commit(txn).unwrap();
@@ -251,7 +260,7 @@ fn rollback_of_an_index_drop_restores_the_index_entry() {
     tree.rollback(txn).unwrap();
 
     let txn = tree.begin().unwrap();
-    let (_, index_names) = load_table(&mut tree, txn, "users").unwrap().unwrap();
+    let (_, index_names) = table_of(&mut tree, txn, "users");
     assert_eq!(index_names, vec!["by_name".to_owned()]);
     assert!(load_index(&mut tree, txn, "by_name").unwrap().is_some());
     tree.commit(txn).unwrap();
@@ -338,6 +347,80 @@ fn drop_table_reports_an_index_row_it_cannot_find() {
     let index_key = crate::catalog_key::index_key("by_name");
     assert!(tree.delete(txn, &index_key).unwrap());
     let error = drop_table(&mut tree, txn, "users", false).unwrap_err();
+    assert!(is_corrupt(&error), "got {error:?}");
+    tree.rollback(txn).unwrap();
+}
+
+#[test]
+fn table_and_index_ids_come_from_one_counter_and_a_dropped_id_is_not_handed_out_again() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    create_users_with_index(&mut tree);
+
+    let txn = tree.begin().unwrap();
+    let users_id = load_table(&mut tree, txn, "users").unwrap().unwrap().id;
+    let index_id = load_index(&mut tree, txn, "by_name").unwrap().unwrap().id;
+    assert_eq!((users_id, index_id), (1, 2));
+    assert!(drop_table(&mut tree, txn, "users", false).unwrap());
+    create_table(&mut tree, txn, &users(), false).unwrap();
+    let recreated = load_table(&mut tree, txn, "users").unwrap().unwrap().id;
+    assert_eq!(recreated, 3, "a dropped id is not handed out again");
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn a_rolled_back_create_does_not_consume_the_counter() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    create_table(&mut tree, txn, &users(), false).unwrap();
+    tree.rollback(txn).unwrap();
+
+    let txn = tree.begin().unwrap();
+    create_table(&mut tree, txn, &users(), false).unwrap();
+    let id = load_table(&mut tree, txn, "users").unwrap().unwrap().id;
+    assert_eq!(
+        id, 1,
+        "the rolled back id is handed out again, since it was never committed"
+    );
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn list_tables_and_list_indexes_return_the_names_in_order() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    create_table(&mut tree, txn, &users(), false).unwrap();
+    let orders = Table {
+        name: "orders".to_owned(),
+        ..users()
+    };
+    create_table(&mut tree, txn, &orders, false).unwrap();
+    create_index(&mut tree, txn, &name_index("by_name"), false).unwrap();
+    create_index(&mut tree, txn, &name_index("by_b"), false).unwrap();
+    tree.commit(txn).unwrap();
+
+    let txn = tree.begin().unwrap();
+    assert_eq!(
+        list_tables(&mut tree, txn).unwrap(),
+        vec!["orders".to_owned(), "users".to_owned()]
+    );
+    assert_eq!(
+        list_indexes(&mut tree, txn).unwrap(),
+        vec!["by_b".to_owned(), "by_name".to_owned()]
+    );
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn a_counter_that_is_not_four_bytes_is_corrupt() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    tree.put(txn, &crate::catalog_key::counter_key(), &[1, 2])
+        .unwrap();
+    let error = create_table(&mut tree, txn, &users(), false).unwrap_err();
     assert!(is_corrupt(&error), "got {error:?}");
     tree.rollback(txn).unwrap();
 }

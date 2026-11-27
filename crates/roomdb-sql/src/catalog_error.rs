@@ -16,6 +16,10 @@ pub enum CatalogError {
     /// A user key starts with the byte reserved for catalog rows.
     #[error("key starts with byte 0xff, which is reserved for the catalog")]
     ReservedKey,
+    /// The table and index id counter has reached the last id that keys can use. Ids are never
+    /// reused once committed, so this is final for the database.
+    #[error("no table or index ids are left")]
+    IdsExhausted,
 }
 
 /// Result type for the stored catalog.

@@ -145,9 +145,14 @@ runs with no transaction open in the process (the trim is logged, then the file 
 `reclaim_tail` in `engine.rs`), and purge frees the whole undo chain when nothing in it is reachable; a reader and transaction age limit stored in the header (format version
 3); an undo size counter with a 1 GiB alert (`Database::undo_over_alert`, pull-based) and automatic purge at 512 MiB, and undo bytes on read-only handles (`ReadOnly::undo_bytes`, read from the snapshot being read, with no alert); log truncation by copy-forward; the commit table carried in checkpoint records; the facade
 (`Database`, `Transaction`, `Snapshot`, `ReadOnly`); the transactional catalog in `roomdb-sql`
-(`StoredCatalog`, `create_table`, `drop_table`, `create_index`, `drop_index`): table and index rows
-under the reserved byte `0xff`, changed in the caller's transaction, read by point reads through
-that transaction's visibility.
+(`StoredCatalog`, `create_table`, `drop_table`, `create_index`, `drop_index`, `list_tables`,
+`list_indexes`): table and index rows under the reserved byte `0xff`, each with an id from one
+counter (a committed id is never reused), changed in the caller's transaction, read by point reads through that
+transaction's visibility. The row layer (`insert_row`, `get_row`, `update_row`, `delete_row`,
+`scan_table`, `index_scan`, `create_index`) keeps a row under its table id and each index entry under
+its index id, in the same transaction. DROP TABLE and DROP INDEX delete those keys in the same
+transaction. Values are INTEGER, REAL, TEXT, BLOB and BOOLEAN. A NULL indexed value is indexed and
+sorts first. UNIQUE and NOT NULL are checked by the row layer on each write.
 
 **Not built:**
 
@@ -164,9 +169,17 @@ that transaction's visibility.
 - A reader's snapshot has no cross-process write-skew protection beyond the safe-snapshot gate.
 - SQL planning and execution (M4 phase 3), and range iteration (M4 phase 2). The parser
   (`roomdb-sql`) and the binder are built. A bound statement is valid only for the catalog it was
-  bound against. Catalog listing (all tables) needs the range cursor and is not built.
-- Raw keys written to the tree are not checked against the catalog's reserved byte `0xff`. Only
-  keys that go through `roomdb_sql::check_user_key` are. No user-data write path exists yet.
+  bound against.
+- Raw keys written straight to the tree are not checked against the catalog's reserved byte `0xff`.
+  The row layer checks every key it writes with `check_user_key`.
+- Row layer limits: a table needs a PRIMARY KEY. TIMESTAMP and NULL-typed columns are refused with
+  `Unsupported`, so a table with one cannot be read or written. A scan returns its whole result in
+  memory. There are no savepoints, so the caller rolls back after any error from a write. A key over
+  `max_key_len` is refused by name, so long TEXT or BLOB values in a key column are refused. FOREIGN
+  KEY and CHECK constraints are not stored or enforced.
+- UNIQUE holds for serializable transactions only. Two snapshot or read-committed transactions can
+  both commit one unique value; `known_gap_two_snapshot_transactions_can_both_commit_one_unique_value`
+  records it. A primary key is one key, so two transactions cannot both insert it at any level.
 - The v2 wire protocol and the C API.
 - Streaming is built on `BTree`, `Transaction`, `Snapshot`, `Database` and `ReadOnly` through
   `get_chunks`. The closure must not call back into the same database, which would deadlock on
@@ -256,5 +269,12 @@ now calls `Engine::sync_log` first.
   the window is untested. A single-attempt mutant fails the storage test but survives the
   multi-process test. `refresh_log`'s atomicity has no direct test. The create-path reset of the
   data-written word is untested, and the held-pin path in `pin_safe` is unchanged.
+- The row layer (`roomdb-sql`): a model proptest over inserts, updates and deletes with commits,
+  rollbacks and refused statements (`random_statements_match_a_model_and_rollbacks_leave_no_trace`),
+  a crash test, snapshot and DROP tests, and the serializable UNIQUE race. Mutation checks, each
+  restored and compared: skipping the index removal on delete, skipping the NOT NULL check, skipping
+  the primary-key duplicate check, skipping the unique check on insert, and skipping the row removal
+  on DROP TABLE. Each mutant failed at least one test. The NOT NULL mutant is caught only by unit
+  tests, not the model test. Multi-process row access is not tested.
 - Undo: a write can leave undo one page over the threshold while it holds keys whose chains
   cannot be purged.
