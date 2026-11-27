@@ -13,9 +13,12 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 
 use std::time::Duration;
 
-use roomdb::{Database, Error, Options, OsVfs, ReadOnly, Snapshot, SystemClock};
+use roomdb::{Database, Error, Options, OsVfs, ReadOnly, Snapshot, SystemClock, Vfs};
 use roomdb_common::Clock;
 use tempfile::TempDir;
+
+mod slow_vfs;
+use slow_vfs::Slow;
 
 const ROLE_VAR: &str = "ROOMDB_MP_ROLE";
 const PATH_VAR: &str = "ROOMDB_MP_PATH";
@@ -448,8 +451,8 @@ fn read_attempted(path: &str) -> u32 {
 
 /// Reads one key of the absent-key test. An expired snapshot returns `SnapshotTooOld`. Any other
 /// error is a failure, and the panic names the kind of key that failed.
-fn get_for_absent_test(
-    snapshot: &Snapshot<OsVfs>,
+fn get_for_absent_test<V: Vfs>(
+    snapshot: &Snapshot<V>,
     key: &[u8],
     kind: &str,
 ) -> Result<Option<Vec<u8>>, Error> {
@@ -465,7 +468,7 @@ fn get_for_absent_test(
 
 /// Reads a key that every snapshot holds. It must hold the base balance. `None` is a wrong answer,
 /// and so is any other value. An expired snapshot fails with `SnapshotTooOld`.
-fn read_present(snapshot: &Snapshot<OsVfs>, key: &[u8]) -> Result<(), Error> {
+fn read_present<V: Vfs>(snapshot: &Snapshot<V>, key: &[u8]) -> Result<(), Error> {
     match get_for_absent_test(snapshot, key, "present")? {
         Some(value) => {
             assert_eq!(
@@ -484,7 +487,7 @@ fn read_present(snapshot: &Snapshot<OsVfs>, key: &[u8]) -> Result<(), Error> {
 
 /// Reads a key that the snapshot does not hold. It must be `None`. Any value is a wrong answer. An
 /// expired snapshot fails with `SnapshotTooOld`.
-fn read_absent(snapshot: &Snapshot<OsVfs>, key: &[u8]) -> Result<(), Error> {
+fn read_absent<V: Vfs>(snapshot: &Snapshot<V>, key: &[u8]) -> Result<(), Error> {
     match get_for_absent_test(snapshot, key, "absent")? {
         None => Ok(()),
         Some(value) => panic!(
@@ -498,12 +501,12 @@ fn read_absent(snapshot: &Snapshot<OsVfs>, key: &[u8]) -> Result<(), Error> {
 /// `bound`. The writer publishes `bound` before it begins a commit, so none of those commits had
 /// started when the reader read `bound`, which is after the snapshot. Returns how many absent keys
 /// the pass read.
-fn read_round(snapshot: &Snapshot<OsVfs>, bound: u32) -> Result<u32, Error> {
-    for slot in 0..ABSENT_SLOTS {
+fn read_round<V: Vfs>(snapshot: &Snapshot<V>, bound: u32, slots: u32) -> Result<u32, Error> {
+    for slot in 0..slots {
         read_present(snapshot, &slot_key(slot, 0))?;
     }
     let mut absent = 0;
-    for slot in 0..ABSENT_SLOTS {
+    for slot in 0..slots {
         for ahead in 0..ABSENT_AHEAD {
             read_absent(snapshot, &slot_key(slot, bound + 1 + ahead))?;
             absent += 1;
@@ -583,7 +586,7 @@ fn absent_key_reads_are_never_wrong_while_another_process_splits_the_tree_and_ex
         let mut expired = false;
         loop {
             let running = writer.is_running();
-            match read_round(&snapshot, read_attempted(&path)) {
+            match read_round(&snapshot, read_attempted(&path), ABSENT_SLOTS) {
                 Ok(absent) => {
                     rounds += 1;
                     absent_reads += u64::from(absent);
@@ -640,6 +643,154 @@ fn absent_key_reads_are_never_wrong_while_another_process_splits_the_tree_and_ex
     let last = reader.snapshot().expect("snapshot after the writer exits");
     for slot in 0..ABSENT_SLOTS {
         for commit in 0..=ABSENT_COMMITS {
+            assert_eq!(
+                last.get(&slot_key(slot, commit))
+                    .expect("read after the writer exits"),
+                Some(balance_bytes(u64::from(commit))),
+                "slot {slot} commit {commit} after the writer exits"
+            );
+        }
+    }
+}
+
+/// Keys per commit in the rewrite test. Fewer than the absent-key test, so one pass over a snapshot
+/// is short enough to finish inside the age limit.
+const REWRITE_SLOTS: u32 = 20;
+/// Commits the rewrite writer makes after the base commit.
+const REWRITE_COMMITS: u32 = 200;
+/// Maximum transaction and snapshot age for the rewrite test, in milliseconds.
+const REWRITE_AGE_MS: u64 = 200;
+/// Pause before each page read of the rewrite test's reader. It keeps a read in progress across a
+/// checkpoint, so the read can reach a page that the checkpoint has just rewritten. Only the data
+/// file is paused.
+const REWRITE_READ_PAUSE: Duration = Duration::from_micros(100);
+/// Wall-clock guard for the rewrite reader's loop, against a hung writer.
+const REWRITE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// A reader holds one snapshot at a time while another process commits and checkpoints, and every
+/// page read of the reader is paused. Each checkpoint rewrites the leaves that the commit changed,
+/// so a read that is in progress when the snapshot expires can reach a page written after its
+/// snapshot. The reader asserts that every pass returns the values its snapshot holds, and that
+/// the snapshot either answers or fails with `SnapshotTooOld`. A page past the snapshot must not
+/// surface as any other error.
+#[test]
+fn reads_across_checkpoints_that_rewrite_pages_are_whole_or_too_old_in_another_process() {
+    let dir = TempDir::new().expect("temporary directory");
+    let path = db_file(&dir);
+    let db = Database::create(
+        &OsVfs,
+        &path,
+        Options {
+            page_size: ABSENT_PAGE_SIZE,
+            max_transaction_age: Duration::from_millis(REWRITE_AGE_MS),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    for slot in 0..REWRITE_SLOTS {
+        db.put(&slot_key(slot, 0), &balance_bytes(0)).unwrap();
+    }
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let mut writer = Worker::start(
+        "child_rewrite_writer",
+        "rewrite-writer",
+        &path,
+        REWRITE_COMMITS,
+    );
+    writer.await_ready();
+    let reader = Database::open_read_only(
+        &Slow::new(OsVfs, REWRITE_READ_PAUSE, &path),
+        &path,
+        Options {
+            cache_pages: 2,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let clock = SystemClock::new();
+    let started = clock.now_nanos();
+    let deadline = REWRITE_DEADLINE.as_nanos() as u64;
+    let hold_limit = 4 * Duration::from_millis(REWRITE_AGE_MS).as_nanos() as u64;
+
+    let (mut snapshots, mut passes, mut overlapped) = (0u32, 0u32, 0u32);
+    let (mut absent_reads, mut expired_snapshots) = (0u64, 0u32);
+    let ended_by_deadline = loop {
+        // Read the writer's state before the snapshot, so the last cycle runs after it exits.
+        let running_at_start = writer.is_running();
+        let snapshot = match reader.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(Error::Conflict(_)) => {
+                if !running_at_start {
+                    break false;
+                }
+                if clock.now_nanos() - started > deadline {
+                    break true;
+                }
+                continue;
+            }
+            Err(e) => panic!("taking a snapshot failed unexpectedly: {e:?}"),
+        };
+        snapshots += 1;
+        let snapshot_started = clock.now_nanos();
+        let mut expired = false;
+        loop {
+            let running = writer.is_running();
+            match read_round(&snapshot, read_attempted(&path), REWRITE_SLOTS) {
+                Ok(absent) => {
+                    passes += 1;
+                    absent_reads += u64::from(absent);
+                    if running {
+                        overlapped += 1;
+                    }
+                }
+                Err(Error::SnapshotTooOld) => {
+                    expired = true;
+                    break;
+                }
+                Err(e) => panic!("a snapshot read failed unexpectedly: {e:?}"),
+            }
+            if !running || clock.now_nanos() - snapshot_started > hold_limit {
+                break;
+            }
+        }
+        if expired {
+            expired_snapshots += 1;
+            assert!(
+                matches!(snapshot.end(), Err(Error::SnapshotTooOld)),
+                "an expired snapshot ended without SnapshotTooOld"
+            );
+        } else {
+            snapshot.end().expect("a live snapshot ends cleanly");
+        }
+        if !running_at_start {
+            break false;
+        }
+        if clock.now_nanos() - started > deadline {
+            break true;
+        }
+    };
+    eprintln!(
+        "rewrite: {snapshots} snapshots, {expired_snapshots} expired, {passes} passes ok, \
+         {absent_reads} absent keys read, {overlapped} passes while the writer ran"
+    );
+    assert!(
+        !ended_by_deadline,
+        "the rewrite writer was still running after {REWRITE_DEADLINE:?}"
+    );
+    writer.finish();
+
+    assert!(passes > 0, "no pass over a snapshot succeeded");
+    assert!(absent_reads > 0, "no absent key was read");
+    assert!(overlapped > 0, "no pass overlapped the writer");
+    assert!(
+        expired_snapshots > 0,
+        "no snapshot expired, so the expiry race was not exercised"
+    );
+    let last = reader.snapshot().expect("snapshot after the writer exits");
+    for slot in 0..REWRITE_SLOTS {
+        for commit in 0..=REWRITE_COMMITS {
             assert_eq!(
                 last.get(&slot_key(slot, commit))
                     .expect("read after the writer exits"),
@@ -1100,31 +1251,66 @@ fn child_absent_writer() {
     let path = child_path();
     let db = Database::open(&OsVfs, &path, Options::default()).unwrap();
     println!("READY");
-    let mut retries = 0u32;
+    let clock = SystemClock::new();
+    let (mut retries, mut slowest_failed, mut slowest_checkpoint) = (0u32, 0u64, 0u64);
     for n in 1..=child_count() {
         publish_attempted(&path, n);
         loop {
-            match absent_commit(&db, n) {
+            let attempt = clock.now_nanos();
+            match absent_commit(&db, n, ABSENT_SLOTS) {
                 Ok(()) => break,
-                Err(Error::TransactionTooOld) => retries += 1,
+                Err(Error::TransactionTooOld) => {
+                    retries += 1;
+                    slowest_failed = slowest_failed.max(clock.now_nanos() - attempt);
+                }
                 Err(e) => panic!("the absent-key writer failed unexpectedly: {e:?}"),
             }
         }
+        let checkpoint = clock.now_nanos();
         db.checkpoint().unwrap();
+        slowest_checkpoint = slowest_checkpoint.max(clock.now_nanos() - checkpoint);
     }
-    eprintln!("absent writer: {retries} commits retried after TransactionTooOld");
+    eprintln!(
+        "absent writer: {retries} commits retried after TransactionTooOld, \
+         slowest failed attempt {} ms, slowest checkpoint {} ms",
+        slowest_failed / 1_000_000,
+        slowest_checkpoint / 1_000_000
+    );
 }
 
 /// One absent-key writer commit: writes commit `n` in every slot.
-fn absent_commit(db: &Database<OsVfs>, n: u32) -> Result<(), Error> {
+fn absent_commit(db: &Database<OsVfs>, n: u32, slots: u32) -> Result<(), Error> {
     let tx = db.begin()?;
-    for slot in 0..ABSENT_SLOTS {
+    for slot in 0..slots {
         tx.put(&slot_key(slot, n), &balance_bytes(u64::from(n)))?;
     }
     tx.commit()
 }
 
 /// Child: overwrites every key in one committed transaction, then checkpoints.
+#[test]
+fn child_rewrite_writer() {
+    if !role_is("rewrite-writer") {
+        return;
+    }
+    let path = child_path();
+    let db = Database::open(&OsVfs, &path, Options::default()).unwrap();
+    println!("READY");
+    let mut retries = 0u32;
+    for n in 1..=child_count() {
+        publish_attempted(&path, n);
+        loop {
+            match absent_commit(&db, n, REWRITE_SLOTS) {
+                Ok(()) => break,
+                Err(Error::TransactionTooOld) => retries += 1,
+                Err(e) => panic!("the rewrite writer failed unexpectedly: {e:?}"),
+            }
+        }
+        db.checkpoint().unwrap();
+    }
+    eprintln!("rewrite writer: {retries} commits retried after TransactionTooOld");
+}
+
 #[test]
 fn child_overwrite() {
     if !role_is("overwrite") {
