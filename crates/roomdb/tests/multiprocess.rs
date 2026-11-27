@@ -27,14 +27,13 @@ const OPENING: u64 = 1_000;
 const TRANSFERS: u32 = 200;
 /// The writer checkpoints this often, so readers get windows with no write transaction open.
 const CHECKPOINT_EVERY: u32 = 10;
-/// Snapshot attempts a reader makes before it gives up on a writer that is still running. It is a
-/// guard against a hung writer, not a budget. A refused attempt is cheap, so 100,000 attempts end
-/// within about 50 ms, while the bank writer runs for about 1.4 s alone and several seconds in the
-/// full binary. At 100,000 the bank reader gave up with the writer still running in every bank-only
-/// run, and in 4 of 6 full runs it had no snapshot at all. At 10,000,000 the cap is still reached
-/// in the full binary, with the expiry test running beside it: 2 of 4 runs used exactly the cap.
-/// The invariant is still checked on every snapshot taken, but those runs cover less of the writer.
+/// Snapshot attempts the sequence reader makes before it gives up on a writer that is still running.
+/// It is a guard against a hung writer. The sequence writer finishes in every run, and its reader
+/// makes about 300,000 attempts in the full binary, well under this cap.
 const MAX_SNAPSHOT_ATTEMPTS: u32 = 10_000_000;
+/// Wall-clock limit on the bank reader's loop, a guard against a hung bank writer. It is not a
+/// budget: the loop ends when the writer exits, and the bank writer takes a few seconds.
+const BANK_DEADLINE: Duration = Duration::from_secs(120);
 const LOSER_KEYS: u32 = 50;
 const KEYS: u32 = 20;
 /// Rounds the sequence writer runs. Each round holds two transactions open at once.
@@ -181,8 +180,13 @@ fn bank_invariant_holds_for_every_snapshot_while_another_process_transfers() {
     writer.await_ready();
     let reader = Database::open_read_only(&OsVfs, &path, Options::default()).unwrap();
 
+    // The loop runs until the writer exits. `BANK_DEADLINE` only stops a hung writer, and it is
+    // checked with the facade's `SystemClock`, the same clock the expiry test reads.
+    let clock = SystemClock::new();
+    let started = clock.now_nanos();
+    let deadline_nanos = BANK_DEADLINE.as_nanos() as u64;
     let (mut taken, mut overlapped, mut conflicts) = (0u32, 0u32, 0u32);
-    for _ in 0..MAX_SNAPSHOT_ATTEMPTS {
+    let ended_by_deadline = loop {
         let running = writer.is_running();
         match snapshot_total(&reader) {
             Ok(sum) => {
@@ -196,11 +200,26 @@ fn bank_invariant_holds_for_every_snapshot_while_another_process_transfers() {
             Err(e) => panic!("a snapshot failed with an unexpected error: {e:?}"),
         }
         if !running {
-            break;
+            break false;
         }
-    }
+        if clock.now_nanos() - started > deadline_nanos {
+            break true;
+        }
+    };
+    let elapsed_ms = (clock.now_nanos() - started) / 1_000_000;
+    let reason = if ended_by_deadline {
+        "deadline"
+    } else {
+        "writer-exit"
+    };
     eprintln!(
-        "bank: {taken} snapshots taken, {overlapped} while the writer ran, {conflicts} retries"
+        "bank: {taken} snapshots taken, {overlapped} while the writer ran, {conflicts} retries, \
+         ended by {reason} after {elapsed_ms} ms"
+    );
+    // Panicking here drops `writer`, which kills the hung child. `finish` would block on it.
+    assert!(
+        !ended_by_deadline,
+        "the bank writer was still running after {BANK_DEADLINE:?}"
     );
     writer.finish();
 
@@ -382,6 +401,253 @@ fn snapshot_reads_during_writer_expiry_are_whole_or_too_old_in_another_process()
     let last = reader.snapshot().expect("snapshot after the writer exits");
     let values = read_all(&last, &keys).expect("read after the writer exits");
     assert_eq!(visible_commits(&values, total), u64::from(EXPIRY_TRANSFERS));
+}
+
+/// Page size for the absent-key test. Small pages make a deeper tree, so each commit splits leaves.
+const ABSENT_PAGE_SIZE: u32 = 4096;
+/// Maximum transaction and snapshot age for the absent-key test, in milliseconds. Short, so that
+/// snapshots expire while the writer keeps checkpointing.
+const ABSENT_AGE_MS: u64 = 50;
+/// Keys per commit in the absent-key test. Each commit writes one key in every slot, and each slot
+/// is a separate region of the key space, so every commit touches leaves across the whole tree.
+const ABSENT_SLOTS: u32 = 200;
+/// Commits the absent-key writer makes after the base commit, which is commit 0.
+const ABSENT_COMMITS: u32 = 60;
+/// Keys read per slot beyond the bound in each pass. Each one is absent from any snapshot that was
+/// taken before the bound was read.
+const ABSENT_AHEAD: u32 = 3;
+/// Wall-clock guard for the absent-key reader's loop, against a hung writer.
+const ABSENT_DEADLINE: Duration = Duration::from_secs(60);
+
+/// The key that commit `commit` writes in `slot`. Commit 0 is the base, present in every snapshot.
+fn slot_key(slot: u32, commit: u32) -> Vec<u8> {
+    format!("s{slot:04}c{commit:05}").into_bytes()
+}
+
+/// Name of the file where the absent-key writer records which commit is starting.
+fn attempted_path(path: &str) -> String {
+    format!("{path}-attempted")
+}
+
+/// Records that commit `n` is starting. The writer calls it before `begin`, so a commit numbered
+/// above the value a reader saw has not started when the reader looked.
+fn publish_attempted(path: &str, n: u32) {
+    let tmp = format!("{path}-attempted-tmp");
+    std::fs::write(&tmp, n.to_string()).expect("write attempted");
+    std::fs::rename(&tmp, attempted_path(path)).expect("publish attempted");
+}
+
+/// The last commit number the writer published, or 0 before it publishes any.
+fn read_attempted(path: &str) -> u32 {
+    match std::fs::read_to_string(attempted_path(path)) {
+        Ok(text) => text.trim().parse().expect("attempted is a number"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => panic!("read attempted: {e}"),
+    }
+}
+
+/// Reads one key of the absent-key test. An expired snapshot returns `SnapshotTooOld`. Any other
+/// error is a failure, and the panic names the kind of key that failed.
+fn get_for_absent_test(
+    snapshot: &Snapshot<OsVfs>,
+    key: &[u8],
+    kind: &str,
+) -> Result<Option<Vec<u8>>, Error> {
+    match snapshot.get(key) {
+        Ok(value) => Ok(value),
+        Err(Error::SnapshotTooOld) => Err(Error::SnapshotTooOld),
+        Err(e) => panic!(
+            "a read of {kind} key {} failed: {e:?}",
+            String::from_utf8_lossy(key)
+        ),
+    }
+}
+
+/// Reads a key that every snapshot holds. It must hold the base balance. `None` is a wrong answer,
+/// and so is any other value. An expired snapshot fails with `SnapshotTooOld`.
+fn read_present(snapshot: &Snapshot<OsVfs>, key: &[u8]) -> Result<(), Error> {
+    match get_for_absent_test(snapshot, key, "present")? {
+        Some(value) => {
+            assert_eq!(
+                value,
+                balance_bytes(0),
+                "a key of the base commit holds a wrong value"
+            );
+            Ok(())
+        }
+        None => panic!(
+            "a key present in every snapshot read as absent: {}",
+            String::from_utf8_lossy(key)
+        ),
+    }
+}
+
+/// Reads a key that the snapshot does not hold. It must be `None`. Any value is a wrong answer. An
+/// expired snapshot fails with `SnapshotTooOld`.
+fn read_absent(snapshot: &Snapshot<OsVfs>, key: &[u8]) -> Result<(), Error> {
+    match get_for_absent_test(snapshot, key, "absent")? {
+        None => Ok(()),
+        Some(value) => panic!(
+            "an absent key read {value:?} from a snapshot that does not hold it: {}",
+            String::from_utf8_lossy(key)
+        ),
+    }
+}
+
+/// One pass over the keys of one snapshot: every base key, then keys of commits numbered above
+/// `bound`. The writer publishes `bound` before it begins a commit, so none of those commits had
+/// started when the reader read `bound`, which is after the snapshot. Returns how many absent keys
+/// the pass read.
+fn read_round(snapshot: &Snapshot<OsVfs>, bound: u32) -> Result<u32, Error> {
+    for slot in 0..ABSENT_SLOTS {
+        read_present(snapshot, &slot_key(slot, 0))?;
+    }
+    let mut absent = 0;
+    for slot in 0..ABSENT_SLOTS {
+        for ahead in 0..ABSENT_AHEAD {
+            read_absent(snapshot, &slot_key(slot, bound + 1 + ahead))?;
+            absent += 1;
+        }
+    }
+    Ok(absent)
+}
+
+/// Splits the leaves of one tree while a reader takes snapshots and reads keys that are absent
+/// from them. Each read of an absent key is a descent with no value to check per chunk, so the
+/// only check after such a descent is the post-read pin check. The writer checkpoints after each
+/// commit, so snapshots expire while a descent runs. The reader asserts that a key every snapshot
+/// holds is never read as absent, that an absent key is never read as a value, and that a snapshot
+/// either answers or fails with `SnapshotTooOld`.
+#[test]
+fn absent_key_reads_are_never_wrong_while_another_process_splits_the_tree_and_expires_snapshots() {
+    let dir = TempDir::new().expect("temporary directory");
+    let path = db_file(&dir);
+    let db = Database::create(
+        &OsVfs,
+        &path,
+        Options {
+            page_size: ABSENT_PAGE_SIZE,
+            max_transaction_age: Duration::from_millis(ABSENT_AGE_MS),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    for slot in 0..ABSENT_SLOTS {
+        db.put(&slot_key(slot, 0), &balance_bytes(0)).unwrap();
+    }
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let mut writer = Worker::start(
+        "child_absent_writer",
+        "absent-writer",
+        &path,
+        ABSENT_COMMITS,
+    );
+    writer.await_ready();
+    // Two cached pages, so each descent reads pages from the files rather than from memory.
+    let reader = Database::open_read_only(
+        &OsVfs,
+        &path,
+        Options {
+            cache_pages: 2,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let clock = SystemClock::new();
+    let started = clock.now_nanos();
+    let hold_limit = 4 * Duration::from_millis(ABSENT_AGE_MS).as_nanos() as u64;
+
+    let (mut snapshots, mut conflicts, mut rounds, mut overlapped) = (0u32, 0u32, 0u32, 0u32);
+    let (mut absent_reads, mut expired_snapshots, mut expired_rounds) = (0u64, 0u32, 0u32);
+    let ended_by_deadline = loop {
+        // Read the writer's state before the snapshot, so the last cycle runs after it exits.
+        let running_at_start = writer.is_running();
+        let snapshot = match reader.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(Error::Conflict(_)) => {
+                conflicts += 1;
+                if !running_at_start {
+                    break false;
+                }
+                if clock.now_nanos() - started > ABSENT_DEADLINE.as_nanos() as u64 {
+                    break true;
+                }
+                continue;
+            }
+            Err(e) => panic!("taking a snapshot failed unexpectedly: {e:?}"),
+        };
+        snapshots += 1;
+        let snapshot_started = clock.now_nanos();
+        let mut expired = false;
+        loop {
+            let running = writer.is_running();
+            match read_round(&snapshot, read_attempted(&path)) {
+                Ok(absent) => {
+                    rounds += 1;
+                    absent_reads += u64::from(absent);
+                    if running {
+                        overlapped += 1;
+                    }
+                }
+                Err(Error::SnapshotTooOld) => {
+                    expired = true;
+                    expired_rounds += 1;
+                    break;
+                }
+                Err(e) => panic!("a snapshot read failed unexpectedly: {e:?}"),
+            }
+            if !running || clock.now_nanos() - snapshot_started > hold_limit {
+                break;
+            }
+        }
+        if expired {
+            expired_snapshots += 1;
+            assert!(
+                matches!(snapshot.end(), Err(Error::SnapshotTooOld)),
+                "an expired snapshot ended without SnapshotTooOld"
+            );
+        } else {
+            snapshot.end().expect("a live snapshot ends cleanly");
+        }
+        if !running_at_start {
+            break false;
+        }
+        if clock.now_nanos() - started > ABSENT_DEADLINE.as_nanos() as u64 {
+            break true;
+        }
+    };
+    eprintln!(
+        "absent: {snapshots} snapshots, {expired_snapshots} expired, {rounds} passes ok, \
+         {absent_reads} absent keys read, {expired_rounds} passes expired, \
+         {overlapped} passes while the writer ran, {conflicts} refused"
+    );
+    // Panicking here drops `writer`, which kills the hung child. `finish` would block on it.
+    assert!(
+        !ended_by_deadline,
+        "the absent-key writer was still running after {ABSENT_DEADLINE:?}"
+    );
+    writer.finish();
+
+    assert!(rounds > 0, "no pass over a snapshot succeeded");
+    assert!(absent_reads > 0, "no absent key was read");
+    assert!(overlapped > 0, "no pass overlapped the writer");
+    assert!(
+        expired_snapshots > 0,
+        "no snapshot expired, so the expiry race was not exercised"
+    );
+    let last = reader.snapshot().expect("snapshot after the writer exits");
+    for slot in 0..ABSENT_SLOTS {
+        for commit in 0..=ABSENT_COMMITS {
+            assert_eq!(
+                last.get(&slot_key(slot, commit))
+                    .expect("read after the writer exits"),
+                Some(balance_bytes(u64::from(commit))),
+                "slot {slot} commit {commit} after the writer exits"
+            );
+        }
+    }
 }
 
 /// Name of the file where the sequence writer records its progress.
@@ -819,6 +1085,41 @@ fn expiry_transfer(
         let to_balance = balance_of(&tx.get(&account(to))?.expect("account exists"));
         tx.put(&account(from), &balance_bytes(from_balance - amount))?;
         tx.put(&account(to), &balance_bytes(to_balance + amount))?;
+    }
+    tx.commit()
+}
+
+/// Child: the absent-key writer. Each commit writes one key in every slot, so the tree splits
+/// across its whole width. It publishes the commit number before the commit begins, retries a
+/// commit that the age limit ends, and checkpoints after every commit so snapshots expire.
+#[test]
+fn child_absent_writer() {
+    if !role_is("absent-writer") {
+        return;
+    }
+    let path = child_path();
+    let db = Database::open(&OsVfs, &path, Options::default()).unwrap();
+    println!("READY");
+    let mut retries = 0u32;
+    for n in 1..=child_count() {
+        publish_attempted(&path, n);
+        loop {
+            match absent_commit(&db, n) {
+                Ok(()) => break,
+                Err(Error::TransactionTooOld) => retries += 1,
+                Err(e) => panic!("the absent-key writer failed unexpectedly: {e:?}"),
+            }
+        }
+        db.checkpoint().unwrap();
+    }
+    eprintln!("absent writer: {retries} commits retried after TransactionTooOld");
+}
+
+/// One absent-key writer commit: writes commit `n` in every slot.
+fn absent_commit(db: &Database<OsVfs>, n: u32) -> Result<(), Error> {
+    let tx = db.begin()?;
+    for slot in 0..ABSENT_SLOTS {
+        tx.put(&slot_key(slot, n), &balance_bytes(u64::from(n)))?;
     }
     tx.commit()
 }
