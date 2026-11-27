@@ -4635,3 +4635,739 @@ mod pin_race {
         );
     }
 }
+
+mod range_scan {
+    use std::collections::BTreeMap;
+    use std::ops::Bound;
+
+    use proptest::prelude::*;
+    use roomdb_common::Error;
+    use roomdb_sim::SimVfs;
+
+    use crate::{BTree, Isolation, TxnId};
+
+    use super::{DEAD, PAGE, PATH};
+
+    const CACHE: usize = 16;
+    const AGE: u64 = 60 * 1_000_000_000;
+    const LEVELS: [Isolation; 3] = [
+        Isolation::Serializable,
+        Isolation::Snapshot,
+        Isolation::ReadCommitted,
+    ];
+
+    type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+    type Overlay = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+    type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+
+    /// A range bound, owning its key.
+    #[derive(Debug, Clone)]
+    enum Edge {
+        Unbounded,
+        Incl(Vec<u8>),
+        Excl(Vec<u8>),
+    }
+
+    impl Edge {
+        fn get(&self) -> Bound<&[u8]> {
+            match self {
+                Edge::Unbounded => Bound::Unbounded,
+                Edge::Incl(k) => Bound::Included(k),
+                Edge::Excl(k) => Bound::Excluded(k),
+            }
+        }
+    }
+
+    fn key(i: u32) -> Vec<u8> {
+        format!("k{i:05}").into_bytes()
+    }
+
+    fn value(i: u32, generation: u8) -> Vec<u8> {
+        vec![generation; 8 + (i as usize % 40)]
+    }
+
+    /// Commits one transaction that puts `value(i, generation)` under `key(i)` for each `i`.
+    fn seed(tree: &mut BTree<SimVfs>, keys: std::ops::Range<u32>, generation: u8) {
+        let t = tree.begin().unwrap();
+        for i in keys {
+            tree.put(t, &key(i), &value(i, generation)).unwrap();
+        }
+        tree.commit(t).unwrap();
+    }
+
+    /// Every entry the cursor yields for the range, as `txn` sees it.
+    fn scan(tree: &mut BTree<SimVfs>, txn: TxnId, lo: Bound<&[u8]>, hi: Bound<&[u8]>) -> Entries {
+        tree.range(txn, lo, hi)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .collect()
+    }
+
+    /// The oracle's own test of whether a key lies in a range. It shares no code with the cursor.
+    fn in_range(k: &[u8], lo: Bound<&[u8]>, hi: Bound<&[u8]>) -> bool {
+        let above = match lo {
+            Bound::Unbounded => true,
+            Bound::Included(b) => k >= b,
+            Bound::Excluded(b) => k > b,
+        };
+        let below = match hi {
+            Bound::Unbounded => true,
+            Bound::Included(b) => k <= b,
+            Bound::Excluded(b) => k < b,
+        };
+        above && below
+    }
+
+    /// What a transaction sees in the range: the committed model with its own pending writes laid
+    /// over it.
+    fn view(
+        committed: &Model,
+        overlay: Option<&Overlay>,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+    ) -> Entries {
+        let mut merged = committed.clone();
+        if let Some(overlay) = overlay {
+            for (k, v) in overlay {
+                match v {
+                    Some(v) => {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                    None => {
+                        merged.remove(k);
+                    }
+                }
+            }
+        }
+        merged
+            .into_iter()
+            .filter(|(k, _)| in_range(k, lo, hi))
+            .collect()
+    }
+
+    /// Every key below `n`, as `key(i)` with `value(i, generation)`, as a model.
+    fn numbered(n: u32, generation: u8) -> Model {
+        (0..n).map(|i| (key(i), value(i, generation))).collect()
+    }
+
+    /// Applies a transaction's pending writes to the committed model.
+    fn apply(committed: &mut Model, overlay: Overlay) {
+        for (k, v) in overlay {
+            match v {
+                Some(v) => {
+                    committed.insert(k, v);
+                }
+                None => {
+                    committed.remove(&k);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn range_yields_ascending_keys_for_every_bound_kind() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        seed(&mut tree, 0..20, 1);
+        let model = numbered(20, 1);
+        let edges = [
+            Edge::Unbounded,
+            Edge::Incl(key(0)),
+            Edge::Excl(key(0)),
+            Edge::Incl(key(5)),
+            Edge::Excl(key(5)),
+            Edge::Incl(key(10)),
+            Edge::Excl(key(10)),
+            Edge::Incl(key(19)),
+            Edge::Excl(key(19)),
+            Edge::Incl(key(50)),
+            Edge::Excl(key(50)),
+        ];
+        let t = tree.begin().unwrap();
+        for lo in &edges {
+            for hi in &edges {
+                let got = scan(&mut tree, t, lo.get(), hi.get());
+                let want = view(&model, None, lo.get(), hi.get());
+                assert_eq!(got, want, "lo {lo:?} hi {hi:?}");
+                assert!(got.windows(2).all(|w| w[0].0 < w[1].0), "not ascending");
+            }
+        }
+        let got = scan(
+            &mut tree,
+            t,
+            Bound::Excluded(&key(5)),
+            Bound::Included(&key(7)),
+        );
+        assert_eq!(
+            got.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+            vec![key(6), key(7)]
+        );
+        let got = scan(
+            &mut tree,
+            t,
+            Bound::Included(&key(5)),
+            Bound::Excluded(&key(7)),
+        );
+        assert_eq!(
+            got.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+            vec![key(5), key(6)]
+        );
+        tree.commit(t).unwrap();
+    }
+
+    #[test]
+    fn empty_and_inverted_ranges_yield_nothing() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t = tree.begin().unwrap();
+        assert!(scan(&mut tree, t, Bound::Unbounded, Bound::Unbounded).is_empty());
+        tree.commit(t).unwrap();
+
+        seed(&mut tree, 0..10, 1);
+        let t = tree.begin().unwrap();
+        // Equal bounds with one side excluded.
+        assert!(
+            scan(
+                &mut tree,
+                t,
+                Bound::Excluded(&key(5)),
+                Bound::Excluded(&key(5))
+            )
+            .is_empty()
+        );
+        assert!(
+            scan(
+                &mut tree,
+                t,
+                Bound::Included(&key(5)),
+                Bound::Excluded(&key(5))
+            )
+            .is_empty()
+        );
+        // Inverted.
+        assert!(
+            scan(
+                &mut tree,
+                t,
+                Bound::Included(&key(9)),
+                Bound::Included(&key(1))
+            )
+            .is_empty()
+        );
+        // Between two stored keys, with no key in between.
+        assert!(
+            scan(
+                &mut tree,
+                t,
+                Bound::Excluded(&key(3)),
+                Bound::Excluded(&key(4))
+            )
+            .is_empty()
+        );
+        // Past every key, and before every key.
+        assert!(scan(&mut tree, t, Bound::Excluded(&key(9)), Bound::Unbounded).is_empty());
+        assert!(scan(&mut tree, t, Bound::Unbounded, Bound::Excluded(&key(0))).is_empty());
+        // A single included key.
+        assert_eq!(
+            scan(
+                &mut tree,
+                t,
+                Bound::Included(&key(4)),
+                Bound::Included(&key(4))
+            )
+            .len(),
+            1
+        );
+        tree.commit(t).unwrap();
+    }
+
+    #[test]
+    fn deleted_keys_and_tombstones_are_skipped() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        seed(&mut tree, 0..60, 1);
+        let t = tree.begin().unwrap();
+        for i in (0..60).step_by(3) {
+            assert!(tree.delete(t, &key(i)).unwrap());
+        }
+        // A key written and deleted in one transaction leaves only a tombstone behind.
+        tree.put(t, &key(99999), b"gone").unwrap();
+        assert!(tree.delete(t, &key(99999)).unwrap());
+        tree.commit(t).unwrap();
+
+        let mut model = numbered(60, 1);
+        for i in (0..60).step_by(3) {
+            model.remove(&key(i));
+        }
+        let t = tree.begin().unwrap();
+        let got = scan(&mut tree, t, Bound::Unbounded, Bound::Unbounded);
+        assert_eq!(got, view(&model, None, Bound::Unbounded, Bound::Unbounded));
+        assert!(scan(&mut tree, t, Bound::Included(&key(99999)), Bound::Unbounded).is_empty());
+        // A range made only of deleted keys is empty.
+        assert!(
+            scan(
+                &mut tree,
+                t,
+                Bound::Included(&key(3)),
+                Bound::Included(&key(3))
+            )
+            .is_empty()
+        );
+        tree.commit(t).unwrap();
+    }
+
+    #[test]
+    fn overflow_values_come_back_whole() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        // Inline values stop at page / 4 = 1024 bytes. These are over it, and one spans many pages.
+        let sizes = [10usize, 1500, 9000, 40_000, 20];
+        let mut model = Model::new();
+        let t = tree.begin().unwrap();
+        for (i, len) in sizes.iter().enumerate() {
+            let k = key(i as u32);
+            let v = vec![(i as u8).wrapping_add(7); *len];
+            tree.put(t, &k, &v).unwrap();
+            model.insert(k, v);
+        }
+        tree.commit(t).unwrap();
+        tree.checkpoint().unwrap();
+
+        let t = tree.begin().unwrap();
+        let got = scan(&mut tree, t, Bound::Unbounded, Bound::Unbounded);
+        assert_eq!(got.len(), sizes.len());
+        assert_eq!(got, view(&model, None, Bound::Unbounded, Bound::Unbounded));
+        let got = scan(
+            &mut tree,
+            t,
+            Bound::Included(&key(1)),
+            Bound::Included(&key(2)),
+        );
+        assert_eq!(
+            got.iter().map(|(_, v)| v.len()).collect::<Vec<_>>(),
+            vec![1500, 9000]
+        );
+        tree.commit(t).unwrap();
+    }
+
+    #[test]
+    fn range_over_a_multi_level_tree_matches_the_model() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        const N: u32 = 6000;
+        seed(&mut tree, 0..N, 1);
+        let t = tree.begin().unwrap();
+        for i in (0..N).step_by(7) {
+            tree.delete(t, &key(i)).unwrap();
+        }
+        tree.commit(t).unwrap();
+        let mut model = numbered(N, 1);
+        for i in (0..N).step_by(7) {
+            model.remove(&key(i));
+        }
+        let bounds = [
+            (Edge::Incl(key(1000)), Edge::Excl(key(1500))),
+            (Edge::Excl(key(100)), Edge::Unbounded),
+            (Edge::Unbounded, Edge::Incl(key(777))),
+            (Edge::Excl(key(2000)), Edge::Excl(key(2001))),
+            (Edge::Incl(key(5990)), Edge::Unbounded),
+        ];
+        let t = tree.begin().unwrap();
+        for (lo, hi) in &bounds {
+            let got = scan(&mut tree, t, lo.get(), hi.get());
+            assert_eq!(
+                got,
+                view(&model, None, lo.get(), hi.get()),
+                "lo {lo:?} hi {hi:?}"
+            );
+        }
+        tree.commit(t).unwrap();
+    }
+
+    #[test]
+    fn a_transaction_sees_its_own_uncommitted_writes_in_range() {
+        for level in LEVELS {
+            let vfs = SimVfs::new();
+            let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+            seed(&mut tree, 0..10, 1);
+            let base = numbered(10, 1);
+
+            let t = tree.begin_with(level).unwrap();
+            tree.put(t, &key(3), b"overwritten").unwrap();
+            assert!(tree.delete(t, &key(5)).unwrap());
+            tree.put(t, b"k00005x", b"new in range").unwrap();
+
+            let mut own = base.clone();
+            own.insert(key(3), b"overwritten".to_vec());
+            own.remove(&key(5));
+            own.insert(b"k00005x".to_vec(), b"new in range".to_vec());
+            let got = scan(
+                &mut tree,
+                t,
+                Bound::Included(&key(2)),
+                Bound::Included(&key(6)),
+            );
+            assert_eq!(
+                got,
+                view(
+                    &own,
+                    None,
+                    Bound::Included(&key(2)),
+                    Bound::Included(&key(6))
+                ),
+                "{level:?}"
+            );
+
+            // Another transaction sees only committed data.
+            let u = tree.begin_with(level).unwrap();
+            let got = scan(&mut tree, u, Bound::Unbounded, Bound::Unbounded);
+            assert_eq!(
+                got,
+                view(&base, None, Bound::Unbounded, Bound::Unbounded),
+                "{level:?}"
+            );
+            tree.commit(u).unwrap();
+
+            tree.commit(t).unwrap();
+            let v = tree.begin().unwrap();
+            let got = scan(&mut tree, v, Bound::Unbounded, Bound::Unbounded);
+            assert_eq!(
+                got,
+                view(&own, None, Bound::Unbounded, Bound::Unbounded),
+                "{level:?}"
+            );
+            tree.commit(v).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_snapshot_level_scan_does_not_see_a_later_commit() {
+        for level in LEVELS {
+            let vfs = SimVfs::new();
+            let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+            seed(&mut tree, 0..10, 1);
+            let base = numbered(10, 1);
+
+            let s = tree.begin_with(level).unwrap();
+            let w = tree.begin().unwrap();
+            tree.put(w, &key(1), b"changed").unwrap();
+            assert!(tree.delete(w, &key(2)).unwrap());
+            tree.put(w, &key(50), b"added").unwrap();
+            tree.commit(w).unwrap();
+
+            let mut after = base.clone();
+            after.insert(key(1), b"changed".to_vec());
+            after.remove(&key(2));
+            after.insert(key(50), b"added".to_vec());
+
+            let got = scan(&mut tree, s, Bound::Unbounded, Bound::Unbounded);
+            let expected = if level == Isolation::ReadCommitted {
+                view(&after, None, Bound::Unbounded, Bound::Unbounded)
+            } else {
+                view(&base, None, Bound::Unbounded, Bound::Unbounded)
+            };
+            assert_eq!(got, expected, "{level:?}");
+            tree.commit(s).unwrap();
+        }
+    }
+
+    #[test]
+    fn range_on_an_unknown_transaction_fails() {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        seed(&mut tree, 0..3, 1);
+        assert!(
+            tree.range(DEAD, Bound::Unbounded, Bound::Unbounded)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn read_only_handle_streams_a_range_the_writer_committed() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, PATH, PAGE, CACHE).unwrap();
+        seed(&mut w, 0..1500, 1);
+        let t = w.begin().unwrap();
+        w.put(t, &key(700), &vec![9u8; 5000]).unwrap();
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+
+        let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        let mut model = numbered(1500, 1);
+        model.insert(key(700), vec![9u8; 5000]);
+        let lo = Edge::Incl(key(650));
+        let hi = Edge::Excl(key(1200));
+        let got = scan(&mut r, s, lo.get(), hi.get());
+        assert_eq!(got, view(&model, None, lo.get(), hi.get()));
+        assert_eq!(got.len(), 550);
+
+        // A later commit is invisible to the open snapshot, and visible to a new one.
+        let t = w.begin().unwrap();
+        w.put(t, &key(651), b"later").unwrap();
+        w.commit(t).unwrap();
+        let got_again = scan(&mut r, s, lo.get(), hi.get());
+        assert_eq!(got_again, got);
+        r.commit(s).unwrap();
+
+        let s = r.begin_snapshot().unwrap();
+        let got = scan(&mut r, s, lo.get(), hi.get());
+        assert_eq!(got[1], (key(651), b"later".to_vec()));
+        r.commit(s).unwrap();
+    }
+
+    #[test]
+    fn a_scan_ends_with_snapshot_too_old_when_the_writer_expires_its_pin() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create_with_max_transaction_age(&vfs, PATH, PAGE, CACHE, AGE).unwrap();
+        seed(&mut w, 0..300, 1);
+        w.checkpoint().unwrap();
+
+        let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        let mut cursor = r.range(s, Bound::Unbounded, Bound::Unbounded).unwrap();
+        assert!(cursor.next().unwrap().is_ok());
+
+        vfs.advance_clock(AGE + 1);
+        seed(&mut w, 0..300, 2);
+        w.checkpoint().unwrap();
+
+        assert!(matches!(cursor.next(), Some(Err(Error::SnapshotTooOld))));
+        assert!(cursor.next().is_none());
+        drop(cursor);
+        assert!(matches!(
+            r.range(s, Bound::Unbounded, Bound::Unbounded),
+            Err(Error::SnapshotTooOld)
+        ));
+
+        let s = r.begin_snapshot().unwrap();
+        let got = scan(&mut r, s, Bound::Unbounded, Bound::Unbounded);
+        assert_eq!(got.len(), 300);
+        assert_eq!(got[0].1, value(0, 2));
+        r.commit(s).unwrap();
+    }
+
+    /// One step of the single-transaction model.
+    #[derive(Debug, Clone)]
+    enum WriterOp {
+        Put(Vec<u8>, usize, u8),
+        Delete(Vec<u8>),
+        Scan(Edge, Edge),
+        Commit,
+        Rollback,
+    }
+
+    /// One step of the reader model: a write or end on the writer, a checkpoint, or an open,
+    /// scan and end of a snapshot on the read-only handle.
+    #[derive(Debug, Clone)]
+    enum ReaderOp {
+        Put(Vec<u8>, usize, u8),
+        Delete(Vec<u8>),
+        Commit,
+        Rollback,
+        Checkpoint,
+        OpenSnapshot,
+        Scan(Edge, Edge),
+        EndSnapshot,
+    }
+
+    /// Keys over a small alphabet, so that bounds, prefixes and collisions are common.
+    fn model_key() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(prop::sample::select(vec![0u8, 1, b'a', 0xFF]), 1..=4)
+    }
+
+    fn edge_key() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(prop::sample::select(vec![0u8, 1, b'a', 0xFF]), 0..=4)
+    }
+
+    fn edge() -> impl Strategy<Value = Edge> {
+        prop_oneof![
+            1 => Just(Edge::Unbounded),
+            2 => edge_key().prop_map(Edge::Incl),
+            2 => edge_key().prop_map(Edge::Excl),
+        ]
+    }
+
+    /// Mostly small values, and sometimes one over the inline limit, so overflow chains are scanned.
+    fn value_len() -> impl Strategy<Value = usize> {
+        prop_oneof![9 => 0usize..=60, 1 => 1100usize..=1300]
+    }
+
+    fn writer_op() -> impl Strategy<Value = WriterOp> {
+        prop_oneof![
+            4 => (model_key(), value_len(), any::<u8>()).prop_map(|(k, n, g)| WriterOp::Put(k, n, g)),
+            2 => model_key().prop_map(WriterOp::Delete),
+            3 => (edge(), edge()).prop_map(|(lo, hi)| WriterOp::Scan(lo, hi)),
+            1 => Just(WriterOp::Commit),
+            1 => Just(WriterOp::Rollback),
+        ]
+    }
+
+    fn reader_op() -> impl Strategy<Value = ReaderOp> {
+        prop_oneof![
+            4 => (model_key(), value_len(), any::<u8>()).prop_map(|(k, n, g)| ReaderOp::Put(k, n, g)),
+            2 => model_key().prop_map(ReaderOp::Delete),
+            1 => Just(ReaderOp::Commit),
+            1 => Just(ReaderOp::Rollback),
+            1 => Just(ReaderOp::Checkpoint),
+            2 => Just(ReaderOp::OpenSnapshot),
+            3 => (edge(), edge()).prop_map(|(lo, hi)| ReaderOp::Scan(lo, hi)),
+            1 => Just(ReaderOp::EndSnapshot),
+        ]
+    }
+
+    fn any_level() -> impl Strategy<Value = Isolation> {
+        prop::sample::select(LEVELS.to_vec())
+    }
+
+    /// The transaction open on the writer, beginning one at `level` if none is open.
+    fn ensure_open(
+        tree: &mut BTree<SimVfs>,
+        open: &mut Option<(TxnId, Overlay)>,
+        level: Isolation,
+    ) -> TxnId {
+        if let Some((t, _)) = open {
+            return *t;
+        }
+        let t = tree.begin_with(level).unwrap();
+        *open = Some((t, Overlay::new()));
+        t
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        /// A single transaction's scans agree with a map over random puts, deletes, commits,
+        /// rollbacks and bounds, at every isolation level.
+        #[test]
+        fn range_matches_the_model_at_each_level(
+            level in any_level(),
+            ops in prop::collection::vec(writer_op(), 1..48),
+        ) {
+            let vfs = SimVfs::new();
+            let mut tree = BTree::create(&vfs, PATH, PAGE, CACHE).unwrap();
+            let mut committed = Model::new();
+            let mut open: Option<(TxnId, Overlay)> = None;
+            for op in ops {
+                match op {
+                    WriterOp::Put(k, len, generation) => {
+                        let t = ensure_open(&mut tree, &mut open, level);
+                        let v = vec![generation; len];
+                        tree.put(t, &k, &v).unwrap();
+                        open.as_mut().unwrap().1.insert(k, Some(v));
+                    }
+                    WriterOp::Delete(k) => {
+                        let t = ensure_open(&mut tree, &mut open, level);
+                        let existed = match open.as_ref().unwrap().1.get(&k) {
+                            Some(v) => v.is_some(),
+                            None => committed.contains_key(&k),
+                        };
+                        let deleted = tree.delete(t, &k).unwrap();
+                        prop_assert_eq!(deleted, existed);
+                        if deleted {
+                            open.as_mut().unwrap().1.insert(k, None);
+                        }
+                    }
+                    WriterOp::Scan(lo, hi) => {
+                        let t = ensure_open(&mut tree, &mut open, level);
+                        let got = scan(&mut tree, t, lo.get(), hi.get());
+                        let want = view(&committed, open.as_ref().map(|o| &o.1), lo.get(), hi.get());
+                        prop_assert_eq!(got, want);
+                    }
+                    WriterOp::Commit => {
+                        if let Some((t, overlay)) = open.take() {
+                            tree.commit(t).unwrap();
+                            apply(&mut committed, overlay);
+                        }
+                    }
+                    WriterOp::Rollback => {
+                        if let Some((t, _)) = open.take() {
+                            tree.rollback(t).unwrap();
+                        }
+                    }
+                }
+            }
+            if let Some((t, overlay)) = open.take() {
+                tree.commit(t).unwrap();
+                apply(&mut committed, overlay);
+            }
+            let t = tree.begin().unwrap();
+            let got = scan(&mut tree, t, Bound::Unbounded, Bound::Unbounded);
+            prop_assert_eq!(got, view(&committed, None, Bound::Unbounded, Bound::Unbounded));
+            tree.commit(t).unwrap();
+            tree.check().unwrap();
+        }
+
+        /// A read-only handle's scan on a snapshot matches the committed state at the moment the
+        /// snapshot was taken, while the writer keeps writing, commits, rolls back and checkpoints.
+        #[test]
+        fn reader_range_matches_the_snapshot_model(
+            ops in prop::collection::vec(reader_op(), 1..48),
+        ) {
+            let vfs = SimVfs::new();
+            let mut w = BTree::create(&vfs, PATH, PAGE, CACHE).unwrap();
+            let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+            let mut committed = Model::new();
+            let mut open: Option<(TxnId, Overlay)> = None;
+            let mut snap: Option<(TxnId, Model)> = None;
+            for op in ops {
+                match op {
+                    ReaderOp::Put(k, len, generation) => {
+                        let t = ensure_open(&mut w, &mut open, Isolation::Serializable);
+                        let v = vec![generation; len];
+                        w.put(t, &k, &v).unwrap();
+                        open.as_mut().unwrap().1.insert(k, Some(v));
+                    }
+                    ReaderOp::Delete(k) => {
+                        let t = ensure_open(&mut w, &mut open, Isolation::Serializable);
+                        if w.delete(t, &k).unwrap() {
+                            open.as_mut().unwrap().1.insert(k, None);
+                        }
+                    }
+                    ReaderOp::Commit => {
+                        if let Some((t, overlay)) = open.take() {
+                            w.commit(t).unwrap();
+                            apply(&mut committed, overlay);
+                        }
+                    }
+                    ReaderOp::Rollback => {
+                        if let Some((t, _)) = open.take() {
+                            w.rollback(t).unwrap();
+                        }
+                    }
+                    ReaderOp::Checkpoint => {
+                        if open.is_none() {
+                            w.checkpoint().unwrap();
+                        }
+                    }
+                    ReaderOp::OpenSnapshot => {
+                        // A snapshot is refused while a writer is open, so it is taken only with none open.
+                        if snap.is_none() && open.is_none() {
+                            let s = r.begin_snapshot().unwrap();
+                            snap = Some((s, committed.clone()));
+                        }
+                    }
+                    ReaderOp::Scan(lo, hi) => {
+                        if let Some((s, at)) = &snap {
+                            let got = scan(&mut r, *s, lo.get(), hi.get());
+                            prop_assert_eq!(got, view(at, None, lo.get(), hi.get()));
+                        }
+                    }
+                    ReaderOp::EndSnapshot => {
+                        if let Some((s, _)) = snap.take() {
+                            r.commit(s).unwrap();
+                        }
+                    }
+                }
+            }
+            if let Some((t, _)) = open.take() {
+                w.rollback(t).unwrap();
+            }
+            if let Some((s, at)) = snap.take() {
+                let got = scan(&mut r, s, Bound::Unbounded, Bound::Unbounded);
+                prop_assert_eq!(got, view(&at, None, Bound::Unbounded, Bound::Unbounded));
+                r.commit(s).unwrap();
+            }
+        }
+    }
+}

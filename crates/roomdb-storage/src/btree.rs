@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Bound;
 
 use std::io;
 
@@ -36,6 +37,7 @@ use crate::node::{Node, split_internal, split_leaf};
 use crate::overflow;
 use crate::pager::{PageId, check_page_size, corrupt};
 pub use crate::purge_stats::PurgeStats;
+use crate::range_cursor::{RangeCursor, below_lower};
 use crate::removal::Removal;
 use crate::split::Split;
 use crate::ssi::{Doom, Ssi};
@@ -929,6 +931,106 @@ impl<V: Vfs> BTree<V> {
         mut visit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<bool> {
         self.visit_value(txn, key, true, &mut visit)
+    }
+
+    /// Opens an ordered scan of the keys between `lo` and `hi`, as `txn` sees them. Each key is read
+    /// through [`BTree::get`], so the visibility rules, the snapshot pin and the overflow handling are
+    /// those of point reads. A key with no visible value, or whose visible version is a tombstone, is
+    /// skipped. An inverted range yields nothing.
+    ///
+    /// The cursor borrows this tree mutably until it is dropped, so no write, commit or rollback can
+    /// run while it is open. On a read-only handle each step checks the snapshot pin, and a scan
+    /// whose snapshot the writer expired fails with [`Error::SnapshotTooOld`].
+    pub fn range(
+        &mut self,
+        txn: TxnId,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+    ) -> Result<RangeCursor<'_, V>> {
+        self.check_scan(txn)?;
+        // phantoms: record the range with the SSI tracker once it exists
+        Ok(RangeCursor::new(
+            self,
+            txn,
+            lo.map(<[u8]>::to_vec),
+            hi.map(<[u8]>::to_vec),
+        ))
+    }
+
+    /// Returns the first key in the tree above `lo` (at or above it, for an included bound), or
+    /// `None`. The key may have no value visible to `txn`: the caller reads it with [`BTree::get`]
+    /// and skips it if so. On a read-only handle the snapshot is used, and the pin is checked after
+    /// the search, so a search the writer's expiry overtook is never returned.
+    pub(crate) fn seek_key(&mut self, txn: TxnId, lo: Bound<&[u8]>) -> Result<Option<Vec<u8>>> {
+        self.check_scan(txn)?;
+        if !self.is_read_only() {
+            return self.seek_from_root(lo);
+        }
+        self.eng.use_snapshot(txn)?;
+        let found = self.seek_from_root(lo)?;
+        self.check_pin()?;
+        Ok(found)
+    }
+
+    /// The checks a read in `txn` makes before it reads, as in `visit_value`. On a read-only handle
+    /// the snapshot must be open and its pin must hold. On a writable handle the transaction must be
+    /// live and not doomed.
+    fn check_scan(&mut self, txn: TxnId) -> Result<()> {
+        if self.is_read_only() {
+            if self.expired_snapshots.contains_key(&txn) {
+                return Err(Error::SnapshotTooOld);
+            }
+            if !self.read_only.contains(&txn) {
+                return Err(Error::NoTransaction);
+            }
+            return self.check_pin();
+        }
+        self.check_alive(txn)?;
+        self.eng.last_of(txn)?;
+        self.check_not_doomed(txn)
+    }
+
+    /// Fails with `SnapshotTooOld` unless this read-only handle's shared pin still holds. A pin the
+    /// writer has expired ends the snapshots it covers.
+    fn check_pin(&mut self) -> Result<()> {
+        let Some(held) = self.published else {
+            return Err(Error::SnapshotTooOld);
+        };
+        if self.coord.pin_valid(held) {
+            return Ok(());
+        }
+        self.expire_pins();
+        Err(Error::SnapshotTooOld)
+    }
+
+    fn seek_from_root(&mut self, lo: Bound<&[u8]>) -> Result<Option<Vec<u8>>> {
+        let root = self.eng.header().root;
+        self.seek_from(root, lo)
+    }
+
+    /// The first key above `lo` in the subtree at `id`, or `None`. Separator `i` is the smallest key
+    /// of child `i + 1`, so the children before the one `lo` falls in hold no key above `lo`.
+    fn seek_from(&mut self, id: PageId, lo: Bound<&[u8]>) -> Result<Option<Vec<u8>>> {
+        match self.load(id)? {
+            Node::Leaf { keys, .. } => {
+                let first = keys.partition_point(|k| below_lower(k.as_slice(), lo));
+                Ok(keys.into_iter().nth(first))
+            }
+            Node::Internal { seps, children } => {
+                let start = match lo {
+                    Bound::Unbounded => 0,
+                    Bound::Included(k) | Bound::Excluded(k) => {
+                        seps.partition_point(|s| s.as_slice() <= k)
+                    }
+                };
+                for &child in &children[start..] {
+                    if let Some(key) = self.seek_from(child, lo)? {
+                        return Ok(Some(key));
+                    }
+                }
+                Ok(None)
+            }
+        }
     }
 
     /// Passes the value of `key` that `txn` sees to `visit`, chunk by chunk. Returns whether there is

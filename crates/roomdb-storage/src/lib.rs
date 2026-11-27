@@ -33,6 +33,7 @@ mod os_file;
 mod os_region;
 mod os_vfs;
 mod purge_stats;
+mod range_cursor;
 mod read_state;
 mod reader;
 mod removal;
@@ -54,6 +55,7 @@ mod wslot_tests;
 
 pub use btree::{BTree, Isolation, PurgeStats};
 pub use pager::{MAX_PAGE_SIZE, MIN_PAGE_SIZE, PageId};
+pub use range_cursor::RangeCursor;
 pub use wal::TxnId;
 
 #[cfg(test)]
