@@ -56,7 +56,7 @@ pub(crate) struct Header {
     /// Bytes used in the tail undo page, after its header.
     pub(crate) undo_used: u32,
     /// How long a reader in another process may hold a snapshot before the writer expires it.
-    pub(crate) reader_max_age: u64,
+    pub(crate) max_transaction_age: u64,
 }
 
 #[derive(Debug)]
@@ -107,13 +107,13 @@ impl<F: VfsFile> Engine<F> {
     /// Formats a new database into three empty files.
     pub(crate) fn create(
         data: F,
-        wal_file: F,
+        wal_files: [F; 2],
         ctl_file: F,
         page_size: usize,
         cache_pages: usize,
-        max_reader_age: u64,
+        max_transaction_age: u64,
     ) -> Result<Self> {
-        let wal = Wal::create(wal_file)?;
+        let wal = Wal::create(wal_files)?;
         let ctl = Ctl::create(ctl_file)?;
         let header = Header {
             page_size,
@@ -122,7 +122,7 @@ impl<F: VfsFile> Engine<F> {
             free_head: 0,
             undo_tail: 0,
             undo_used: 0,
-            reader_max_age: max_reader_age,
+            max_transaction_age,
         };
         let durable = wal.durable();
         let mut engine = Self {
@@ -148,9 +148,14 @@ impl<F: VfsFile> Engine<F> {
 
     /// Opens a database and replays the log's physical changes. Transactions still
     /// open afterwards are listed by [`Engine::open_txns`] for the caller to undo.
-    pub(crate) fn open(data: F, wal_file: F, ctl_file: F, cache_pages: usize) -> Result<Self> {
-        let (ctl, checkpoint) = Ctl::open(ctl_file)?;
-        let (mut wal, records) = Wal::open(wal_file)?;
+    pub(crate) fn open(
+        data: F,
+        wal_files: [F; 2],
+        ctl_file: F,
+        cache_pages: usize,
+    ) -> Result<Self> {
+        let (ctl, state) = Ctl::open(ctl_file)?;
+        let (mut wal, records) = Wal::open(wal_files, state.active)?;
         wal.truncate_to_end()?;
         let page_size = probe_page_size(&data)?;
         let durable = wal.durable();
@@ -165,14 +170,14 @@ impl<F: VfsFile> Engine<F> {
                 free_head: 0,
                 undo_tail: 0,
                 undo_used: 0,
-                reader_max_age: 0,
+                max_transaction_age: 0,
             },
             txns: BTreeMap::new(),
             commits: BTreeMap::new(),
             full_image_logged: BTreeSet::new(),
             reader: None,
         };
-        engine.recover(records, checkpoint)?;
+        engine.recover(records, state.checkpoint)?;
         Ok(engine)
     }
 
@@ -180,16 +185,16 @@ impl<F: VfsFile> Engine<F> {
     /// the data file and brought up to a snapshot from the log (see [`Engine::begin_snapshot`]).
     pub(crate) fn open_reader(
         data: F,
-        wal_file: F,
+        wal_files: [F; 2],
         ctl_file: F,
         cache_pages: usize,
     ) -> Result<Self> {
-        let (ctl, _checkpoint) = Ctl::open(ctl_file)?;
-        let wal = Wal::open_reader(wal_file)?;
+        let (ctl, state) = Ctl::open(ctl_file)?;
+        let wal = Wal::open_reader(wal_files, state.active)?;
         let page_size = probe_page_size(&data)?;
         let durable = wal.durable();
         let scanned = wal.base();
-        Ok(Self {
+        let mut engine = Self {
             pager: Pager::new(data, page_size, cache_pages, durable),
             wal,
             ctl,
@@ -200,7 +205,7 @@ impl<F: VfsFile> Engine<F> {
                 free_head: 0,
                 undo_tail: 0,
                 undo_used: 0,
-                reader_max_age: 0,
+                max_transaction_age: 0,
             },
             txns: BTreeMap::new(),
             commits: BTreeMap::new(),
@@ -210,7 +215,42 @@ impl<F: VfsFile> Engine<F> {
                 scanned,
                 snapshot: 0,
             }),
-        })
+        };
+        engine.seed_checkpoint(state.checkpoint)?;
+        Ok(engine)
+    }
+
+    /// Seeds the commit table from the checkpoint at `lsn`. A reader starts from the
+    /// first record of the active log, which may be well after older commits, so the
+    /// checkpoint carries their status.
+    fn seed_checkpoint(&mut self, lsn: Lsn) -> Result<()> {
+        if lsn == 0 {
+            return Ok(());
+        }
+        match self.wal.record_at(lsn)? {
+            Record::Checkpoint { commits, .. } => {
+                self.commits.extend(commits);
+                Ok(())
+            }
+            _ => Err(corrupt(
+                "control file points at a record that is not a checkpoint",
+            )),
+        }
+    }
+
+    /// Follows the control file. If a checkpoint has switched the active log, a reader
+    /// starts over on the new log and reseeds the commit table from its checkpoint.
+    fn refresh_log(&mut self) -> Result<()> {
+        let state = self.ctl.current()?;
+        if state.active == self.wal.active() {
+            return Ok(());
+        }
+        self.wal.switch_reader(state.active)?;
+        let reader = self.reader.as_mut().ok_or(Error::ReadOnlyDatabase)?;
+        reader.changes.clear();
+        reader.scanned = self.wal.base();
+        self.commits.clear();
+        self.seed_checkpoint(state.checkpoint)
     }
 
     /// Whether this engine is read-only.
@@ -222,6 +262,7 @@ impl<F: VfsFile> Engine<F> {
     /// commit table and the page changes up to `at`, and loads the header as of `at`.
     /// Returns the transaction id that stands for the snapshot.
     pub(crate) fn begin_snapshot(&mut self, at: Lsn) -> Result<TxnId> {
+        self.refresh_log()?;
         let scanned = self.reader.as_ref().ok_or(Error::ReadOnlyDatabase)?.scanned;
         if self.reader.as_ref().is_some_and(|s| s.snapshot != 0) {
             return Err(Error::TransactionActive);
@@ -289,9 +330,9 @@ impl<F: VfsFile> Engine<F> {
         self.header
     }
 
-    /// The reader age limit recorded in the header, in nanoseconds.
-    pub(crate) fn max_reader_age(&self) -> u64 {
-        self.header.reader_max_age
+    /// The transaction age limit recorded in the header, in nanoseconds.
+    pub(crate) fn max_transaction_age(&self) -> u64 {
+        self.header.max_transaction_age
     }
 
     /// Whether `writer`'s changes are part of a snapshot taken by `reader`. A
@@ -314,6 +355,12 @@ impl<F: VfsFile> Engine<F> {
     /// Number of commit-status entries held.
     pub(crate) fn commit_table_len(&self) -> usize {
         self.commits.len()
+    }
+
+    /// First LSN of the active log file. Tests check that checkpoints move it.
+    #[cfg(test)]
+    pub(crate) fn log_base(&self) -> Lsn {
+        self.wal.base()
     }
 
     /// The log position the next record will take. Used as the purge horizon when no snapshot is open.
@@ -467,10 +514,31 @@ impl<F: VfsFile> Engine<F> {
         self.pager.sync_data()?;
 
         let active: Vec<(TxnId, Lsn)> = self.open_txns();
-        let lsn = self.wal.append(&Record::Checkpoint { active })?;
+        let commits: Vec<(TxnId, Lsn)> = self.commits.iter().map(|(&t, &l)| (t, l)).collect();
+        let lsn = self.wal.append(&Record::Checkpoint {
+            active: active.clone(),
+            commits,
+        })?;
         self.wal.flush()?;
         self.pager.set_durable(self.wal.durable());
-        self.ctl.write(lsn)?;
+
+        // Records before the cut are never read again: recovery needs the checkpoint
+        // and the open transactions' undo chains, and readers start from the checkpoint.
+        // A checkpoint alone is not enough: the copy's base must also be above the old one.
+        let cut = active.iter().map(|&(txn, _)| txn).fold(lsn, Lsn::min);
+        if cut > self.wal.base() {
+            let target = self.wal.copy_tail_to_inactive(cut)?;
+            self.ctl.write(crate::ctl::State {
+                checkpoint: lsn,
+                active: target,
+            })?;
+            self.wal.activate(target, cut);
+        } else {
+            self.ctl.write(crate::ctl::State {
+                checkpoint: lsn,
+                active: self.wal.active(),
+            })?;
+        }
         self.full_image_logged.clear();
         Ok(())
     }
@@ -728,7 +796,11 @@ impl<F: VfsFile> Engine<F> {
             checkpoint
         };
         let records: BTreeMap<Lsn, Record> = records.into_iter().collect();
-        // Commit status comes from the whole log, not just the part redo replays.
+        // A checkpoint carries the commit status of everything it refers to.
+        if let Some(Record::Checkpoint { commits, .. }) = records.get(&checkpoint) {
+            self.commits.extend(commits.iter().copied());
+        }
+        // Commits after the checkpoint, and any the active log still holds.
         for (&lsn, record) in &records {
             if let Record::Commit { txn, .. } = record {
                 self.commits.insert(*txn, lsn);
@@ -739,7 +811,7 @@ impl<F: VfsFile> Engine<F> {
         let mut open: BTreeMap<TxnId, Lsn> = BTreeMap::new();
         if checkpoint != 0 {
             match records.get(&checkpoint) {
-                Some(Record::Checkpoint { active }) => open.extend(active.iter().copied()),
+                Some(Record::Checkpoint { active, .. }) => open.extend(active.iter().copied()),
                 _ => {
                     return Err(corrupt(
                         "control file points at a checkpoint missing from the log",
@@ -840,7 +912,7 @@ fn encode_header(header: &Header) -> Vec<u8> {
     image[56..64].copy_from_slice(&header.free_head.to_le_bytes());
     image[64..72].copy_from_slice(&header.undo_tail.to_le_bytes());
     image[72..76].copy_from_slice(&header.undo_used.to_le_bytes());
-    image[80..88].copy_from_slice(&header.reader_max_age.to_le_bytes());
+    image[80..88].copy_from_slice(&header.max_transaction_age.to_le_bytes());
     image
 }
 
@@ -862,10 +934,10 @@ fn decode_header(image: &[u8]) -> Result<Header> {
         free_head: u64_at(image, 56),
         undo_tail: u64_at(image, 64),
         undo_used: u32_at(image, 72),
-        reader_max_age: u64_at(image, 80),
+        max_transaction_age: u64_at(image, 80),
     };
-    if header.reader_max_age == 0 {
-        return Err(corrupt("header has no reader age limit"));
+    if header.max_transaction_age == 0 {
+        return Err(corrupt("header has no transaction age limit"));
     }
     if header.page_count < 2 || header.root == 0 || header.root >= header.page_count {
         return Err(corrupt("header describes an impossible tree"));

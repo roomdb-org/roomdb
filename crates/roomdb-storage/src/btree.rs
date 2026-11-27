@@ -44,6 +44,10 @@ pub struct BTree<V: Vfs> {
     held: BTreeMap<TxnId, Vec<Vec<u8>>>,
     /// Snapshot transactions. They read without locks and cannot write.
     read_only: BTreeSet<TxnId>,
+    /// When each writer transaction began, in monotonic nanoseconds, for the age limit.
+    started: BTreeMap<TxnId, u64>,
+    /// Writer transactions the age limit has rolled back. Their owners learn so on their next call.
+    expired: BTreeSet<TxnId>,
     /// This process's attachment to the coordination file shared by all processes.
     coord: Coord<V>,
 }
@@ -89,11 +93,14 @@ enum Loc {
     Undo(u64),
 }
 
-/// The data file's name is `path`; its log and control file are `path-wal` and `path-ctl`.
-fn companion_names(path: &str) -> [String; 4] {
+/// The data file's name is `path`. Its two log files are `path-wal` and `path-wal-b`
+/// (the log is copied into whichever is inactive at each truncation), and its control and
+/// lock files are `path-ctl` and `path-lock`.
+fn companion_names(path: &str) -> [String; 5] {
     [
         path.to_owned(),
         format!("{path}-wal"),
+        format!("{path}-wal-b"),
         format!("{path}-ctl"),
         format!("{path}-lock"),
     ]
@@ -101,44 +108,52 @@ fn companion_names(path: &str) -> [String; 4] {
 
 /// How long a reader may hold a snapshot before the writer expires it, unless the
 /// database was created with another limit: ten minutes, in nanoseconds.
-pub const DEFAULT_MAX_READER_AGE_NANOS: u64 = 10 * 60 * 1_000_000_000;
+pub const DEFAULT_MAX_TRANSACTION_AGE_NANOS: u64 = 10 * 60 * 1_000_000_000;
 
 impl<V: Vfs> BTree<V> {
-    /// Creates a new database with the default reader age limit. Fails if any of its
+    /// Creates a new database with the default transaction age limit. Fails if any of its
     /// files already exists.
     pub fn create(vfs: &V, path: &str, page_size: u32, cache_pages: usize) -> Result<Self> {
-        Self::create_with_max_reader_age(
+        Self::create_with_max_transaction_age(
             vfs,
             path,
             page_size,
             cache_pages,
-            DEFAULT_MAX_READER_AGE_NANOS,
+            DEFAULT_MAX_TRANSACTION_AGE_NANOS,
         )
     }
 
-    /// Creates a new database. `max_reader_age_nanos` is how long a reader in another
+    /// Creates a new database. `max_transaction_age_nanos` is how long a reader in another
     /// process may keep a snapshot before the writer expires it. It is stored in the
     /// file, so every process agrees on it. Fails if any of the files already exists.
-    pub fn create_with_max_reader_age(
+    pub fn create_with_max_transaction_age(
         vfs: &V,
         path: &str,
         page_size: u32,
         cache_pages: usize,
-        max_reader_age_nanos: u64,
+        max_transaction_age_nanos: u64,
     ) -> Result<Self> {
         let size = check_page_size(page_size)?;
-        if max_reader_age_nanos == 0 {
-            return Err(Error::BadReaderAge);
+        if max_transaction_age_nanos == 0 {
+            return Err(Error::BadTransactionAge);
         }
-        let [data, wal, ctl, lock] = companion_names(path);
+        let [data, wal, wal_b, ctl, lock] = companion_names(path);
         let mut lease = vfs.create(&lock)?;
         lease.lock(LockMode::Exclusive).map_err(lock_error)?;
         let data = vfs.create(&data)?;
-        let wal = vfs.create(&wal)?;
+        let wal_a = vfs.create(&wal)?;
+        let wal_b = vfs.create(&wal_b)?;
         let ctl = vfs.create(&ctl)?;
-        let coord = Coord::attach(vfs, path, max_reader_age_nanos)?;
+        let coord = Coord::attach(vfs, path, max_transaction_age_nanos)?;
         vfs.sync_dir(parent_dir(path))?;
-        let eng = Engine::create(data, wal, ctl, size, cache_pages, max_reader_age_nanos)?;
+        let eng = Engine::create(
+            data,
+            [wal_a, wal_b],
+            ctl,
+            size,
+            cache_pages,
+            max_transaction_age_nanos,
+        )?;
         coord.set_stable(eng.log_end());
         Ok(Self {
             eng,
@@ -146,6 +161,8 @@ impl<V: Vfs> BTree<V> {
             locks: BTreeMap::new(),
             held: BTreeMap::new(),
             read_only: BTreeSet::new(),
+            started: BTreeMap::new(),
+            expired: BTreeSet::new(),
             coord,
         })
     }
@@ -153,21 +170,24 @@ impl<V: Vfs> BTree<V> {
     /// Opens a database. If the last run ended with transactions still open, they
     /// are rolled back and a checkpoint is written before this returns.
     pub fn open(vfs: &V, path: &str, cache_pages: usize) -> Result<Self> {
-        let [data, wal, ctl, lock] = companion_names(path);
+        let [data, wal, wal_b, ctl, lock] = companion_names(path);
         // Take the lease before touching the data: recovery must never run beside another writer.
         let mut lease = vfs.open(&lock)?;
         lease.lock(LockMode::Exclusive).map_err(lock_error)?;
         let data = vfs.open(&data)?;
-        let wal = vfs.open(&wal)?;
+        let wal_a = vfs.open(&wal)?;
+        let wal_b = vfs.open(&wal_b)?;
         let ctl = vfs.open(&ctl)?;
-        let eng = Engine::open(data, wal, ctl, cache_pages)?;
-        let coord = Coord::attach(vfs, path, eng.max_reader_age())?;
+        let eng = Engine::open(data, [wal_a, wal_b], ctl, cache_pages)?;
+        let coord = Coord::attach(vfs, path, eng.max_transaction_age())?;
         let mut tree = Self {
             eng,
             _lease: Some(lease),
             locks: BTreeMap::new(),
             held: BTreeMap::new(),
             read_only: BTreeSet::new(),
+            started: BTreeMap::new(),
+            expired: BTreeSet::new(),
             coord,
         };
         let mut losers = tree.eng.open_txns();
@@ -183,24 +203,27 @@ impl<V: Vfs> BTree<V> {
     /// recovered or written. Reads go through snapshots: [`BTree::begin_snapshot`]
     /// takes one at the latest committed point, and [`BTree::get`] reads it.
     pub fn open_read_only(vfs: &V, path: &str, cache_pages: usize) -> Result<Self> {
-        let [data, wal, ctl, _lock] = companion_names(path);
+        let [data, wal, wal_b, ctl, _lock] = companion_names(path);
         let data = vfs.open(&data)?;
-        let wal = vfs.open(&wal)?;
+        let wal_a = vfs.open(&wal)?;
+        let wal_b = vfs.open(&wal_b)?;
         let ctl = vfs.open(&ctl)?;
         let coord = Coord::attach_reader(vfs, path)?;
         Ok(Self {
-            eng: Engine::open_reader(data, wal, ctl, cache_pages)?,
+            eng: Engine::open_reader(data, [wal_a, wal_b], ctl, cache_pages)?,
             _lease: None,
             locks: BTreeMap::new(),
             held: BTreeMap::new(),
             read_only: BTreeSet::new(),
+            started: BTreeMap::new(),
+            expired: BTreeSet::new(),
             coord,
         })
     }
 
     /// How long a reader may hold a snapshot before it is expired, in nanoseconds.
-    pub fn max_reader_age_nanos(&self) -> u64 {
-        self.eng.max_reader_age()
+    pub fn max_transaction_age_nanos(&self) -> u64 {
+        self.eng.max_transaction_age()
     }
 
     /// Whether this handle was opened read-only.
@@ -220,7 +243,10 @@ impl<V: Vfs> BTree<V> {
     /// Starts a transaction and returns its id.
     pub fn begin(&mut self) -> Result<TxnId> {
         self.writable()?;
-        self.eng.begin()
+        self.expire_transactions()?;
+        let txn = self.eng.begin()?;
+        self.started.insert(txn, self.coord.now());
+        Ok(txn)
     }
 
     /// Number of commit-status entries held. Tests check that purge keeps the table small.
@@ -249,7 +275,9 @@ impl<V: Vfs> BTree<V> {
                 }
             };
         }
+        self.expire_transactions()?;
         let txn = self.eng.begin()?;
+        self.started.insert(txn, self.coord.now());
         self.read_only.insert(txn);
         self.publish_snapshots();
         Ok(txn)
@@ -261,6 +289,11 @@ impl<V: Vfs> BTree<V> {
         if self.is_read_only() {
             return self.end_reader_snapshot(txn);
         }
+        self.expire_transactions()?;
+        if self.expired.remove(&txn) {
+            return Err(Error::TransactionTooOld);
+        }
+        self.started.remove(&txn);
         self.eng.commit(txn)?;
         self.read_only.remove(&txn);
         self.release(txn);
@@ -272,6 +305,16 @@ impl<V: Vfs> BTree<V> {
         if self.is_read_only() {
             return self.end_reader_snapshot(txn);
         }
+        self.expire_transactions()?;
+        if self.expired.remove(&txn) {
+            return Ok(());
+        }
+        self.started.remove(&txn);
+        self.rollback_writer(txn)
+    }
+
+    /// Undoes and ends a writer transaction. Used by rollback and by the age limit.
+    fn rollback_writer(&mut self, txn: TxnId) -> Result<()> {
         let last = self.eng.last_of(txn)?;
         self.undo_chain(txn, last, 0)?;
         self.eng.abort(txn)?;
@@ -279,6 +322,39 @@ impl<V: Vfs> BTree<V> {
         self.read_only.remove(&txn);
         self.release(txn);
         self.end_operation()
+    }
+
+    /// Ends writer transactions older than the transaction age limit. Each is rolled
+    /// back, so it stops holding keys and its changes are undone. Its owner learns of it
+    /// on its next call.
+    fn expire_transactions(&mut self) -> Result<()> {
+        if self.started.is_empty() {
+            return Ok(());
+        }
+        let now = self.coord.now();
+        let limit = self.eng.max_transaction_age();
+        let stale: Vec<TxnId> = self
+            .started
+            .iter()
+            .filter(|(_, begun)| now.saturating_sub(**begun) > limit)
+            .map(|(&txn, _)| txn)
+            .collect();
+        for txn in stale {
+            self.started.remove(&txn);
+            self.rollback_writer(txn)?;
+            self.expired.insert(txn);
+        }
+        Ok(())
+    }
+
+    /// Fails with `TransactionTooOld` if the age limit ended `txn`.
+    fn check_alive(&mut self, txn: TxnId) -> Result<()> {
+        self.expire_transactions()?;
+        if self.expired.contains(&txn) {
+            Err(Error::TransactionTooOld)
+        } else {
+            Ok(())
+        }
     }
 
     /// Ends a snapshot taken on a read-only handle and lets the writer move on.
@@ -334,6 +410,12 @@ impl<V: Vfs> BTree<V> {
         self.eng.checkpoint()
     }
 
+    /// First LSN of the active log. Tests check that checkpoints truncate the log.
+    #[cfg(test)]
+    pub(crate) fn log_base(&self) -> u64 {
+        self.eng.log_base()
+    }
+
     /// Page size in bytes, as recorded at creation.
     pub fn page_size(&self) -> usize {
         self.eng.header().page_size
@@ -351,6 +433,7 @@ impl<V: Vfs> BTree<V> {
 
     /// Returns the value stored under `key`, if any. Locks the key for `txn`.
     pub fn get(&mut self, txn: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.check_alive(txn)?;
         if self.read_only.contains(&txn) {
             return self.read_snapshot(txn, key);
         }
@@ -411,6 +494,7 @@ impl<V: Vfs> BTree<V> {
     /// Inserts `key`, or replaces its value. Locks the key for `txn`.
     pub fn put(&mut self, txn: TxnId, key: &[u8], value: &[u8]) -> Result<()> {
         self.writable()?;
+        self.check_alive(txn)?;
         if self.read_only.contains(&txn) {
             return Err(Error::ReadOnlyTransaction);
         }
@@ -443,6 +527,7 @@ impl<V: Vfs> BTree<V> {
     /// through the undo area.
     pub fn delete(&mut self, txn: TxnId, key: &[u8]) -> Result<bool> {
         self.writable()?;
+        self.check_alive(txn)?;
         if self.read_only.contains(&txn) {
             return Err(Error::ReadOnlyTransaction);
         }
@@ -541,6 +626,7 @@ impl<V: Vfs> BTree<V> {
     /// undoes it cleanly.
     pub fn purge(&mut self) -> Result<PurgeStats> {
         self.writable()?;
+        self.expire_transactions()?;
         let readers: Vec<TxnId> = self.read_only.iter().copied().collect();
         let horizon = self.coord.purge_horizon()?;
         let mut stats = PurgeStats::default();

@@ -1,11 +1,13 @@
-# Reader age limit
+# Transaction age limit
 
 Status: implemented for readers, per database. The limit is stored in the file header
-(format version 2) and defaults to ten minutes. Writer transactions are not limited yet.
+(format version 2) and defaults to ten minutes. It applies to writer transactions too:
+the writer rolls back any transaction or in-process snapshot older than the limit, and
+its owner gets `TransactionTooOld` on the next call.
 
 Built as designed: `VfsFile::monotonic_nanos`, the 32-byte slots with a start time, the
 writer's compare-and-swap expiry sweep before each checkpoint and purge, the reader's
-pin check before and after each read, `SnapshotTooOld`, and `Options::max_reader_age`.
+pin check before and after each read, `SnapshotTooOld`, and `Options::max_transaction_age`.
 
 Not covered by tests: a writer expiring a reader between a read's first check and its
 last check. A single-threaded simulator cannot interleave that. The check is in place
@@ -33,8 +35,8 @@ without bound. The limit must end that wait without a reader cooperating.
    - It goes on the file handle rather than the `Vfs` because `Coord` already holds
      handles and does not keep the `Vfs`.
 2. **Limit, per database.** The limit is stored in the database file header as
-   `reader_max_age_nanos`. It is set at creation, through a new facade option
-   `Options::max_reader_age`, with a default of 10 minutes. Every process reads the
+   `max_transaction_age_nanos`. It is set at creation, through a new facade option
+   `Options::max_transaction_age`, with a default of 10 minutes. Every process reads the
    same value when it opens, and the writer enforces it. A header field needs a format
    change, so the format version is bumped. Changing the limit on an existing database
    is out of scope here; it would be a writer-only update to the header.

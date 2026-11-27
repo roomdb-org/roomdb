@@ -48,8 +48,13 @@ pub(crate) enum Record {
     Commit { txn: TxnId, prev: Lsn },
     /// The transaction has been rolled back completely.
     Abort { txn: TxnId, prev: Lsn },
-    /// Written by a checkpoint: the transactions still open, with their last records.
-    Checkpoint { active: Vec<(TxnId, Lsn)> },
+    /// Written by a checkpoint: the transactions still open, with their last records, and
+    /// the commit status of every transaction the database still refers to. Recovery and
+    /// readers that start after a truncation take commit status from here.
+    Checkpoint {
+        active: Vec<(TxnId, Lsn)>,
+        commits: Vec<(TxnId, Lsn)>,
+    },
     /// Start of a transaction. Its LSN is the transaction id, so ids are unique.
     Begin { txn: TxnId },
     /// Logical record of a key operation. Undo restores `old` for `key`, or removes
@@ -136,12 +141,17 @@ impl Record {
                 put_u64(&mut b, *txn);
                 put_u64(&mut b, *prev);
             }
-            Record::Checkpoint { active } => {
+            Record::Checkpoint { active, commits } => {
                 b.push(6);
                 put_u32(&mut b, active.len() as u32);
                 for (txn, last) in active {
                     put_u64(&mut b, *txn);
                     put_u64(&mut b, *last);
+                }
+                put_u32(&mut b, commits.len() as u32);
+                for (txn, lsn) in commits {
+                    put_u64(&mut b, *txn);
+                    put_u64(&mut b, *lsn);
                 }
             }
             Record::Begin { txn } => {
@@ -217,7 +227,12 @@ impl Record {
                 for _ in 0..n {
                     active.push((c.u64()?, c.u64()?));
                 }
-                Record::Checkpoint { active }
+                let m = c.u32()?;
+                let mut commits = Vec::new();
+                for _ in 0..m {
+                    commits.push((c.u64()?, c.u64()?));
+                }
+                Record::Checkpoint { active, commits }
             }
             7 => Record::Begin { txn: c.u64()? },
             8 => {
@@ -298,10 +313,15 @@ impl Cursor<'_> {
     }
 }
 
-/// The log file. Appends go to the end; `flush` makes them durable.
+/// The log. Appends go to the end of the active file; `flush` makes them durable.
+///
+/// There are two files. A truncation copies the live tail of the active file into the
+/// other, and the control file then names the copy as active. Log positions never change,
+/// so the copy keeps the same LSNs and records below the cut are simply not in it.
 #[derive(Debug)]
 pub(crate) struct Wal<F: VfsFile> {
-    file: F,
+    files: [F; 2],
+    active: usize,
     base: Lsn,
     /// LSN the next record will get.
     end: Lsn,
@@ -309,34 +329,47 @@ pub(crate) struct Wal<F: VfsFile> {
     durable: Lsn,
 }
 
+/// Writes a log header naming `base` as the first LSN, and makes it durable.
+fn write_header<F: VfsFile>(file: &mut F, base: Lsn) -> Result<()> {
+    let mut header = vec![0u8; HEADER_LEN as usize];
+    header[..8].copy_from_slice(MAGIC);
+    header[8..16].copy_from_slice(&base.to_le_bytes());
+    file.write_at(&header, 0)?;
+    file.sync()?;
+    Ok(())
+}
+
+/// Reads and checks a log header, and returns the base LSN it names.
+fn read_base<F: VfsFile>(file: &F) -> Result<Lsn> {
+    let mut header = [0u8; HEADER_LEN as usize];
+    file.read_at(&mut header, 0).map_err(|e| match e.kind() {
+        std::io::ErrorKind::UnexpectedEof => corrupt("log is too short to hold a header"),
+        _ => Error::Io(e),
+    })?;
+    if &header[..8] != MAGIC {
+        return Err(corrupt("bad magic: not a RoomDB log"));
+    }
+    Ok(le64(&header[8..16]))
+}
+
 impl<F: VfsFile> Wal<F> {
-    /// Writes a fresh, empty log header and makes it durable.
-    pub(crate) fn create(mut file: F) -> Result<Self> {
-        let mut header = vec![0u8; HEADER_LEN as usize];
-        header[..8].copy_from_slice(MAGIC);
-        header[8..16].copy_from_slice(&FIRST_LSN.to_le_bytes());
-        file.write_at(&header, 0)?;
-        file.sync()?;
+    /// Writes a fresh, empty log header into the first file and makes it durable.
+    pub(crate) fn create(mut files: [F; 2]) -> Result<Self> {
+        write_header(&mut files[0], FIRST_LSN)?;
         Ok(Self {
-            file,
+            files,
+            active: 0,
             base: FIRST_LSN,
             end: FIRST_LSN,
             durable: FIRST_LSN,
         })
     }
 
-    /// Opens an existing log and returns every intact record in order. Scanning
+    /// Opens the active log file and returns every intact record in order. Scanning
     /// stops at the first damaged frame, which is how a torn tail is recognized.
-    pub(crate) fn open(file: F) -> Result<(Self, Vec<(Lsn, Record)>)> {
-        let mut header = [0u8; HEADER_LEN as usize];
-        file.read_at(&mut header, 0).map_err(|e| match e.kind() {
-            std::io::ErrorKind::UnexpectedEof => corrupt("log is too short to hold a header"),
-            _ => Error::Io(e),
-        })?;
-        if &header[..8] != MAGIC {
-            return Err(corrupt("bad magic: not a RoomDB log"));
-        }
-        let base = le64(&header[8..16]);
+    pub(crate) fn open(files: [F; 2], active: usize) -> Result<(Self, Vec<(Lsn, Record)>)> {
+        let base = read_base(&files[active])?;
+        let file = &files[active];
         let size = file.size()?;
 
         let mut records = Vec::new();
@@ -363,7 +396,8 @@ impl<F: VfsFile> Wal<F> {
             lsn += 8 + len;
         }
         let wal = Self {
-            file,
+            files,
+            active,
             base,
             end: lsn,
             durable: lsn,
@@ -371,12 +405,47 @@ impl<F: VfsFile> Wal<F> {
         Ok((wal, records))
     }
 
+    /// Opens a log for reading. Nothing is scanned or cut off: the reader asks for the
+    /// records it needs with [`Wal::read_range`].
+    pub(crate) fn open_reader(files: [F; 2], active: usize) -> Result<Self> {
+        let base = read_base(&files[active])?;
+        Ok(Self {
+            files,
+            active,
+            base,
+            end: base,
+            durable: base,
+        })
+    }
+
+    /// Makes `active` the file to read, after the control file has named it.
+    pub(crate) fn switch_reader(&mut self, active: usize) -> Result<()> {
+        self.base = read_base(&self.files[active])?;
+        self.active = active;
+        self.end = self.base;
+        self.durable = self.base;
+        Ok(())
+    }
+
+    /// Index of the file records are read from and appended to.
+    pub(crate) fn active(&self) -> usize {
+        self.active
+    }
+
+    fn file(&self) -> &F {
+        &self.files[self.active]
+    }
+
+    fn file_mut(&mut self) -> &mut F {
+        &mut self.files[self.active]
+    }
+
     /// Cuts off any damaged tail, so new records never sit beside stale bytes.
     pub(crate) fn truncate_to_end(&mut self) -> Result<()> {
         let len = self.offset_of(self.end);
-        if self.file.size()? != len {
-            self.file.set_len(len)?;
-            self.file.sync()?;
+        if self.file().size()? != len {
+            self.file_mut().set_len(len)?;
+            self.file_mut().sync()?;
         }
         Ok(())
     }
@@ -404,7 +473,8 @@ impl<F: VfsFile> Wal<F> {
         frame.extend_from_slice(&crc32c::crc32c(&payload).to_le_bytes());
         frame.extend_from_slice(&payload);
         let lsn = self.end;
-        self.file.write_at(&frame, self.offset_of(lsn))?;
+        let offset = self.offset_of(lsn);
+        self.file_mut().write_at(&frame, offset)?;
         self.end += frame.len() as u64;
         Ok(lsn)
     }
@@ -414,37 +484,30 @@ impl<F: VfsFile> Wal<F> {
         if lsn < self.base || lsn >= self.end {
             return Err(corrupt(format!("LSN {lsn} is outside the log")));
         }
+        self.read_frame(lsn)
+    }
+
+    /// Reads the frame at `lsn` without checking it against the end of the log.
+    fn read_frame(&self, lsn: Lsn) -> Result<Record> {
+        if lsn < self.base {
+            return Err(corrupt(format!("LSN {lsn} is before the log")));
+        }
         let offset = self.offset_of(lsn);
         let mut head = [0u8; 8];
-        self.file.read_at(&mut head, offset)?;
+        self.file().read_at(&mut head, offset)?;
         let len = le32(&head[..4]) as usize;
         let crc = le32(&head[4..]);
         let mut payload = vec![0u8; len];
-        self.file.read_at(&mut payload, offset + 8)?;
+        self.file().read_at(&mut payload, offset + 8)?;
         if crc32c::crc32c(&payload) != crc {
             return Err(corrupt(format!("record at LSN {lsn} fails its checksum")));
         }
         Record::decode(&payload)
     }
 
-    /// Opens a log for reading. Nothing is scanned or cut off: the reader asks for the
-    /// records it needs with [`Wal::read_range`].
-    pub(crate) fn open_reader(file: F) -> Result<Self> {
-        let mut header = [0u8; HEADER_LEN as usize];
-        file.read_at(&mut header, 0).map_err(|e| match e.kind() {
-            std::io::ErrorKind::UnexpectedEof => corrupt("log is too short to hold a header"),
-            _ => Error::Io(e),
-        })?;
-        if &header[..8] != MAGIC {
-            return Err(corrupt("bad magic: not a RoomDB log"));
-        }
-        let base = le64(&header[8..16]);
-        Ok(Self {
-            file,
-            base,
-            end: base,
-            durable: base,
-        })
+    /// Reads the record at `lsn`, for a read-only log.
+    pub(crate) fn record_at(&self, lsn: Lsn) -> Result<Record> {
+        self.read_frame(lsn)
     }
 
     /// Reads the records whose LSNs lie in `from..until`, in order. `from` must be a
@@ -456,14 +519,14 @@ impl<F: VfsFile> Wal<F> {
         while lsn < until {
             let offset = self.offset_of(lsn);
             let mut head = [0u8; 8];
-            self.file.read_at(&mut head, offset)?;
+            self.file().read_at(&mut head, offset)?;
             let len = le32(&head[..4]) as u64;
             let crc = le32(&head[4..]);
             if len == 0 || lsn + 8 + len > until {
                 return Err(corrupt(format!("frame at LSN {lsn} runs past the log")));
             }
             let mut payload = vec![0u8; len as usize];
-            self.file.read_at(&mut payload, offset + 8)?;
+            self.file().read_at(&mut payload, offset + 8)?;
             if crc32c::crc32c(&payload) != crc {
                 return Err(corrupt(format!("record at LSN {lsn} fails its checksum")));
             }
@@ -473,9 +536,48 @@ impl<F: VfsFile> Wal<F> {
         Ok(records)
     }
 
+    /// Copies every record from `from` to the end into the inactive file, which then
+    /// starts at `from`, and makes the copy durable. Returns the copy's index. The active
+    /// file is only read, so a crash before the control file names the copy loses nothing.
+    pub(crate) fn copy_tail_to_inactive(&mut self, from: Lsn) -> Result<usize> {
+        let target = 1 - self.active;
+        let source_start = self.offset_of(from);
+        let source_end = self.offset_of(self.end);
+        write_header(&mut self.files[target], from)?;
+        let (first, second) = self.files.split_at_mut(1);
+        let (src, dst) = if self.active == 0 {
+            (&first[0], &mut second[0])
+        } else {
+            (&second[0], &mut first[0])
+        };
+        const CHUNK: usize = 1 << 20;
+        let mut buf = vec![0u8; CHUNK];
+        let mut pos = source_start;
+        let mut dest = HEADER_LEN;
+        while pos < source_end {
+            let n = CHUNK.min((source_end - pos) as usize);
+            src.read_at(&mut buf[..n], pos)?;
+            dst.write_at(&buf[..n], dest)?;
+            pos += n as u64;
+            dest += n as u64;
+        }
+        // The copy ends where the source does. Anything the file held beyond that is stale
+        // and must not parse as records.
+        dst.set_len(dest)?;
+        dst.sync()?;
+        Ok(target)
+    }
+
+    /// Makes a copy made by [`Wal::copy_tail_to_inactive`] the active file. Call only
+    /// after the control file names it.
+    pub(crate) fn activate(&mut self, active: usize, base: Lsn) {
+        self.active = active;
+        self.base = base;
+    }
+
     /// Makes every appended record durable.
     pub(crate) fn flush(&mut self) -> Result<()> {
-        self.file.sync()?;
+        self.file_mut().sync()?;
         self.durable = self.end;
         Ok(())
     }

@@ -54,14 +54,19 @@ pub enum Error {
     #[error("database is locked by another writer")]
     Locked,
 
-    /// The snapshot was held longer than the database's reader age limit, so the writer
+    /// The snapshot was held longer than the database's transaction age limit, so the writer
     /// expired it. Its reads have ended; begin a new snapshot to read again.
-    #[error("snapshot is older than the reader age limit and has ended")]
+    #[error("snapshot is older than the transaction age limit and has ended")]
     SnapshotTooOld,
 
-    /// The reader age limit must be at least one nanosecond.
-    #[error("reader age limit must be at least one nanosecond")]
-    BadReaderAge,
+    /// The transaction age limit must be at least one nanosecond.
+    #[error("transaction age limit must be at least one nanosecond")]
+    BadTransactionAge,
+
+    /// The transaction was older than the database's age limit, so it was rolled back.
+    /// Begin a new one to continue.
+    #[error("transaction is older than the age limit and has been rolled back")]
+    TransactionTooOld,
 
     /// Every process slot of this database is in use, so no more processes can open it.
     #[error("too many processes have this database open")]

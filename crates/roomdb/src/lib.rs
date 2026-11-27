@@ -22,7 +22,7 @@
 //!
 //! let db = Database::open(&vfs, &path, Options::default()).unwrap();
 //! assert_eq!(db.get(b"greeting").unwrap(), Some(b"hello".to_vec()));
-//! # for suffix in ["", "-wal", "-ctl", "-lock"] {
+//! # for suffix in ["", "-wal", "-wal-b", "-ctl", "-lock", "-shm"] {
 //! #     vfs.remove(&format!("{path}{suffix}")).unwrap();
 //! # }
 //! ```
@@ -48,7 +48,7 @@ pub struct Options {
     /// How long a snapshot read by another process may stay open before the writer
     /// expires it, so it cannot block checkpoints for longer than this. Used only when
     /// creating: the value is stored in the file. Default ten minutes.
-    pub max_reader_age: Duration,
+    pub max_transaction_age: Duration,
 }
 
 impl Default for Options {
@@ -56,7 +56,7 @@ impl Default for Options {
         Self {
             page_size: 8192,
             cache_pages: 1024,
-            max_reader_age: Duration::from_secs(10 * 60),
+            max_transaction_age: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -92,8 +92,8 @@ fn lock<V: Vfs>(tree: &Mutex<BTree<V>>) -> MutexGuard<'_, BTree<V>> {
 impl<V: Vfs> Database<V> {
     /// Creates a new database. Fails if any of its files already exist.
     pub fn create(vfs: &V, path: &str, options: Options) -> Result<Self> {
-        let max_age = u64::try_from(options.max_reader_age.as_nanos()).unwrap_or(u64::MAX);
-        let tree = BTree::create_with_max_reader_age(
+        let max_age = u64::try_from(options.max_transaction_age.as_nanos()).unwrap_or(u64::MAX);
+        let tree = BTree::create_with_max_transaction_age(
             vfs,
             path,
             options.page_size,
@@ -101,6 +101,17 @@ impl<V: Vfs> Database<V> {
             max_age,
         )?;
         Ok(Self {
+            tree: Arc::new(Mutex::new(tree)),
+        })
+    }
+
+    /// Opens a database read-only, beside a writer that may be running in another process.
+    /// Nothing is recovered or written, and no write lease is taken. The page size and
+    /// cache come from the file and `options.cache_pages`. Fails if the database does not
+    /// exist, or if its writer has not yet initialized the coordination file.
+    pub fn open_read_only(vfs: &V, path: &str, options: Options) -> Result<ReadOnly<V>> {
+        let tree = BTree::open_read_only(vfs, path, options.cache_pages)?;
+        Ok(ReadOnly {
             tree: Arc::new(Mutex::new(tree)),
         })
     }
@@ -176,6 +187,40 @@ impl<V: Vfs> Database<V> {
     /// Largest value accepted, in bytes.
     pub fn max_value_len(&self) -> usize {
         lock(&self.tree).max_value_len()
+    }
+}
+
+/// A database opened read-only, beside a writer that may be running in another process.
+///
+/// It reads through snapshots only, so it has no write methods. It takes no write lease,
+/// runs no recovery and writes nothing. A snapshot it takes is held against the writer's
+/// checkpoints; the writer expires it after the database's age limit, and then reads on
+/// it fail with [`Error::SnapshotTooOld`]. Only one snapshot may be open at a time.
+pub struct ReadOnly<V: Vfs> {
+    tree: Arc<Mutex<BTree<V>>>,
+}
+
+impl<V: Vfs> std::fmt::Debug for ReadOnly<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadOnly").finish_non_exhaustive()
+    }
+}
+
+impl<V: Vfs> ReadOnly<V> {
+    /// Starts a snapshot of the latest committed data. Fails with
+    /// [`Error::TransactionActive`] if another snapshot of this handle is still open.
+    pub fn snapshot(&self) -> Result<Snapshot<V>> {
+        let id = lock(&self.tree).begin_snapshot()?;
+        Ok(Snapshot {
+            tree: Arc::clone(&self.tree),
+            id,
+            finished: false,
+        })
+    }
+
+    /// Returns the latest committed value for `key`, read in its own snapshot.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.snapshot()?.get(key)
     }
 }
 
@@ -284,15 +329,50 @@ mod tests {
     }
 
     #[test]
+    fn read_only_handle_sees_committed_data_and_nothing_later() {
+        let vfs = SimVfs::new();
+        let db = Database::create(&vfs, "db", small()).unwrap();
+        db.put(b"a", b"1").unwrap();
+        db.checkpoint().unwrap();
+
+        let ro = Database::open_read_only(&vfs, "db", small()).unwrap();
+        assert_eq!(ro.get(b"a").unwrap(), Some(b"1".to_vec()));
+
+        let snapshot = ro.snapshot().unwrap();
+        db.put(b"b", b"2").unwrap();
+        assert_eq!(snapshot.get(b"b").unwrap(), None);
+        snapshot.end().unwrap();
+
+        assert_eq!(ro.get(b"b").unwrap(), Some(b"2".to_vec()));
+    }
+
+    #[test]
+    fn read_only_handle_allows_one_snapshot_at_a_time() {
+        let vfs = SimVfs::new();
+        let _db = Database::create(&vfs, "db", small()).unwrap();
+        let ro = Database::open_read_only(&vfs, "db", small()).unwrap();
+        let first = ro.snapshot().unwrap();
+        assert!(matches!(ro.snapshot(), Err(Error::TransactionActive)));
+        drop(first);
+        assert!(ro.snapshot().is_ok());
+    }
+
+    #[test]
+    fn read_only_open_needs_an_existing_database() {
+        let vfs = SimVfs::new();
+        assert!(Database::open_read_only(&vfs, "missing", small()).is_err());
+    }
+
+    #[test]
     fn zero_reader_age_limit_is_refused() {
         let vfs = SimVfs::new();
         let options = Options {
-            max_reader_age: Duration::ZERO,
+            max_transaction_age: Duration::ZERO,
             ..small()
         };
         assert!(matches!(
             Database::create(&vfs, "db", options),
-            Err(Error::BadReaderAge)
+            Err(Error::BadTransactionAge)
         ));
     }
 

@@ -212,7 +212,7 @@ impl<V: Vfs> Coord<V> {
     }
 
     /// Current monotonic time, from the same clock every process uses.
-    fn now(&self) -> u64 {
+    pub(crate) fn now(&self) -> u64 {
         self.slots[self.slot].monotonic_nanos()
     }
 

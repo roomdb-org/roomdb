@@ -488,7 +488,7 @@ mod os_backend {
         let vfs = OsVfs;
         // Two attachments in one process are two open files, so they are two processes
         // as far as flock and the shared mapping are concerned.
-        let age = crate::btree::DEFAULT_MAX_READER_AGE_NANOS;
+        let age = crate::btree::DEFAULT_MAX_TRANSACTION_AGE_NANOS;
         let mut writer = Coord::attach(&vfs, p, age).unwrap();
         let reader = Coord::attach(&vfs, p, age).unwrap();
         writer.set_stable(100);
@@ -1483,7 +1483,7 @@ mod reader {
     #[test]
     fn expired_snapshot_ends_and_the_checkpoint_it_blocked_proceeds() {
         let vfs = SimVfs::new();
-        let mut w = BTree::create_with_max_reader_age(&vfs, "db", PAGE, CACHE, AGE).unwrap();
+        let mut w = BTree::create_with_max_transaction_age(&vfs, "db", PAGE, CACHE, AGE).unwrap();
         let t = w.begin().unwrap();
         for i in 0..200 {
             w.put(t, &key(i), &value(i, 1)).unwrap();
@@ -1514,7 +1514,7 @@ mod reader {
     #[test]
     fn snapshot_within_the_limit_still_blocks_the_checkpoint() {
         let vfs = SimVfs::new();
-        let mut w = BTree::create_with_max_reader_age(&vfs, "db", PAGE, CACHE, AGE).unwrap();
+        let mut w = BTree::create_with_max_transaction_age(&vfs, "db", PAGE, CACHE, AGE).unwrap();
         let t = w.begin().unwrap();
         w.put(t, b"k", &value(1, 1)).unwrap();
         w.commit(t).unwrap();
@@ -1535,17 +1535,171 @@ mod reader {
     fn reader_age_limit_is_stored_in_the_database() {
         let vfs = SimVfs::new();
         {
-            let w = BTree::create_with_max_reader_age(&vfs, "db", PAGE, CACHE, 12_345).unwrap();
-            assert_eq!(w.max_reader_age_nanos(), 12_345);
+            let w =
+                BTree::create_with_max_transaction_age(&vfs, "db", PAGE, CACHE, 12_345).unwrap();
+            assert_eq!(w.max_transaction_age_nanos(), 12_345);
         }
         let w = BTree::open(&vfs, "db", CACHE).unwrap();
-        assert_eq!(w.max_reader_age_nanos(), 12_345);
+        assert_eq!(w.max_transaction_age_nanos(), 12_345);
     }
 
     #[test]
     fn default_create_uses_ten_minutes() {
         let vfs = SimVfs::new();
         let w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
-        assert_eq!(w.max_reader_age_nanos(), 10 * 60 * 1_000_000_000);
+        assert_eq!(w.max_transaction_age_nanos(), 10 * 60 * 1_000_000_000);
+    }
+}
+
+/// The transaction age limit, for writers: their transactions and snapshots.
+mod transaction_age {
+    use crate::btree::BTree;
+    use roomdb_common::Error;
+    use roomdb_sim::SimVfs;
+
+    const PAGE: u32 = 4096;
+    const CACHE: usize = 16;
+    const AGE: u64 = 1_000_000_000;
+
+    #[test]
+    fn expired_transaction_is_rolled_back_and_frees_its_keys() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create_with_max_transaction_age(&vfs, "db", PAGE, CACHE, AGE).unwrap();
+        let t1 = w.begin().unwrap();
+        w.put(t1, b"a", b"lost").unwrap();
+
+        vfs.advance_clock(AGE + 1);
+        // Starting another transaction sweeps the stale one.
+        let t2 = w.begin().unwrap();
+        assert!(matches!(
+            w.put(t1, b"b", b"x"),
+            Err(Error::TransactionTooOld)
+        ));
+        assert!(matches!(w.commit(t1), Err(Error::TransactionTooOld)));
+
+        // Its change to `a` was undone and its lock released, so t2 can take the key.
+        w.put(t2, b"a", b"kept").unwrap();
+        w.commit(t2).unwrap();
+
+        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s, b"a").unwrap(), Some(b"kept".to_vec()));
+        assert_eq!(r.get(s, b"b").unwrap(), None);
+        r.commit(s).unwrap();
+        w.check().unwrap();
+    }
+
+    #[test]
+    fn transaction_exactly_at_the_limit_still_commits() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create_with_max_transaction_age(&vfs, "db", PAGE, CACHE, AGE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"k", b"v").unwrap();
+        vfs.advance_clock(AGE);
+        w.commit(t).unwrap();
+    }
+
+    #[test]
+    fn rolling_back_an_expired_transaction_is_harmless() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create_with_max_transaction_age(&vfs, "db", PAGE, CACHE, AGE).unwrap();
+        let t = w.begin().unwrap();
+        vfs.advance_clock(AGE + 1);
+        let _next = w.begin().unwrap();
+        w.rollback(t).unwrap();
+    }
+
+    #[test]
+    fn expired_in_process_snapshot_stops_reading() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create_with_max_transaction_age(&vfs, "db", PAGE, CACHE, AGE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"k", b"v").unwrap();
+        w.commit(t).unwrap();
+
+        let s = w.begin_snapshot().unwrap();
+        vfs.advance_clock(AGE + 1);
+        let _next = w.begin().unwrap();
+        assert!(matches!(w.get(s, b"k"), Err(Error::TransactionTooOld)));
+    }
+}
+
+/// Truncating the log at checkpoints: what is cut, and what must still work after it.
+mod log_truncation {
+    use crate::btree::BTree;
+    use roomdb_sim::{CrashMode, SimVfs};
+
+    const PAGE: u32 = 4096;
+    const CACHE: usize = 16;
+
+    #[test]
+    fn checkpoint_truncates_the_log_and_recovery_still_works() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        let base_before = w.log_base();
+        for round in 0..20u32 {
+            let t = w.begin().unwrap();
+            for i in 0..50u32 {
+                w.put(t, &(round * 50 + i).to_be_bytes(), &[round as u8; 32])
+                    .unwrap();
+            }
+            w.commit(t).unwrap();
+            w.checkpoint().unwrap();
+        }
+        assert!(
+            w.log_base() > base_before,
+            "checkpoints did not truncate the log"
+        );
+        let expected = w.entries().unwrap();
+        drop(w);
+        vfs.crash(CrashMode::DropUnsynced);
+        let mut w = BTree::open(&vfs, "db", CACHE).unwrap();
+        w.check().unwrap();
+        assert_eq!(w.entries().unwrap(), expected);
+    }
+
+    #[test]
+    fn transaction_open_across_a_truncation_is_rolled_back_after_a_crash() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"loser", b"gone").unwrap();
+        // The checkpoint truncates the log, but must keep the open transaction's records.
+        w.checkpoint().unwrap();
+        for i in 0..200u32 {
+            let c = w.begin().unwrap();
+            w.put(c, &i.to_be_bytes(), b"kept").unwrap();
+            w.commit(c).unwrap();
+        }
+        w.checkpoint().unwrap();
+        drop(w);
+        vfs.crash(CrashMode::DropUnsynced);
+        let mut w = BTree::open(&vfs, "db", CACHE).unwrap();
+        w.check().unwrap();
+        assert_eq!(w.entries().unwrap().len(), 200);
+    }
+
+    #[test]
+    fn reader_follows_the_log_across_a_truncation() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"before", b"1").unwrap();
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+
+        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"after", b"2").unwrap();
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+        // The commit of `before` is now below the log's base, so the reader must take its
+        // status from the checkpoint.
+        assert!(w.log_base() > 1);
+
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s, b"before").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(r.get(s, b"after").unwrap(), Some(b"2".to_vec()));
+        r.commit(s).unwrap();
     }
 }
