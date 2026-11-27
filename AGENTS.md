@@ -129,6 +129,10 @@ Mechanisms the code relies on:
 
 ## Status
 
+**M3 is closed** (2026-11-27). The gate is the isolation checker. The known limits are listed
+under Not built and Tested only in part below, and in the design doc, which records them as
+carried out of M3.
+
 **Built** (storage unless noted): pager with checksums; WAL with ARIES-style recovery; control
 file; clustered B+tree with keys up to page/8, values up to 16 MiB, values above page/4 kept in overflow chains, streamed chunk by chunk by `get_chunks`; exclusive key locks for writes with no-wait conflicts; serializable snapshot isolation for
 in-process transactions, with snapshot and read committed levels chosen per transaction by
