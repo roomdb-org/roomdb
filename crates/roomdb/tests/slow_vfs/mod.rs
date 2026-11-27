@@ -8,11 +8,13 @@ use std::time::Duration;
 use roomdb_common::{LockMode, SharedRegion, Vfs, VfsFile};
 
 /// Wraps a `Vfs` or a file. Each `read_at` on the file at `slow_path` sleeps for `pause` first.
-/// Other files pass through unpaused.
+/// Other files pass through unpaused, unless the wrapper was made with [`Slow::all`], which
+/// pauses every file.
 pub(crate) struct Slow<T> {
     inner: T,
     pause: Duration,
     slow_path: String,
+    all: bool,
 }
 
 impl<T> Slow<T> {
@@ -22,12 +24,24 @@ impl<T> Slow<T> {
             inner,
             pause,
             slow_path: slow_path.to_owned(),
+            all: false,
+        }
+    }
+
+    /// Wraps `inner` so that reads of every file pause for `pause`, the data file and the
+    /// control file and both logs alike.
+    pub(crate) fn all(inner: T, pause: Duration) -> Self {
+        Self {
+            inner,
+            pause,
+            slow_path: String::new(),
+            all: true,
         }
     }
 
     /// The pause for a file opened as `path`.
     fn pause_for(&self, path: &str) -> Duration {
-        if path == self.slow_path {
+        if self.all || path == self.slow_path {
             self.pause
         } else {
             Duration::ZERO
@@ -66,6 +80,7 @@ impl<F> Slow<F> {
             inner,
             pause,
             slow_path: String::new(),
+            all: false,
         }
     }
 }

@@ -330,6 +330,21 @@ fn read_base<F: VfsFile>(file: &F) -> Result<Lsn> {
     Ok(le64(&header[8..16]))
 }
 
+/// Reads and checks the frame at `offset` in a log file. `lsn` is the record's position, for
+/// messages.
+fn read_frame_at<F: VfsFile>(file: &F, offset: u64, lsn: Lsn) -> Result<Record> {
+    let mut head = [0u8; 8];
+    file.read_at(&mut head, offset)?;
+    let len = le32(&head[..4]) as usize;
+    let crc = le32(&head[4..]);
+    let mut payload = vec![0u8; len];
+    file.read_at(&mut payload, offset + 8)?;
+    if crc32c::crc32c(&payload) != crc {
+        return Err(corrupt(format!("record at LSN {lsn} fails its checksum")));
+    }
+    Record::decode(&payload)
+}
+
 impl<F: VfsFile> Wal<F> {
     /// Writes a fresh, empty log header into the first file and makes it durable.
     pub(crate) fn create(mut files: [F; 2]) -> Result<Self> {
@@ -475,22 +490,17 @@ impl<F: VfsFile> Wal<F> {
         if lsn < self.base {
             return Err(corrupt(format!("LSN {lsn} is before the log")));
         }
-        let offset = self.offset_of(lsn);
-        let mut head = [0u8; 8];
-        self.file().read_at(&mut head, offset)?;
-        let len = le32(&head[..4]) as usize;
-        let crc = le32(&head[4..]);
-        let mut payload = vec![0u8; len];
-        self.file().read_at(&mut payload, offset + 8)?;
-        if crc32c::crc32c(&payload) != crc {
-            return Err(corrupt(format!("record at LSN {lsn} fails its checksum")));
-        }
-        Record::decode(&payload)
+        read_frame_at(self.file(), self.offset_of(lsn), lsn)
     }
 
-    /// Reads the record at `lsn`, for a read-only log.
-    pub(crate) fn record_at(&self, lsn: Lsn) -> Result<Record> {
-        self.read_frame(lsn)
+    /// Reads the record at `lsn` from log file `index`, which need not be the active file. A
+    /// reader uses it to read a checkpoint before it switches to that file.
+    pub(crate) fn record_in(&self, index: usize, lsn: Lsn) -> Result<Record> {
+        let base = self.base_of(index)?;
+        if lsn < base {
+            return Err(corrupt(format!("LSN {lsn} is before the log")));
+        }
+        read_frame_at(&self.files[index], HEADER_LEN + (lsn - base), lsn)
     }
 
     /// Reads the records whose LSNs lie in `from..until`, in order. `from` must be a

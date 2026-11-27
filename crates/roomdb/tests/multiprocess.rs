@@ -675,6 +675,21 @@ const REWRITE_DEADLINE: Duration = Duration::from_secs(30);
 /// surface as any other error.
 #[test]
 fn reads_across_checkpoints_that_rewrite_pages_are_whole_or_too_old_in_another_process() {
+    run_rewrite_scenario(false);
+}
+
+/// The rewrite scenario with every file paused, not only the data file. The reader's pause
+/// then also covers the control file and both logs, so the writer's log copies can land
+/// between the reader's steps while it starts a snapshot. A snapshot must not fail with an I/O
+/// error in that case: the log moved, and the reader should start over on the new log.
+#[test]
+fn snapshots_start_while_every_file_is_paused_and_checkpoints_move_the_log() {
+    run_rewrite_scenario(true);
+}
+
+/// Runs the rewrite scenario. The reader pauses every file when `all_files_paused` is set, and
+/// only the data file otherwise. See the two tests above.
+fn run_rewrite_scenario(all_files_paused: bool) {
     let dir = TempDir::new().expect("temporary directory");
     let path = db_file(&dir);
     let db = Database::create(
@@ -700,8 +715,13 @@ fn reads_across_checkpoints_that_rewrite_pages_are_whole_or_too_old_in_another_p
         REWRITE_COMMITS,
     );
     writer.await_ready();
+    let reader_vfs = if all_files_paused {
+        Slow::all(OsVfs, REWRITE_READ_PAUSE)
+    } else {
+        Slow::new(OsVfs, REWRITE_READ_PAUSE, &path)
+    };
     let reader = Database::open_read_only(
-        &Slow::new(OsVfs, REWRITE_READ_PAUSE, &path),
+        &reader_vfs,
         &path,
         Options {
             cache_pages: 2,
@@ -728,6 +748,11 @@ fn reads_across_checkpoints_that_rewrite_pages_are_whole_or_too_old_in_another_p
                 if clock.now_nanos() - started > deadline {
                     break true;
                 }
+                continue;
+            }
+            // The pin expired while the header was reloaded: the same outcome as an expired read.
+            Err(Error::SnapshotTooOld) => {
+                expired_snapshots += 1;
                 continue;
             }
             Err(e) => panic!("taking a snapshot failed unexpectedly: {e:?}"),
