@@ -1245,7 +1245,7 @@ fn order_by_items(order_by: &Option<sp::OrderBy>) -> Result<Vec<ast::OrderByItem
     }
 }
 
-fn limit_count_clause(clause: &Option<sp::LimitClause>) -> Result<Option<u64>> {
+fn limit_count_clause(clause: &Option<sp::LimitClause>) -> Result<Option<ast::Expr>> {
     let Some(clause) = clause else {
         return Ok(None);
     };
@@ -1258,27 +1258,11 @@ fn limit_count_clause(clause: &Option<sp::LimitClause>) -> Result<Option<u64>> {
             reject(offset.is_some(), "OFFSET")?;
             reject(!limit_by.is_empty(), "LIMIT ... BY")?;
             match limit {
-                Some(count) => limit_count(count).map(Some),
+                Some(count) => lower_expr(count, false).map(Some),
                 None => unsupported("LIMIT without a count"),
             }
         }
         sp::LimitClause::OffsetCommaLimit { .. } => unsupported("LIMIT offset, count"),
-    }
-}
-
-fn limit_count(count: &sp::Expr) -> Result<u64> {
-    match count {
-        sp::Expr::Value(sp::ValueWithSpan {
-            value: sp::Value::Number(text, _),
-            ..
-        }) => text.parse::<u64>().map_err(|_| {
-            Error::InvalidLiteral(format!(
-                "LIMIT must be a non-negative integer, got `{text}`"
-            ))
-        }),
-        other => unsupported(format!(
-            "LIMIT that is not a non-negative integer literal: `{other}`"
-        )),
     }
 }
 

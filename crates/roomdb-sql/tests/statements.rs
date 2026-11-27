@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{bin, col, one, qcol, select, text};
+use common::{bin, col, int, one, qcol, select, text};
 use roomdb_sql::ast::{
     Assignment, BinaryOp, ColumnDef, CreateIndex, CreateTable, DataType, Delete, DropIndex,
     DropTable, Expr, FromClause, Insert, IsolationLevel, Join, JoinKind, Literal, OrderByItem,
@@ -221,7 +221,7 @@ fn select_with_where_group_order_and_limit() {
             descending: true,
         }]
     );
-    assert_eq!(select.limit, Some(5));
+    assert_eq!(select.limit, Some(int(5)));
 }
 
 #[test]

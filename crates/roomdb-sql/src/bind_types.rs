@@ -1,7 +1,8 @@
 //! Type rules for the supported subset.
 //!
 //! NULL has the type [`DataType::Null`]. It fits any context that asks for a type. INTEGER and
-//! REAL are the only numeric types. INTEGER widens to REAL, and arithmetic takes only INTEGER.
+//! REAL are the only numeric types. INTEGER widens to REAL. Arithmetic takes INTEGER or REAL, and
+//! its result is REAL when either operand is REAL.
 
 use crate::ast::DataType;
 use crate::bound_expr::BoundExpr;
@@ -55,10 +56,24 @@ pub(crate) fn require_boolean(expr: &BoundExpr, context: &str) -> Result<()> {
     }
 }
 
-/// Requires INTEGER or NULL.
-pub(crate) fn require_integer(expr: &BoundExpr, context: &str) -> Result<()> {
+/// Requires INTEGER, REAL or NULL.
+pub(crate) fn require_numeric(expr: &BoundExpr, context: &str) -> Result<()> {
     match expr.data_type {
-        DataType::Integer | DataType::Null => Ok(()),
-        found => Err(mismatch(context, DataType::Integer, found)),
+        DataType::Integer | DataType::Real | DataType::Null => Ok(()),
+        found => Err(Error::TypeMismatch {
+            context: context.to_owned(),
+            expected: "INTEGER or REAL".to_owned(),
+            found: type_name(found).to_owned(),
+        }),
+    }
+}
+
+/// The type of arithmetic on two operands that have passed [`require_numeric`]. NULL on both
+/// sides gives NULL, REAL when either side is REAL, and INTEGER otherwise.
+pub(crate) fn arithmetic_type(left: DataType, right: DataType) -> DataType {
+    match (left, right) {
+        (DataType::Null, DataType::Null) => DataType::Null,
+        (DataType::Real, _) | (_, DataType::Real) => DataType::Real,
+        _ => DataType::Integer,
     }
 }

@@ -12,6 +12,8 @@ pub use crate::bound_expr_kind::BoundExprKind;
 pub use crate::bound_from::BoundFrom;
 pub use crate::bound_insert::BoundInsert;
 pub use crate::bound_join::BoundJoin;
+pub use crate::bound_limit::BoundLimit;
+pub use crate::bound_order_by_item::BoundOrderByItem;
 pub use crate::bound_relation::BoundRelation;
 pub use crate::bound_select::BoundSelect;
 pub use crate::bound_select_item::BoundSelectItem;

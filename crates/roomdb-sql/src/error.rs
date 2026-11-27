@@ -83,6 +83,13 @@ pub enum Error {
         /// The type found, by SQL name.
         found: String,
     },
+    /// The binder: a `LIMIT` count is not a usable row count, such as a negative value, a column
+    /// reference, or an arithmetic error while it is folded.
+    #[error("invalid LIMIT: {message}")]
+    InvalidLimit {
+        /// What is wrong with the count.
+        message: String,
+    },
     /// The binder: an `INSERT` row has a different number of values from the column list.
     #[error("{context}: expected {expected} values per row, found {found}")]
     ArityMismatch {

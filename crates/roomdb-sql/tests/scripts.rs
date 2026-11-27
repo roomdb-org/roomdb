@@ -198,7 +198,7 @@ fn script_report_query_lowers_every_clause() {
             },
         ]
     );
-    assert_eq!(select.limit, Some(20));
+    assert_eq!(select.limit, Some(int(20)));
 }
 
 #[test]

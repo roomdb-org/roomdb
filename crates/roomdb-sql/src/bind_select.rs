@@ -2,6 +2,8 @@
 
 use crate::ast::{FromClause, Select, SelectItem, TableRef};
 use crate::bind_expr::{bind_expr, bind_filter};
+use crate::bind_limit::bind_limit;
+use crate::bind_order_by::bind_order_by;
 use crate::bind_support::{lookup_table, unsupported};
 use crate::bind_types::require_boolean;
 use crate::bound_expr::BoundExpr;
@@ -19,12 +21,6 @@ pub(crate) fn bind_select(select: &Select, catalog: &dyn Catalog) -> Result<Boun
     if !select.group_by.is_empty() {
         return Err(unsupported("GROUP BY"));
     }
-    if !select.order_by.is_empty() {
-        return Err(unsupported("ORDER BY"));
-    }
-    if select.limit.is_some() {
-        return Err(unsupported("LIMIT"));
-    }
     let mut scope = Scope::default();
     let from = select
         .from
@@ -33,10 +29,14 @@ pub(crate) fn bind_select(select: &Select, catalog: &dyn Catalog) -> Result<Boun
         .transpose()?;
     let projection = bind_projection(&select.projection, &scope)?;
     let filter = bind_filter(&scope, select.filter.as_ref())?;
+    let order_by = bind_order_by(&scope, &projection, &select.order_by)?;
+    let limit = bind_limit(&scope, select.limit.as_ref())?;
     Ok(BoundSelect {
         from,
         projection,
         filter,
+        order_by,
+        limit,
     })
 }
 

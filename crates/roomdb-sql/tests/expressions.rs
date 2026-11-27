@@ -356,7 +356,29 @@ fn order_by_may_name_an_aggregate() {
 
 #[test]
 fn limit_keeps_its_count() {
-    assert_eq!(select("SELECT a FROM t LIMIT 10").limit, Some(10));
-    assert_eq!(select("SELECT a FROM t LIMIT 0").limit, Some(0));
+    assert_eq!(select("SELECT a FROM t LIMIT 10").limit, Some(int(10)));
+    assert_eq!(select("SELECT a FROM t LIMIT 0").limit, Some(int(0)));
     assert_eq!(select("SELECT a FROM t").limit, None);
+}
+
+#[test]
+fn limit_is_kept_as_an_expression_for_the_binder_to_check() {
+    // The parser keeps any expression. Negative, real, column and arithmetic counts all parse,
+    // and the binder decides which of them are usable.
+    assert_eq!(
+        select("SELECT a FROM t LIMIT -1").limit,
+        Some(Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: Box::new(int(1)),
+        })
+    );
+    assert_eq!(
+        select("SELECT a FROM t LIMIT 1.5").limit,
+        Some(Expr::Literal(Literal::Real(1.5)))
+    );
+    assert_eq!(select("SELECT a FROM t LIMIT a").limit, Some(col("a")));
+    assert_eq!(
+        select("SELECT a FROM t LIMIT 1 + 1").limit,
+        Some(bin(BinaryOp::Add, int(1), int(1)))
+    );
 }
