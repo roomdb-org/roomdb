@@ -4,11 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+roomdb-common = { workspace = true }
+roomdb-storage = { workspace = true }
 sqlparser = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+roomdb-sim = { workspace = true }
 
 [lints]
 workspace = true

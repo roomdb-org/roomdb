@@ -1,0 +1,343 @@
+use super::*;
+use crate::ast::DataType;
+use crate::catalog_key::table_key;
+use crate::column::Column;
+use roomdb_sim::SimVfs;
+
+const PATH: &str = "db";
+
+fn new_tree(vfs: &SimVfs) -> BTree<SimVfs> {
+    BTree::create(vfs, PATH, 4096, 8).unwrap()
+}
+
+fn users() -> Table {
+    Table {
+        name: "users".to_owned(),
+        columns: vec![
+            Column {
+                name: "id".to_owned(),
+                data_type: DataType::Integer,
+                nullable: false,
+                primary_key: true,
+            },
+            Column {
+                name: "name".to_owned(),
+                data_type: DataType::Text,
+                nullable: true,
+                primary_key: false,
+            },
+        ],
+    }
+}
+
+fn name_index(name: &str) -> Index {
+    Index {
+        name: name.to_owned(),
+        table: "users".to_owned(),
+        columns: vec!["name".to_owned()],
+        unique: false,
+    }
+}
+
+fn is_sql(error: &CatalogError, expected: &Error) -> bool {
+    match error {
+        CatalogError::Sql(actual) => actual == expected,
+        _ => false,
+    }
+}
+
+fn is_corrupt(error: &CatalogError) -> bool {
+    matches!(
+        error,
+        CatalogError::Storage(roomdb_common::Error::Corrupt(_))
+    )
+}
+
+/// Creates `users` with an index `by_name` and commits.
+fn create_users_with_index(tree: &mut BTree<SimVfs>) {
+    let txn = tree.begin().unwrap();
+    assert!(create_table(tree, txn, &users(), false).unwrap());
+    assert!(create_index(tree, txn, &name_index("by_name"), false).unwrap());
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn create_writes_the_row_and_a_second_create_is_refused() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    assert!(create_table(&mut tree, txn, &users(), false).unwrap());
+    let error = create_table(&mut tree, txn, &users(), false).unwrap_err();
+    assert!(is_sql(
+        &error,
+        &Error::TableExists {
+            name: "users".to_owned()
+        }
+    ));
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn if_not_exists_is_a_no_op_that_keeps_the_original_definition() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    create_table(&mut tree, txn, &users(), false).unwrap();
+    let other = Table {
+        name: "users".to_owned(),
+        columns: Vec::new(),
+    };
+    assert!(!create_table(&mut tree, txn, &other, true).unwrap());
+    let (stored, _) = load_table(&mut tree, txn, "users").unwrap().unwrap();
+    assert_eq!(stored, users());
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn drop_of_a_missing_table_is_refused_and_if_exists_is_a_no_op() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    let error = drop_table(&mut tree, txn, "nope", false).unwrap_err();
+    assert!(is_sql(
+        &error,
+        &Error::UnknownTable {
+            name: "nope".to_owned()
+        }
+    ));
+    assert!(!drop_table(&mut tree, txn, "nope", true).unwrap());
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn drop_removes_the_table_and_its_indexes_and_a_recreated_table_does_not_inherit_them() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    create_users_with_index(&mut tree);
+
+    let txn = tree.begin().unwrap();
+    assert!(drop_table(&mut tree, txn, "users", false).unwrap());
+    assert!(load_table(&mut tree, txn, "users").unwrap().is_none());
+    assert!(load_index(&mut tree, txn, "by_name").unwrap().is_none());
+    tree.commit(txn).unwrap();
+
+    let txn = tree.begin().unwrap();
+    create_table(&mut tree, txn, &users(), false).unwrap();
+    assert!(load_index(&mut tree, txn, "by_name").unwrap().is_none());
+    let (_, index_names) = load_table(&mut tree, txn, "users").unwrap().unwrap();
+    assert!(index_names.is_empty());
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn create_index_needs_its_table_and_its_columns() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+
+    let error = create_index(&mut tree, txn, &name_index("by_name"), false).unwrap_err();
+    assert!(is_sql(
+        &error,
+        &Error::UnknownTable {
+            name: "users".to_owned()
+        }
+    ));
+
+    create_table(&mut tree, txn, &users(), false).unwrap();
+    let bad_column = Index {
+        columns: vec!["missing".to_owned()],
+        ..name_index("bad")
+    };
+    let error = create_index(&mut tree, txn, &bad_column, false).unwrap_err();
+    assert!(is_sql(
+        &error,
+        &Error::UnknownColumn {
+            table: Some("users".to_owned()),
+            name: "missing".to_owned()
+        }
+    ));
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn duplicate_index_is_refused_and_if_not_exists_is_a_no_op() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    create_users_with_index(&mut tree);
+
+    let txn = tree.begin().unwrap();
+    let error = create_index(&mut tree, txn, &name_index("by_name"), false).unwrap_err();
+    assert!(is_sql(
+        &error,
+        &Error::IndexExists {
+            name: "by_name".to_owned()
+        }
+    ));
+    assert!(!create_index(&mut tree, txn, &name_index("by_name"), true).unwrap());
+    let (_, index_names) = load_table(&mut tree, txn, "users").unwrap().unwrap();
+    assert_eq!(
+        index_names,
+        vec!["by_name".to_owned()],
+        "no second entry is listed"
+    );
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn drop_index_updates_the_table_and_missing_drops_are_handled() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    create_users_with_index(&mut tree);
+
+    let txn = tree.begin().unwrap();
+    assert!(drop_index(&mut tree, txn, "by_name", false).unwrap());
+    assert!(load_index(&mut tree, txn, "by_name").unwrap().is_none());
+    let (_, index_names) = load_table(&mut tree, txn, "users").unwrap().unwrap();
+    assert!(index_names.is_empty());
+
+    let error = drop_index(&mut tree, txn, "by_name", false).unwrap_err();
+    assert!(is_sql(
+        &error,
+        &Error::UnknownIndex {
+            name: "by_name".to_owned()
+        }
+    ));
+    assert!(!drop_index(&mut tree, txn, "by_name", true).unwrap());
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn rollback_of_a_create_leaves_no_table() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    create_table(&mut tree, txn, &users(), false).unwrap();
+    tree.rollback(txn).unwrap();
+
+    let txn = tree.begin().unwrap();
+    assert!(load_table(&mut tree, txn, "users").unwrap().is_none());
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn rollback_of_a_drop_restores_the_table_and_its_index() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    create_users_with_index(&mut tree);
+
+    let txn = tree.begin().unwrap();
+    drop_table(&mut tree, txn, "users", false).unwrap();
+    tree.rollback(txn).unwrap();
+
+    let txn = tree.begin().unwrap();
+    let (table, index_names) = load_table(&mut tree, txn, "users").unwrap().unwrap();
+    assert_eq!(table, users());
+    assert_eq!(index_names, vec!["by_name".to_owned()]);
+    assert_eq!(
+        load_index(&mut tree, txn, "by_name").unwrap().unwrap(),
+        name_index("by_name")
+    );
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn rollback_of_an_index_drop_restores_the_index_entry() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    create_users_with_index(&mut tree);
+
+    let txn = tree.begin().unwrap();
+    drop_index(&mut tree, txn, "by_name", false).unwrap();
+    tree.rollback(txn).unwrap();
+
+    let txn = tree.begin().unwrap();
+    let (_, index_names) = load_table(&mut tree, txn, "users").unwrap().unwrap();
+    assert_eq!(index_names, vec!["by_name".to_owned()]);
+    assert!(load_index(&mut tree, txn, "by_name").unwrap().is_some());
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn a_concurrent_create_of_the_same_table_conflicts_instead_of_waiting() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let first = tree.begin().unwrap();
+    let second = tree.begin().unwrap();
+    create_table(&mut tree, first, &users(), false).unwrap();
+
+    // The first transaction's write is not visible to the second, but its key is locked.
+    assert!(load_table(&mut tree, second, "users").unwrap().is_none());
+    let error = create_table(&mut tree, second, &users(), false).unwrap_err();
+    assert!(error.is_conflict(), "got {error:?}");
+
+    tree.rollback(second).unwrap();
+    tree.commit(first).unwrap();
+}
+
+#[test]
+fn a_create_index_and_a_drop_table_on_the_same_table_conflict() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    create_users_with_index(&mut tree);
+
+    let index_txn = tree.begin().unwrap();
+    create_index(&mut tree, index_txn, &name_index("by_id"), false).unwrap();
+
+    let drop_txn = tree.begin().unwrap();
+    let error = drop_table(&mut tree, drop_txn, "users", false).unwrap_err();
+    assert!(error.is_conflict(), "got {error:?}");
+
+    tree.rollback(drop_txn).unwrap();
+    tree.commit(index_txn).unwrap();
+}
+
+#[test]
+fn a_name_longer_than_a_key_can_hold_is_a_storage_error() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    let long = Table {
+        name: "x".repeat(4096),
+        columns: Vec::new(),
+    };
+    let error = create_table(&mut tree, txn, &long, false).unwrap_err();
+    assert!(matches!(
+        error,
+        CatalogError::Storage(roomdb_common::Error::KeyTooLarge { .. })
+    ));
+    tree.rollback(txn).unwrap();
+}
+
+#[test]
+fn a_damaged_table_row_is_reported_not_treated_as_missing() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    tree.put(txn, &table_key("users"), &[0xab, 0xcd]).unwrap();
+    tree.commit(txn).unwrap();
+
+    let txn = tree.begin().unwrap();
+    assert!(is_corrupt(
+        &load_table(&mut tree, txn, "users").unwrap_err()
+    ));
+    let error = create_table(&mut tree, txn, &users(), false).unwrap_err();
+    assert!(
+        is_corrupt(&error),
+        "a create must not overwrite a damaged row"
+    );
+    tree.rollback(txn).unwrap();
+}
+
+#[test]
+fn drop_table_reports_an_index_row_it_cannot_find() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    create_users_with_index(&mut tree);
+
+    let txn = tree.begin().unwrap();
+    let index_key = crate::catalog_key::index_key("by_name");
+    assert!(tree.delete(txn, &index_key).unwrap());
+    let error = drop_table(&mut tree, txn, "users", false).unwrap_err();
+    assert!(is_corrupt(&error), "got {error:?}");
+    tree.rollback(txn).unwrap();
+}

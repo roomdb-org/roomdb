@@ -144,7 +144,10 @@ written at checkpoints; free pages at the end of the data file are returned at a
 runs with no transaction open in the process (the trim is logged, then the file is cut; see
 `reclaim_tail` in `engine.rs`), and purge frees the whole undo chain when nothing in it is reachable; a reader and transaction age limit stored in the header (format version
 3); an undo size counter with a 1 GiB alert (`Database::undo_over_alert`, pull-based) and automatic purge at 512 MiB, and undo bytes on read-only handles (`ReadOnly::undo_bytes`, read from the snapshot being read, with no alert); log truncation by copy-forward; the commit table carried in checkpoint records; the facade
-(`Database`, `Transaction`, `Snapshot`, `ReadOnly`).
+(`Database`, `Transaction`, `Snapshot`, `ReadOnly`); the transactional catalog in `roomdb-sql`
+(`StoredCatalog`, `create_table`, `drop_table`, `create_index`, `drop_index`): table and index rows
+under the reserved byte `0xff`, changed in the caller's transaction, read by point reads through
+that transaction's visibility.
 
 **Not built:**
 
@@ -156,9 +159,11 @@ runs with no transaction open in the process (the trim is logged, then the file 
 - Freeing free pages in the middle of the data file. Only the run of free pages at the end of
   the file is returned, and a live page above a free page blocks the rest.
 - A reader's snapshot has no cross-process write-skew protection beyond the safe-snapshot gate.
-- SQL planning and execution (M4 phase 3), and the transactional catalog and range iteration
-  (M4 phase 2). The parser (`roomdb-sql`) and the binder and catalog model are built.
-  A bound statement is valid only for the catalog it was bound against.
+- SQL planning and execution (M4 phase 3), and range iteration (M4 phase 2). The parser
+  (`roomdb-sql`) and the binder are built. A bound statement is valid only for the catalog it was
+  bound against. Catalog listing (all tables) needs the range cursor and is not built.
+- Raw keys written to the tree are not checked against the catalog's reserved byte `0xff`. Only
+  keys that go through `roomdb_sql::check_user_key` are. No user-data write path exists yet.
 - The v2 wire protocol and the C API.
 - Streaming is built on `BTree`, `Transaction`, `Snapshot`, `Database` and `ReadOnly` through
   `get_chunks`. The closure must not call back into the same database, which would deadlock on
