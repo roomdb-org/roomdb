@@ -1,4 +1,4 @@
-//! UPDATE: selects the matching rows and evaluates the new rows, then writes them.
+//! UPDATE: selects the matching rows, evaluates and checks the new rows, then writes them.
 
 use roomdb_common::Vfs;
 use roomdb_storage::{BTree, TxnId};
@@ -8,7 +8,7 @@ use crate::eval::eval;
 use crate::exec_error::ExecResult;
 use crate::exec_scan::{matching_rows, primary_key_of};
 use crate::row_error::RowError;
-use crate::row_ops::update_row;
+use crate::row_ops::{delete_row, insert_row};
 use crate::row_schema::RowSchema;
 use crate::value::Value;
 
@@ -19,9 +19,15 @@ use crate::value::Value;
 /// new row is checked for type and NOT NULL, and every expression is evaluated, before the first
 /// write. A run-time error or a type or NOT NULL error therefore leaves nothing written.
 ///
-/// Rows are then written one at a time. A new primary key or unique value that another row holds
-/// at that moment fails the statement, and the rows written before it stay written, so the caller
-/// must roll back after an error.
+/// The writes then run in two passes. First every matched row is deleted, with its index entries.
+/// Then every new row is inserted, and the primary key and UNIQUE checks run against the rows that
+/// remain. Once the last new row is in, the checks have seen the final state of the statement, so a
+/// key that a matched row gives up is free for a new row, and a duplicate that survives the
+/// statement is refused. Deleting first is what makes a shift in either direction work. With rows 1
+/// and 2, `SET id = id + 1` ends with rows 2 and 3, and `SET id = id - 1` ends with rows 0 and 1.
+/// Inserting first would refuse both.
+///
+/// A refused statement is rolled back by the executor (see [`crate::execute`]).
 pub(crate) fn update<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,
@@ -40,14 +46,17 @@ pub(crate) fn update<V: Vfs>(
         changes.push((primary_key_of(table, old), schema.checked_row(&new_row)?));
     }
 
-    for (key, row) in &changes {
-        if !update_row(tree, txn, &table.name, key, row)? {
+    for (key, _) in &changes {
+        if !delete_row(tree, txn, &table.name, key)? {
             return Err(RowError::corrupt(format!(
-                "a row of `{}` read by UPDATE is missing when written",
+                "a row of `{}` read by UPDATE is missing when removed",
                 table.name
             ))
             .into());
         }
+    }
+    for (_, row) in &changes {
+        insert_row(tree, txn, &table.name, row)?;
     }
     Ok(changes.len() as u64)
 }

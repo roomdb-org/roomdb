@@ -54,8 +54,8 @@ pub(crate) fn drop_table<V: Vfs>(
 }
 
 /// Creates an index and fills it with the rows that exist. A UNIQUE index that the existing rows
-/// already violate fails, and the catalog row written before the fill stays until the caller rolls
-/// back.
+/// already violate fails. The catalog row and the entries written before the failure are rolled
+/// back with the statement (see [`crate::execute`]).
 pub(crate) fn create_index<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,

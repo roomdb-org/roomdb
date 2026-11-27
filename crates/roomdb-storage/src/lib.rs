@@ -49,6 +49,7 @@ mod snap_tests;
 mod span;
 mod split;
 mod state;
+mod statement_mark;
 mod system_clock;
 mod tuple_header;
 #[cfg(test)]
@@ -57,6 +58,7 @@ mod wslot_tests;
 pub use btree::{BTree, Isolation, PurgeStats};
 pub use pager::{MAX_PAGE_SIZE, MIN_PAGE_SIZE, PageId};
 pub use range_cursor::RangeCursor;
+pub use statement_mark::StatementMark;
 pub use wal::TxnId;
 
 #[cfg(test)]

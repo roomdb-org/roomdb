@@ -41,6 +41,7 @@ use crate::range_cursor::{RangeCursor, below_lower};
 use crate::removal::Removal;
 use crate::split::Split;
 use crate::ssi::{Doom, Ssi};
+use crate::statement_mark::StatementMark;
 use crate::tuple::{self, TupleHeader};
 use crate::wal::{Lsn, Record, TxnId};
 
@@ -1308,6 +1309,60 @@ impl<V: Vfs> BTree<V> {
         Ok(true)
     }
 
+    /// Marks the point that a statement of `txn` starts at. Writes nothing and takes no lock.
+    /// Pass the mark to [`BTree::rollback_to`] to undo the writes made after it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadOnlyDatabase`] on a read-only handle, [`Error::ReadOnlyTransaction`] for a
+    /// read-only transaction, [`Error::TransactionTooOld`] when the age limit ended `txn`, and
+    /// [`Error::NoTransaction`] when `txn` is not open.
+    pub fn mark(&mut self, txn: TxnId) -> Result<StatementMark> {
+        self.writable()?;
+        self.check_alive(txn)?;
+        if self.read_only.contains(&txn) {
+            return Err(Error::ReadOnlyTransaction);
+        }
+        let lsn = self.eng.last_of(txn)?;
+        Ok(StatementMark::new(txn, lsn))
+    }
+
+    /// Undoes the writes that `txn` made after `mark` was taken, and keeps the writes made before
+    /// it. Each key's stored entry goes back to the bytes it had at the mark, so the entries that
+    /// [`BTree::entries`] returns are the same, and [`BTree::check`] still holds. The page layout is
+    /// not restored: a split that an undone write caused stays. The transaction stays open and can
+    /// go on writing.
+    ///
+    /// Rolling back to a mark also undoes the writes after it that are still in effect. A mark
+    /// inside a span that an earlier rollback already undid restores nothing in that span.
+    ///
+    /// What is not undone: the key locks that the undone writes took stay held until `txn` ends, so
+    /// another transaction still gets `Conflict` on those keys. Reads recorded for serializability
+    /// stay recorded, and a doom stays in force, so a doomed transaction still cannot read, write or
+    /// commit. These keep the check conservative: they can refuse more than a standard serializable
+    /// check would, and never less.
+    ///
+    /// The mark must come from `txn`. A mark of another transaction, or of a transaction that is no
+    /// longer open, is refused with [`Error::NoTransaction`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadOnlyDatabase`] on a read-only handle, [`Error::ReadOnlyTransaction`] for a
+    /// read-only transaction, [`Error::TransactionTooOld`] when the age limit ended `txn` (its
+    /// writes were already undone then), and [`Error::NoTransaction`] as above.
+    pub fn rollback_to(&mut self, txn: TxnId, mark: StatementMark) -> Result<()> {
+        self.writable()?;
+        if mark.txn() != txn {
+            return Err(Error::NoTransaction);
+        }
+        self.check_alive(txn)?;
+        if self.read_only.contains(&txn) {
+            return Err(Error::ReadOnlyTransaction);
+        }
+        self.eng.last_of(txn)?;
+        self.undo_to(txn, mark.lsn())
+    }
+
     /// Every live entry, in key order. Intended for tests and tools; reads the whole
     /// tree without taking locks, so call it with no conflicting transaction open.
     pub fn entries(&mut self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -1617,9 +1672,14 @@ impl<V: Vfs> BTree<V> {
     /// Walks a transaction's records from `from` back to `stop` (exclusive), undoing
     /// each one. Operations already completed are skipped in one step, because their
     /// `Op` record points past their physical changes.
+    ///
+    /// The walk stops at the first position at or below `stop`, not only at `stop`. A compensation
+    /// record can jump past `stop` (its `undo_next` is an earlier record), so an exact-match stop
+    /// would carry on and undo records before `stop`. Positions only decrease along the walk, so
+    /// this stops at `stop` whenever `stop` is on the chain, and it never goes below it.
     fn undo_chain(&mut self, txn: TxnId, from: Lsn, stop: Lsn) -> Result<()> {
         let mut next = from;
-        while next != stop && next != 0 {
+        while next > stop {
             match self.eng.read_record(next)? {
                 Record::Begin { .. } => break,
                 Record::Update {

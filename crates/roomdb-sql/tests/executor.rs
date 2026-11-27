@@ -1,7 +1,8 @@
 //! The statement executor through the public API. Each case is a script: its statements run in one
 //! transaction, in order, and each statement's result is compared with the expected one. Statements
-//! after an error still run, so a case can show what an error left written. The transaction is
-//! committed when every statement succeeded and rolled back otherwise, as the contract requires.
+//! after an error still run, and the executor has already rolled a failed statement back, so the
+//! rows after the error show what the failed statement left, which is nothing. The harness commits
+//! the transaction when every statement succeeded and rolls it back otherwise, to end the case.
 
 use roomdb_sim::SimVfs;
 use roomdb_sql::{ExecError, Output, Value, execute, parse};
@@ -274,7 +275,7 @@ fn cases() -> Vec<(&'static str, String, Vec<Want>)> {
             ],
         ),
         (
-            "multi_row_insert_with_a_later_duplicate_keeps_earlier_rows_until_rollback",
+            "multi_row_insert_with_a_later_duplicate_writes_nothing",
             format!(
                 "{}; INSERT INTO t VALUES (5, 5, 'e'); INSERT INTO t VALUES (6, 6, 'f'), (5, 7, 'g'); SELECT id FROM t",
                 t()
@@ -283,7 +284,7 @@ fn cases() -> Vec<(&'static str, String, Vec<Want>)> {
                 Want::Ddl,
                 Want::Affected(1),
                 Want::Error("already exists"),
-                Want::Rows(&["id"], vec![vec![int(5)], vec![int(6)]]),
+                Want::Rows(&["id"], vec![vec![int(5)]]),
             ],
         ),
         (
@@ -721,7 +722,7 @@ fn projection_and_update_cases() {
             ],
         ),
         (
-            "update_shifting_primary_keys_up_is_refused",
+            "update_shifting_primary_keys_up_succeeds",
             format!(
                 "{}; INSERT INTO s VALUES (1, 0, 0), (2, 0, 0); UPDATE s SET id = id + 1; SELECT id FROM s",
                 S
@@ -729,8 +730,8 @@ fn projection_and_update_cases() {
             vec![
                 Want::Ddl,
                 Want::Affected(2),
-                Want::Error("already exists"),
-                Want::Rows(&["id"], vec![vec![int(1)], vec![int(2)]]),
+                Want::Affected(2),
+                Want::Rows(&["id"], vec![vec![int(2)], vec![int(3)]]),
             ],
         ),
         (
@@ -747,14 +748,14 @@ fn projection_and_update_cases() {
             ],
         ),
         (
-            "update_shifting_a_unique_value_up_is_refused",
+            "update_shifting_a_unique_value_up_succeeds",
             "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER); CREATE UNIQUE INDEX uk ON u (k); INSERT INTO u VALUES (1, 1), (2, 2); UPDATE u SET k = k + 1; SELECT k FROM u".to_owned(),
             vec![
                 Want::Ddl,
                 Want::Ddl,
                 Want::Affected(2),
-                Want::Error("unique index"),
-                Want::Rows(&["k"], vec![vec![int(1)], vec![int(2)]]),
+                Want::Affected(2),
+                Want::Rows(&["k"], vec![vec![int(2)], vec![int(3)]]),
             ],
         ),
         (

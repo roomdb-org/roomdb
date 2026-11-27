@@ -9,7 +9,7 @@ use roomdb_sim::{CrashMode, SimVfs, SplitMix64};
 
 use crate::btree::MAX_VALUE_LEN;
 use crate::slot_model_tests::SlotModel;
-use crate::{BTree, TxnId};
+use crate::{BTree, Isolation, TxnId};
 
 pub(crate) const PATH: &str = "db";
 pub(crate) const PAGE: u32 = 4096;
@@ -5450,4 +5450,290 @@ mod range_scan {
             }
         }
     }
+}
+
+// Statement marks: `BTree::mark` and `BTree::rollback_to`.
+
+/// A tree with keys `0..10` committed, each with the value `base`.
+fn tree_with_base_keys(vfs: &SimVfs) -> BTree<SimVfs> {
+    let mut tree = BTree::create(vfs, PATH, PAGE, 8).unwrap();
+    let setup = tree.begin().unwrap();
+    for i in 0..10u32 {
+        tree.put(setup, &i.to_be_bytes(), b"base").unwrap();
+    }
+    tree.commit(setup).unwrap();
+    tree
+}
+
+/// The keys `0..10` with `base`, plus `extra`, in key order.
+fn base_plus(extra: &[(&[u8], &[u8])]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut expected: Vec<(Vec<u8>, Vec<u8>)> = (0..10u32)
+        .map(|i| (i.to_be_bytes().to_vec(), b"base".to_vec()))
+        .collect();
+    for (k, v) in extra {
+        expected.push((k.to_vec(), v.to_vec()));
+    }
+    expected.sort();
+    expected
+}
+
+#[test]
+pub(crate) fn rollback_to_undoes_the_writes_after_the_mark_and_keeps_those_before_it() {
+    let vfs = SimVfs::new();
+    let mut tree = tree_with_base_keys(&vfs);
+    let txn = tree.begin().unwrap();
+    tree.put(txn, b"before-new", b"kept").unwrap();
+    tree.put(txn, &1u32.to_be_bytes(), b"before").unwrap();
+    let mark = tree.mark(txn).unwrap();
+
+    tree.put(txn, b"after-new", b"gone").unwrap();
+    tree.put(txn, &1u32.to_be_bytes(), b"after").unwrap();
+    tree.put(txn, &3u32.to_be_bytes(), b"after").unwrap();
+    assert!(tree.delete(txn, &2u32.to_be_bytes()).unwrap());
+    assert!(tree.delete(txn, b"before-new").unwrap());
+    tree.rollback_to(txn, mark).unwrap();
+
+    let mut expected = base_plus(&[(b"before-new", b"kept")]);
+    for entry in expected.iter_mut() {
+        if entry.0 == 1u32.to_be_bytes() {
+            entry.1 = b"before".to_vec();
+        }
+    }
+    assert_eq!(tree.entries().unwrap(), expected);
+    assert_eq!(
+        tree.get(txn, &2u32.to_be_bytes()).unwrap(),
+        Some(b"base".to_vec())
+    );
+    tree.check().unwrap();
+    tree.commit(txn).unwrap();
+    assert_eq!(tree.entries().unwrap(), expected);
+    tree.check().unwrap();
+}
+
+#[test]
+pub(crate) fn rollback_to_undoes_row_and_index_style_writes_together() {
+    // A row move in SQL terms: the old index key goes, the new one comes, and the row changes.
+    // Undo must restore the row and the index entry as one unit.
+    let vfs = SimVfs::new();
+    let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+    let setup = tree.begin().unwrap();
+    tree.put(setup, b"r/1", b"a").unwrap();
+    tree.put(setup, b"i/a/1", b"").unwrap();
+    tree.commit(setup).unwrap();
+    let before = tree.entries().unwrap();
+
+    let txn = tree.begin().unwrap();
+    let mark = tree.mark(txn).unwrap();
+    assert!(tree.delete(txn, b"i/a/1").unwrap());
+    tree.put(txn, b"i/b/1", b"").unwrap();
+    tree.put(txn, b"r/1", b"b").unwrap();
+    tree.rollback_to(txn, mark).unwrap();
+    assert_eq!(tree.entries().unwrap(), before);
+    assert_eq!(tree.get(txn, b"r/1").unwrap(), Some(b"a".to_vec()));
+    assert_eq!(tree.get(txn, b"i/b/1").unwrap(), None);
+    tree.commit(txn).unwrap();
+    assert_eq!(tree.entries().unwrap(), before);
+}
+
+#[test]
+pub(crate) fn rollback_to_restores_the_entries_after_splits_and_empty_leaves() {
+    let vfs = SimVfs::new();
+    let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+    let setup = tree.begin().unwrap();
+    for i in 0..300u32 {
+        tree.put(setup, &i.to_be_bytes(), &[7u8; 40]).unwrap();
+    }
+    tree.commit(setup).unwrap();
+    let before = tree.entries().unwrap();
+
+    let txn = tree.begin().unwrap();
+    let mark = tree.mark(txn).unwrap();
+    for i in 300..2000u32 {
+        tree.put(txn, &i.to_be_bytes(), &[9u8; 200]).unwrap();
+    }
+    for i in 0..300u32 {
+        assert!(tree.delete(txn, &i.to_be_bytes()).unwrap());
+    }
+    tree.rollback_to(txn, mark).unwrap();
+    tree.check().unwrap();
+    assert_eq!(tree.entries().unwrap(), before);
+    tree.commit(txn).unwrap();
+    tree.check().unwrap();
+    assert_eq!(tree.entries().unwrap(), before);
+}
+
+#[test]
+pub(crate) fn rollback_to_undoes_an_overflow_write_and_check_still_passes() {
+    let vfs = SimVfs::new();
+    let mut tree = tree_with_base_keys(&vfs);
+    let txn = tree.begin().unwrap();
+    let mark = tree.mark(txn).unwrap();
+    tree.put(txn, &4u32.to_be_bytes(), &[5u8; 20_000]).unwrap();
+    tree.put(txn, &5u32.to_be_bytes(), &[6u8; 20_000]).unwrap();
+    tree.rollback_to(txn, mark).unwrap();
+    tree.check().unwrap();
+    assert_eq!(
+        tree.get(txn, &4u32.to_be_bytes()).unwrap(),
+        Some(b"base".to_vec())
+    );
+    tree.commit(txn).unwrap();
+    tree.check().unwrap();
+    assert_eq!(tree.entries().unwrap(), base_plus(&[]));
+}
+
+#[test]
+pub(crate) fn writes_after_a_rollback_to_are_undone_by_a_later_rollback_to() {
+    // Rolling back to an older mark passes through the compensation records of an earlier rollback,
+    // and a later mark must still be a valid stop.
+    let vfs = SimVfs::new();
+    let mut tree = tree_with_base_keys(&vfs);
+    let txn = tree.begin().unwrap();
+    tree.put(txn, b"a", b"1").unwrap();
+    let first = tree.mark(txn).unwrap();
+    tree.put(txn, b"b", b"2").unwrap();
+    tree.rollback_to(txn, first).unwrap();
+
+    tree.put(txn, b"c", b"3").unwrap();
+    let second = tree.mark(txn).unwrap();
+    tree.put(txn, b"d", b"4").unwrap();
+    assert!(tree.delete(txn, b"a").unwrap());
+    tree.rollback_to(txn, second).unwrap();
+    assert_eq!(tree.get(txn, b"a").unwrap(), Some(b"1".to_vec()));
+    assert_eq!(tree.get(txn, b"c").unwrap(), Some(b"3".to_vec()));
+    assert_eq!(tree.get(txn, b"d").unwrap(), None);
+
+    tree.put(txn, b"e", b"5").unwrap();
+    tree.rollback_to(txn, first).unwrap();
+    tree.check().unwrap();
+    tree.commit(txn).unwrap();
+    assert_eq!(tree.entries().unwrap(), base_plus(&[(b"a", b"1")]));
+}
+
+#[test]
+pub(crate) fn a_mark_must_belong_to_an_open_transaction() {
+    let vfs = SimVfs::new();
+    let mut tree = tree_with_base_keys(&vfs);
+    let first = tree.begin().unwrap();
+    let second = tree.begin().unwrap();
+    let mark = tree.mark(first).unwrap();
+    // Another transaction's mark is refused, and nothing is undone.
+    assert!(matches!(
+        tree.rollback_to(second, mark),
+        Err(Error::NoTransaction)
+    ));
+    tree.rollback(second).unwrap();
+    tree.commit(first).unwrap();
+    // A finished transaction takes no mark and accepts no rollback, and an unknown id is refused.
+    assert!(matches!(
+        tree.rollback_to(first, mark),
+        Err(Error::NoTransaction)
+    ));
+    assert!(matches!(tree.mark(first), Err(Error::NoTransaction)));
+    assert!(matches!(tree.mark(DEAD), Err(Error::NoTransaction)));
+}
+
+#[test]
+pub(crate) fn rollback_to_after_commit_in_the_same_transaction_is_refused() {
+    // The commit ends the transaction, so the mark cannot be used. The tree must not undo anything.
+    let vfs = SimVfs::new();
+    let mut tree = tree_with_base_keys(&vfs);
+    let txn = tree.begin().unwrap();
+    let mark = tree.mark(txn).unwrap();
+    tree.put(txn, b"x", b"committed").unwrap();
+    tree.commit(txn).unwrap();
+    assert!(matches!(
+        tree.rollback_to(txn, mark),
+        Err(Error::NoTransaction)
+    ));
+    assert_eq!(tree.entries().unwrap(), base_plus(&[(b"x", b"committed")]));
+}
+
+#[test]
+pub(crate) fn locks_taken_by_undone_writes_stay_held_until_the_transaction_ends() {
+    let vfs = SimVfs::new();
+    let mut tree = tree_with_base_keys(&vfs);
+    let txn = tree.begin().unwrap();
+    let mark = tree.mark(txn).unwrap();
+    tree.put(txn, b"held", b"x").unwrap();
+    tree.rollback_to(txn, mark).unwrap();
+
+    // The key has no value, but another open transaction still cannot write it.
+    let other = tree.begin().unwrap();
+    assert!(matches!(
+        tree.put(other, b"held", b"y"),
+        Err(Error::Conflict(_))
+    ));
+    tree.rollback(other).unwrap();
+
+    tree.commit(txn).unwrap();
+    let later = tree.begin().unwrap();
+    tree.put(later, b"held", b"y").unwrap();
+    tree.commit(later).unwrap();
+}
+
+#[test]
+pub(crate) fn a_doom_stays_in_force_after_rollback_to() {
+    // A snapshot transaction that wrote a key another transaction committed after it began is
+    // doomed. Rolling back the statement does not clear the doom: the transaction still cannot
+    // write, and it cannot commit.
+    let vfs = SimVfs::new();
+    let mut tree = tree_with_base_keys(&vfs);
+    let snapshot = tree.begin_with(Isolation::Snapshot).unwrap();
+    let writer = tree.begin().unwrap();
+    tree.put(writer, &0u32.to_be_bytes(), b"newer").unwrap();
+    tree.commit(writer).unwrap();
+
+    let mark = tree.mark(snapshot).unwrap();
+    assert!(matches!(
+        tree.put(snapshot, &0u32.to_be_bytes(), b"late"),
+        Err(Error::Conflict(_))
+    ));
+    tree.rollback_to(snapshot, mark).unwrap();
+    assert!(matches!(
+        tree.put(snapshot, &5u32.to_be_bytes(), b"more"),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        tree.get(snapshot, &5u32.to_be_bytes()),
+        Err(Error::Conflict(_))
+    ));
+    // A commit that the doom refuses ends the transaction itself, so no rollback follows it.
+    assert!(matches!(tree.commit(snapshot), Err(Error::Conflict(_))));
+
+    let reader = tree.begin().unwrap();
+    assert_eq!(
+        tree.get(reader, &0u32.to_be_bytes()).unwrap(),
+        Some(b"newer".to_vec())
+    );
+    assert_eq!(
+        tree.get(reader, &5u32.to_be_bytes()).unwrap(),
+        Some(b"base".to_vec())
+    );
+    tree.commit(reader).unwrap();
+}
+
+#[test]
+pub(crate) fn a_stale_mark_never_undoes_writes_before_it() {
+    // B is taken after A and before A is rolled back to. Rolling back to A undoes W1 and W2, and
+    // its compensation records jump past B's position. Rolling back to B afterwards must undo only
+    // what is still in effect after B, which is W3. W0, before both marks, must survive.
+    let vfs = SimVfs::new();
+    let mut tree = tree_with_base_keys(&vfs);
+    let txn = tree.begin().unwrap();
+    tree.put(txn, b"w0", b"kept").unwrap();
+    let a = tree.mark(txn).unwrap();
+    tree.put(txn, b"w1", b"undone").unwrap();
+    let b = tree.mark(txn).unwrap();
+    tree.put(txn, b"w2", b"undone").unwrap();
+    tree.rollback_to(txn, a).unwrap();
+    tree.put(txn, b"w3", b"undone").unwrap();
+    tree.rollback_to(txn, b).unwrap();
+
+    assert_eq!(tree.get(txn, b"w0").unwrap(), Some(b"kept".to_vec()));
+    assert_eq!(tree.get(txn, b"w1").unwrap(), None);
+    assert_eq!(tree.get(txn, b"w2").unwrap(), None);
+    assert_eq!(tree.get(txn, b"w3").unwrap(), None);
+    tree.check().unwrap();
+    tree.commit(txn).unwrap();
+    assert_eq!(tree.entries().unwrap(), base_plus(&[(b"w0", b"kept")]));
 }

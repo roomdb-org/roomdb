@@ -180,7 +180,7 @@ the encoded primary key, with an empty value. A unique insert point-reads the ke
   The row layer checks every key it writes with `check_user_key`.
 - Row layer limits: a table needs a PRIMARY KEY. TIMESTAMP and NULL-typed columns are refused with
   `Unsupported`, so a table with one cannot be read or written. A scan returns its whole result in
-  memory. There are no savepoints, so the caller rolls back after any error from a write. A key over
+  memory. There are no savepoints in the row layer. The executor rolls a failed statement back to its start with a statement mark, so the caller rolls back only to abandon a transaction or after a doom. A key over
   `max_key_len` is refused by name, so long TEXT or BLOB values in a key column are refused. FOREIGN
   KEY and CHECK constraints are not stored or enforced.
 - UNIQUE with a NULL in the indexed values is not checked, so two rows with a NULL coexist. That

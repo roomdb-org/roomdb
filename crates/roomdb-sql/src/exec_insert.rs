@@ -15,8 +15,9 @@ use crate::value::Value;
 /// Every value expression is evaluated, and every full row is checked for type and NOT NULL, before
 /// the first write. A column that the statement does not name gets NULL. A run-time error or a
 /// type or NOT NULL error therefore leaves nothing written. A duplicate key or a unique value can
-/// still stop the statement after earlier rows are written, so the caller must roll back after an
-/// error.
+/// still stop the statement after earlier rows are written. The executor then rolls those rows
+/// back (see [`crate::execute`]), so a multi-row INSERT is all or nothing. A duplicate within the
+/// statement is refused the same way as a duplicate of an existing row.
 pub(crate) fn insert<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,

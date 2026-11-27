@@ -14,8 +14,8 @@ use crate::value::Value;
 ///
 /// The matching rows are read first, using the table as the statement began, and WHERE is evaluated
 /// for every row before the first delete. A run-time error in WHERE therefore leaves nothing
-/// written. A storage conflict can still stop the statement after some rows are removed, so the
-/// caller must roll back after an error.
+/// written. A storage conflict can still stop the statement after some rows are removed. The
+/// executor then rolls those removals back (see [`crate::execute`]).
 pub(crate) fn delete<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,

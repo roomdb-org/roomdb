@@ -9,8 +9,9 @@ use crate::row_error::RowError;
 /// Result type for [`crate::execute`].
 pub type ExecResult<T> = std::result::Result<T, ExecError>;
 
-/// Why a statement could not run. After any error from a write the caller must roll back the
-/// transaction, because a statement can stop part way through (see [`crate::execute`]).
+/// Why a statement could not run. The executor has already rolled the statement back when this is
+/// returned, so the transaction stays open. An error that dooms the transaction is the exception,
+/// and then the caller must roll back (see [`crate::execute`]).
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
     /// The binder refused the statement: an unknown name, a type mismatch, a duplicate, or a
@@ -34,8 +35,9 @@ pub enum ExecError {
 }
 
 impl ExecError {
-    /// Whether this is a write conflict with another open transaction. The caller should roll
-    /// back and may retry once the other transaction ends.
+    /// Whether this is a write conflict with another open transaction, or a doom. The statement has
+    /// been rolled back. The caller may retry it once the other transaction ends, unless the
+    /// transaction is doomed, and then it must roll back (see [`crate::execute`]).
     pub fn is_conflict(&self) -> bool {
         match self {
             Self::Row(error) => error.is_conflict(),

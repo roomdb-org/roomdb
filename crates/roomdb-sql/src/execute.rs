@@ -13,6 +13,7 @@ use crate::exec_insert;
 use crate::exec_select;
 use crate::exec_update;
 use crate::output::Output;
+use crate::row_error::RowError;
 use crate::stored_catalog::StoredCatalog;
 
 /// Runs one parsed statement inside transaction `txn` of `tree`.
@@ -25,17 +26,35 @@ use crate::stored_catalog::StoredCatalog;
 ///
 /// # Statement contract
 ///
-/// - A run-time error in an expression, and a type or NOT NULL error, stop the statement before its
-///   first write. INSERT and UPDATE evaluate every expression and check every new row first, so
-///   such an error leaves nothing written by that statement.
-/// - A duplicate key or a unique value, a write conflict, and a storage failure can stop a
-///   statement after some of its rows are written. There are no savepoints. After any error from
-///   `execute`, the caller must roll back `txn`, and [`ExecError::is_conflict`] tells the caller
-///   when a retry makes sense.
+/// - A statement is atomic. Every DML and DDL statement takes a mark before its first write. If the
+///   statement then fails for any reason, the executor rolls the transaction back to that mark
+///   before it returns the error. The statement leaves no row, index entry or catalog entry behind,
+///   the transaction stays open, and the caller can go on with it or retry the statement. A
+///   SELECT writes nothing, so it takes no mark.
+/// - The rollback is partial, and conservative. The key locks that the statement took stay held
+///   until the transaction ends, so another open transaction still gets a conflict on those keys.
+///   The reads and writes that the statement recorded for serializability also stay recorded. A
+///   rolled-back statement can therefore make a serializable transaction refuse more than a
+///   standard check would. A doom from the statement stays in force (see below).
+/// - Some errors doom the transaction. A write to a key that changed after a snapshot or
+///   serializable transaction began dooms it, and so does a serializable transaction that closes a
+///   dependency cycle. The failing statement returns an error for which [`ExecError::is_conflict`]
+///   is true, and the rollback to the mark still runs. Every later statement in that transaction
+///   fails with a conflict, reads included. The caller must then roll the transaction back. The one
+///   exception is COMMIT: a commit that a doom refuses ends the transaction itself, so a rollback
+///   after it fails with `NoTransaction`, and that rollback must not be made.
+/// - A run-time error in an expression, and a type or NOT NULL error, are found before the first
+///   write, so they stop the statement with nothing to undo. A duplicate key or unique value, a write
+///   conflict, and a storage failure can stop a statement after some of its writes. The mark undoes
+///   those.
+/// - The caller must still roll back a transaction it wants to abandon. The executor never ends a
+///   transaction.
 /// - UPDATE and DELETE select their rows from the table as the statement began. Their WHERE and
 ///   SET expressions read the old row, and a SET never sees another SET of the same statement.
-///   An UPDATE that moves a primary key onto a key another row of the same statement is about to
-///   vacate is refused as a duplicate, because rows are written one at a time.
+/// - Primary key and UNIQUE checks apply to the state at the end of a statement. UPDATE deletes
+///   every matched row before it inserts any new row, so a key that a matched row vacates is free
+///   for a new row of the same statement, and a row can shift onto a key another matched row gives
+///   up. A duplicate that is still there at the end is refused, and the statement is rolled back.
 ///
 /// # Constraints
 ///
@@ -63,27 +82,53 @@ pub fn execute<V: Vfs>(
     match bind_statement(tree, txn, statement)? {
         BoundStatement::Select(select) => exec_select::select(tree, txn, &select).map(Output::Rows),
         BoundStatement::Insert(insert) => {
-            exec_insert::insert(tree, txn, &insert).map(Output::Affected)
+            atomically(tree, txn, |tree| exec_insert::insert(tree, txn, &insert))
+                .map(Output::Affected)
         }
         BoundStatement::Update(update) => {
-            exec_update::update(tree, txn, &update).map(Output::Affected)
+            atomically(tree, txn, |tree| exec_update::update(tree, txn, &update))
+                .map(Output::Affected)
         }
         BoundStatement::Delete(delete) => {
-            exec_delete::delete(tree, txn, &delete).map(Output::Affected)
+            atomically(tree, txn, |tree| exec_delete::delete(tree, txn, &delete))
+                .map(Output::Affected)
         }
         BoundStatement::CreateTable(create) => {
-            exec_ddl::create_table(tree, txn, &create).map(|()| Output::Ddl)
+            atomically(tree, txn, |tree| exec_ddl::create_table(tree, txn, &create))
+                .map(|()| Output::Ddl)
         }
         BoundStatement::DropTable(drop) => {
-            exec_ddl::drop_table(tree, txn, &drop).map(|()| Output::Ddl)
+            atomically(tree, txn, |tree| exec_ddl::drop_table(tree, txn, &drop))
+                .map(|()| Output::Ddl)
         }
         BoundStatement::CreateIndex(create) => {
-            exec_ddl::create_index(tree, txn, &create).map(|()| Output::Ddl)
+            atomically(tree, txn, |tree| exec_ddl::create_index(tree, txn, &create))
+                .map(|()| Output::Ddl)
         }
         BoundStatement::DropIndex(drop) => {
-            exec_ddl::drop_index(tree, txn, &drop).map(|()| Output::Ddl)
+            atomically(tree, txn, |tree| exec_ddl::drop_index(tree, txn, &drop))
+                .map(|()| Output::Ddl)
         }
         BoundStatement::Control(_) => Err(ExecError::TransactionControl),
+    }
+}
+
+/// Runs one statement that writes, as a unit. A mark is taken first. If `run` fails, the transaction
+/// is rolled back to the mark before the error is returned, so the failed statement leaves nothing
+/// written. If that rollback itself fails, its error is returned instead, because the writes may
+/// then still be there and the caller must roll the transaction back.
+fn atomically<V: Vfs, T>(
+    tree: &mut BTree<V>,
+    txn: TxnId,
+    run: impl FnOnce(&mut BTree<V>) -> ExecResult<T>,
+) -> ExecResult<T> {
+    let mark = tree.mark(txn).map_err(RowError::from)?;
+    match run(tree) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            tree.rollback_to(txn, mark).map_err(RowError::from)?;
+            Err(error)
+        }
     }
 }
 
