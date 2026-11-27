@@ -4,8 +4,9 @@
 //! over bytes 8..page_size), `page_lsn u64` (the LSN of the last log record that
 //! changed the page). Page 0 is the file header; data pages start at 1.
 //!
-//! The pager never writes a page whose changes are not yet durable in the log
-//! (the WAL rule). It keeps such pages in memory until the log catches up.
+//! The pager writes dirty pages only at a checkpoint (no-steal), so the data file
+//! always holds one checkpoint's state. Readers in other processes depend on that.
+//! A checkpoint makes the log durable before any page goes out (the WAL rule).
 
 use std::collections::BTreeMap;
 
@@ -183,26 +184,49 @@ impl<F: VfsFile> Pager<F> {
         Ok(())
     }
 
+    /// Drops clean pages until the cache fits. Dirty pages stay: they reach the data
+    /// file only at a checkpoint, so the data file always holds one checkpoint's state,
+    /// which readers rely on (no-steal).
     fn evict(&mut self, keep: Option<PageId>) -> Result<()> {
         while self.cache.len() > self.capacity {
-            let durable = self.durable;
             let victim = self
                 .cache
                 .iter()
-                .find(|(id, f)| Some(**id) != keep && (!f.dirty || lsn_of(&f.image) < durable))
+                .find(|(id, f)| Some(**id) != keep && !f.dirty)
                 .map(|(&id, _)| id);
             let Some(victim) = victim else {
-                // Every remaining page holds changes the log has not made durable.
-                // They stay until the next commit or checkpoint.
+                // Only dirty pages are left. They wait for the next checkpoint.
                 break;
             };
-            if self.cache[&victim].dirty {
-                let image = self.cache[&victim].image.clone();
-                self.flush_image(victim, image)?;
-            }
             self.cache.remove(&victim);
         }
         Ok(())
+    }
+
+    /// Number of pages changed since the last checkpoint.
+    pub(crate) fn dirty_count(&self) -> usize {
+        self.cache.values().filter(|f| f.dirty).count()
+    }
+
+    /// Cache capacity in pages.
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Reads a page the way a reader without the cache does. Returns `None` when the
+    /// bytes fail their checksum, which means a checkpoint is writing the page right
+    /// now (or it is damaged). A page the file does not hold yet reads as zeros, which
+    /// is its state before any change.
+    pub(crate) fn read_stable(&mut self, id: PageId) -> Result<Option<Vec<u8>>> {
+        let (image, valid) = self.read_raw(id)?;
+        if valid {
+            return Ok(Some(image));
+        }
+        let offset = id * self.page_size as u64;
+        if offset + self.page_size as u64 > self.file.size()? {
+            return Ok(Some(vec![0u8; self.page_size]));
+        }
+        Ok(None)
     }
 
     fn flush_image(&mut self, id: PageId, mut image: Vec<u8>) -> Result<()> {

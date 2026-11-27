@@ -93,6 +93,8 @@ struct DiskState {
     removed_unsynced: BTreeMap<String, FileState>,
     /// Shared memory by file name. Every handle to the file maps the same words.
     shm: BTreeMap<String, Arc<Vec<AtomicU64>>>,
+    /// The simulated monotonic clock. Moves only when a test advances it.
+    clock_nanos: u64,
 }
 
 /// In-memory disk. Cloning shares the same disk.
@@ -105,6 +107,12 @@ impl SimVfs {
     /// Creates an empty disk.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Moves the simulated monotonic clock forward. Every handle sees the new time.
+    pub fn advance_clock(&self, nanos: u64) {
+        let mut disk = self.lock();
+        disk.clock_nanos += nanos;
     }
 
     fn lock(&self) -> MutexGuard<'_, DiskState> {
@@ -326,6 +334,13 @@ impl VfsFile for SimFile {
             holders.remove(&self.owner);
         }
         Ok(())
+    }
+
+    fn monotonic_nanos(&self) -> u64 {
+        self.disk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clock_nanos
     }
 
     fn map_shared(&mut self, len: usize) -> io::Result<Box<dyn SharedRegion>> {

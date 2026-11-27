@@ -462,6 +462,24 @@ mod os_backend {
     use crate::os::OsVfs;
 
     #[test]
+    fn monotonic_clock_is_shared_and_never_goes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clock.room");
+        std::fs::write(&path, b"x").unwrap();
+        let p = path.to_str().unwrap();
+        let vfs = OsVfs;
+        let a = vfs.open(p).unwrap();
+        let b = vfs.open(p).unwrap();
+        let first = a.monotonic_nanos();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = b.monotonic_nanos();
+        assert!(
+            second >= first + 4_000_000,
+            "clock did not advance: {first} -> {second}"
+        );
+    }
+
+    #[test]
     fn coordination_is_shared_between_open_handles() {
         use crate::coord::Coord;
         let dir = tempfile::tempdir().unwrap();
@@ -470,14 +488,15 @@ mod os_backend {
         let vfs = OsVfs;
         // Two attachments in one process are two open files, so they are two processes
         // as far as flock and the shared mapping are concerned.
-        let mut writer = Coord::attach(&vfs, p).unwrap();
-        let reader = Coord::attach(&vfs, p).unwrap();
+        let age = crate::btree::DEFAULT_MAX_READER_AGE_NANOS;
+        let mut writer = Coord::attach(&vfs, p, age).unwrap();
+        let reader = Coord::attach(&vfs, p, age).unwrap();
         writer.set_stable(100);
         reader.publish_snapshot(100);
         writer.set_stable(200);
-        assert_eq!(writer.horizon().unwrap(), 100);
+        assert_eq!(writer.purge_horizon().unwrap(), 100);
         reader.clear_snapshot();
-        assert_eq!(writer.horizon().unwrap(), 200);
+        assert_eq!(writer.purge_horizon().unwrap(), 200);
     }
 
     #[test]
@@ -1231,5 +1250,302 @@ mod write_lease {
         assert!(matches!(BTree::open(&vfs, p, 8), Err(Error::Locked)));
         drop(first);
         assert!(BTree::open(&vfs, p, 8).is_ok());
+    }
+}
+
+/// A read-only handle beside a writer, on one simulated disk. Each handle is a process.
+mod reader {
+    use std::collections::BTreeMap;
+
+    use crate::btree::BTree;
+    use roomdb_common::Error;
+    use roomdb_sim::SimVfs;
+
+    const PAGE: u32 = 4096;
+    const CACHE: usize = 16;
+
+    fn key(i: u32) -> Vec<u8> {
+        i.to_be_bytes().to_vec()
+    }
+
+    fn value(i: u32, generation: u8) -> Vec<u8> {
+        vec![generation; 24 + (i as usize % 40)]
+    }
+
+    /// Every key below `keys` that the snapshot `s` reads, with its value.
+    fn read_all(r: &mut BTree<SimVfs>, s: u64, keys: u32) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for i in 0..keys {
+            if let Some(v) = r.get(s, &key(i)).unwrap() {
+                out.insert(key(i), v);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn reader_sees_committed_data_and_nothing_later() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"a", b"1").unwrap();
+        w.commit(t).unwrap();
+
+        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s, b"a").unwrap(), Some(b"1".to_vec()));
+
+        let t = w.begin().unwrap();
+        w.put(t, b"b", b"2").unwrap();
+        w.commit(t).unwrap();
+        assert_eq!(
+            r.get(s, b"b").unwrap(),
+            None,
+            "later commit leaked into snapshot"
+        );
+        r.commit(s).unwrap();
+
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s, b"b").unwrap(), Some(b"2".to_vec()));
+        r.commit(s).unwrap();
+    }
+
+    #[test]
+    fn uncommitted_writes_are_invisible_to_readers() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"x", b"in flight").unwrap();
+
+        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s, b"x").unwrap(), None);
+        r.commit(s).unwrap();
+
+        w.commit(t).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s, b"x").unwrap(), Some(b"in flight".to_vec()));
+        r.commit(s).unwrap();
+    }
+
+    #[test]
+    fn snapshot_stays_exact_while_the_writer_rewrites_and_checkpoints() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        const N: u32 = 1500;
+        let t = w.begin().unwrap();
+        for i in 0..N {
+            w.put(t, &key(i), &value(i, 1)).unwrap();
+        }
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+
+        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        let before = read_all(&mut r, s, N);
+        assert_eq!(before.len(), N as usize);
+
+        // Big enough to force checkpoints between operations while the reader is pinned.
+        let t = w.begin().unwrap();
+        for i in 0..N {
+            if i % 3 == 0 {
+                assert!(w.delete(t, &key(i)).unwrap());
+            } else {
+                w.put(t, &key(i), &value(i, 2)).unwrap();
+            }
+        }
+        for i in N..N + 500 {
+            w.put(t, &key(i), &value(i, 2)).unwrap();
+        }
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+
+        assert_eq!(
+            read_all(&mut r, s, N + 500),
+            before,
+            "pinned snapshot changed under the writer"
+        );
+        r.commit(s).unwrap();
+
+        // With no reader older than the checkpoint, the new state is what readers see.
+        w.checkpoint().unwrap();
+        let s = r.begin_snapshot().unwrap();
+        let after = read_all(&mut r, s, N + 500);
+        let expected: BTreeMap<Vec<u8>, Vec<u8>> = (0..N + 500)
+            .filter(|i| *i >= N || i % 3 != 0)
+            .map(|i| (key(i), value(i, 2)))
+            .collect();
+        assert_eq!(after, expected);
+        r.commit(s).unwrap();
+        w.check().unwrap();
+    }
+
+    #[test]
+    fn purge_keeps_the_versions_a_pinned_reader_needs() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        const N: u32 = 400;
+        let t = w.begin().unwrap();
+        for i in 0..N {
+            w.put(t, &key(i), &value(i, 1)).unwrap();
+        }
+        w.commit(t).unwrap();
+
+        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        let before = read_all(&mut r, s, N);
+
+        let t = w.begin().unwrap();
+        for i in 0..N {
+            w.put(t, &key(i), &value(i, 2)).unwrap();
+        }
+        w.commit(t).unwrap();
+        w.purge().unwrap();
+
+        assert_eq!(
+            read_all(&mut r, s, N),
+            before,
+            "purge removed a version in use"
+        );
+        r.commit(s).unwrap();
+        w.purge().unwrap();
+        w.check().unwrap();
+    }
+
+    #[test]
+    fn two_readers_each_see_their_own_snapshot() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"k", b"A").unwrap();
+        w.commit(t).unwrap();
+
+        let mut r1 = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
+        let s1 = r1.begin_snapshot().unwrap();
+
+        let t = w.begin().unwrap();
+        w.put(t, b"k", b"B").unwrap();
+        w.commit(t).unwrap();
+
+        let mut r2 = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
+        let s2 = r2.begin_snapshot().unwrap();
+        assert_eq!(r1.get(s1, b"k").unwrap(), Some(b"A".to_vec()));
+        assert_eq!(r2.get(s2, b"k").unwrap(), Some(b"B".to_vec()));
+        r1.commit(s1).unwrap();
+        r2.commit(s2).unwrap();
+    }
+
+    #[test]
+    fn read_only_handle_refuses_every_write() {
+        let vfs = SimVfs::new();
+        let _w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
+        assert!(r.is_read_only());
+        assert!(matches!(r.begin(), Err(Error::ReadOnlyDatabase)));
+        assert!(matches!(r.checkpoint(), Err(Error::ReadOnlyDatabase)));
+        assert!(matches!(r.purge(), Err(Error::ReadOnlyDatabase)));
+        let s = r.begin_snapshot().unwrap();
+        assert!(matches!(r.put(s, b"k", b"v"), Err(Error::ReadOnlyDatabase)));
+        assert!(matches!(r.delete(s, b"k"), Err(Error::ReadOnlyDatabase)));
+        assert!(matches!(r.begin_snapshot(), Err(Error::TransactionActive)));
+        r.commit(s).unwrap();
+    }
+
+    #[test]
+    fn reader_cannot_open_a_missing_database() {
+        let vfs = SimVfs::new();
+        assert!(BTree::open_read_only(&vfs, "missing", CACHE).is_err());
+    }
+
+    #[test]
+    fn reader_follows_a_writer_that_reopens() {
+        let vfs = SimVfs::new();
+        {
+            let mut w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+            let t = w.begin().unwrap();
+            w.put(t, b"first", b"1").unwrap();
+            w.commit(t).unwrap();
+        }
+        let mut w = BTree::open(&vfs, "db", CACHE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"second", b"2").unwrap();
+        w.commit(t).unwrap();
+        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s, b"first").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(r.get(s, b"second").unwrap(), Some(b"2".to_vec()));
+        r.commit(s).unwrap();
+    }
+
+    /// The age limit these tests use: one simulated second.
+    const AGE: u64 = 1_000_000_000;
+
+    #[test]
+    fn expired_snapshot_ends_and_the_checkpoint_it_blocked_proceeds() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create_with_max_reader_age(&vfs, "db", PAGE, CACHE, AGE).unwrap();
+        let t = w.begin().unwrap();
+        for i in 0..200 {
+            w.put(t, &key(i), &value(i, 1)).unwrap();
+        }
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+
+        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s, &key(0)).unwrap(), Some(value(0, 1)));
+
+        vfs.advance_clock(AGE + 1);
+        let t = w.begin().unwrap();
+        for i in 0..200 {
+            w.put(t, &key(i), &value(i, 2)).unwrap();
+        }
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+
+        // The writer expired the pin, so the old snapshot cannot read any more.
+        assert!(matches!(r.get(s, &key(0)), Err(Error::SnapshotTooOld)));
+        // The expired snapshot has ended, so a new one reads the current state.
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s, &key(0)).unwrap(), Some(value(0, 2)));
+        r.commit(s).unwrap();
+    }
+
+    #[test]
+    fn snapshot_within_the_limit_still_blocks_the_checkpoint() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create_with_max_reader_age(&vfs, "db", PAGE, CACHE, AGE).unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"k", &value(1, 1)).unwrap();
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+
+        let mut r = BTree::open_read_only(&vfs, "db", CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        vfs.advance_clock(AGE / 2);
+        let t = w.begin().unwrap();
+        w.put(t, b"k", &value(1, 2)).unwrap();
+        w.commit(t).unwrap();
+        w.checkpoint().unwrap();
+        assert_eq!(r.get(s, b"k").unwrap(), Some(value(1, 1)));
+        r.commit(s).unwrap();
+    }
+
+    #[test]
+    fn reader_age_limit_is_stored_in_the_database() {
+        let vfs = SimVfs::new();
+        {
+            let w = BTree::create_with_max_reader_age(&vfs, "db", PAGE, CACHE, 12_345).unwrap();
+            assert_eq!(w.max_reader_age_nanos(), 12_345);
+        }
+        let w = BTree::open(&vfs, "db", CACHE).unwrap();
+        assert_eq!(w.max_reader_age_nanos(), 12_345);
+    }
+
+    #[test]
+    fn default_create_uses_ten_minutes() {
+        let vfs = SimVfs::new();
+        let w = BTree::create(&vfs, "db", PAGE, CACHE).unwrap();
+        assert_eq!(w.max_reader_age_nanos(), 10 * 60 * 1_000_000_000);
     }
 }

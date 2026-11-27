@@ -1,0 +1,140 @@
+# Reader age limit
+
+Status: implemented for readers, per database. The limit is stored in the file header
+(format version 2) and defaults to ten minutes. Writer transactions are not limited yet.
+
+Built as designed: `VfsFile::monotonic_nanos`, the 32-byte slots with a start time, the
+writer's compare-and-swap expiry sweep before each checkpoint and purge, the reader's
+pin check before and after each read, `SnapshotTooOld`, and `Options::max_reader_age`.
+
+Not covered by tests: a writer expiring a reader between a read's first check and its
+last check. A single-threaded simulator cannot interleave that. The check is in place
+but unexercised.
+
+It follows the approved rule: a checkpoint waits for readers older than it, and the
+wait is capped by the age limit.
+
+## Problem
+
+A checkpoint may overwrite the data file only when every reader in another process is
+at or past the checkpoint (see `coord.rs`, `read_horizon`). A reader that stays open
+forever therefore blocks checkpoints forever, and the dirty pages and the log grow
+without bound. The limit must end that wait without a reader cooperating.
+
+## Decisions
+
+1. **Clock.** Add `monotonic_nanos(&self) -> u64` to `VfsFile`.
+   - OS backend: `clock_gettime(CLOCK_MONOTONIC)`. On Linux and macOS this clock is
+     shared by all processes on the machine, so a writer can compare a reader's start
+     time with its own clock. It is read through libc in `os.rs`, the only module
+     allowed to call the OS.
+   - Simulator: a counter in `DiskState`, advanced by a test (`SimVfs::advance_clock`).
+     Every handle reads the same value, so tests control time exactly.
+   - It goes on the file handle rather than the `Vfs` because `Coord` already holds
+     handles and does not keep the `Vfs`.
+2. **Limit, per database.** The limit is stored in the database file header as
+   `reader_max_age_nanos`. It is set at creation, through a new facade option
+   `Options::max_reader_age`, with a default of 10 minutes. Every process reads the
+   same value when it opens, and the writer enforces it. A header field needs a format
+   change, so the format version is bumped. Changing the limit on an existing database
+   is out of scope here; it would be a writer-only update to the header.
+3. **Who expires.** The writer. A reader cannot be trusted to check its own age while
+   it sits idle, so the writer clears an expired reader's pin. The reader finds out on
+   its next read.
+
+## Slot layout
+
+Each slot grows from two words to four, so the stride is 32 bytes:
+
+| offset in slot | word | meaning |
+|---|---|---|
+| 0 | purge | snapshot LSN for purge, or `NONE` / `EXPIRED` |
+| 8 | read | snapshot LSN for checkpoints, or `NONE` / `EXPIRED` |
+| 16 | started | monotonic nanos when the pin was taken |
+| 24 | reserved | |
+
+`NONE = u64::MAX`. `EXPIRED = u64::MAX - 1`. Both are above any real LSN, so the
+existing minimum computation can skip them with one comparison. The region is 4096
+bytes, which holds 64 slots at 32 bytes plus the header.
+
+## Pin and expiry protocol
+
+**Pin (reader).** Store `started` first, then the purge and read words, then check both
+horizons as now. Readers never write `EXPIRED`.
+
+**Expire (writer).** For each slot whose read word is a snapshot older than the limit:
+
+1. `compare_exchange(read, S, EXPIRED)`. If it fails, the reader re-pinned or left,
+   so skip it.
+2. `compare_exchange(purge, S', NONE)` for the purge word, with `S'` as observed.
+   If it fails, the purge word has changed, so leave it. The next sweep handles it.
+
+Compare-and-swap means the writer never clears a pin that a reader has just replaced.
+Whatever the interleaving, a reader's word is either its live snapshot or `EXPIRED`.
+
+**Check (reader), at the start and end of every read.** Load the read word. If it is
+not the snapshot the reader pinned, return `Error::SnapshotTooOld` and mark the snapshot
+ended. Checking at the end of the read covers a writer that expires the reader partway
+through: the checkpoint that could overwrite a page runs only after the expiry, so a
+page read after the checkpoint is followed by a check that sees `EXPIRED`.
+
+## Sweeps
+
+The writer runs the sweep before it computes either horizon, at checkpoints and at
+purge. Writers do not sweep on each operation; the sweep takes a short pass over 64
+slots, which is cheap at those points.
+
+After a sweep, `read_horizon` no longer waits on a reader older than the limit. So a
+checkpoint is delayed by at most the limit, plus the time since the last sweep.
+
+## Errors and handles
+
+- `Error::SnapshotTooOld`: a new variant. Its message says the snapshot passed its
+  age limit and must be begun again.
+- After it fires, the reader's handle is still open. Its next `begin_snapshot` pins a
+  new snapshot.
+- Undo and purge: the expired reader's pin goes, so purge can reclaim versions only it
+  needed. Its reads fail, so nothing reads a reclaimed version.
+
+## Not covered by this design
+
+- **Writer transactions.** The approved rule also aborts writer transactions older than
+  10 minutes. That needs the same clock, but it belongs to undo retention and key
+  locks, which this step does not touch. It is the next step after this one.
+- **Suspended machines.** On macOS and Linux the monotonic clock may or may not advance
+  during sleep. Either way the limit is measured in the same clock, so the worst case is
+  a reader being expired early or late by the sleep length. Neither breaks correctness.
+- **Reboot.** Monotonic time restarts at a reboot, but the coordination file is not
+  durable and is rebuilt, and no reader survives a reboot. Nothing to do.
+- **A reader that never returns to the process.** Its slot stays claimed until its
+  handle is dropped, but its pin is gone, so it no longer blocks checkpoints.
+
+## Tests to write with the implementation
+
+Simulator, with `advance_clock` controlling time:
+
+1. Pinned reader, advance past the limit, writer checkpoints: the checkpoint writes the
+   data file, and the reader's next get returns `SnapshotTooOld`.
+2. Pinned reader, advance less than the limit: the checkpoint is still deferred.
+3. Expired reader re-pins: its next snapshot works and reads the current state.
+4. Race: the reader's pin is replaced between the writer's two compare-and-swaps. Its
+   pin must still be valid afterwards. Single-threaded tests can only simulate the
+   interleaving by calling the steps in order, so this is checked by reasoning.
+5. Mutation: never expire. Test 1 must fail.
+6. Mutation: no end-of-read check. A test must show the writer expiring a reader during
+   its read is detected. The interleaving has to be scripted, so this one may need a
+   hook in the simulator.
+
+OS backend: one test that reads `monotonic_nanos` twice across a sleep, to check the
+clock is non-decreasing.
+
+## Decided
+
+- **Per database.** The limit is stored in the file header and defaults to 10 minutes
+  (see Decisions, item 2).
+
+## Open questions
+
+1. Should writer transactions get their 10-minute limit in the same step? The clock and
+   the sweep would be shared, but writer transactions hold key locks, so the abort would
+   touch more code. I would keep that as the next step.

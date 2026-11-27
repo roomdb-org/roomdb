@@ -10,8 +10,10 @@
 //!   changes. Undoing an `Op` runs the inverse operation by key (see `btree`), so a
 //!   rollback never restores raw bytes that another transaction may have shared.
 //!   The physical changes of a completed operation are skipped during undo.
-//! * Commit makes the log durable. A page reaches the data file only after the
-//!   records that describe it are durable (the WAL rule).
+//! * Commit makes the log durable. Dirty pages reach the data file only at a
+//!   checkpoint, after the records that describe them are durable (the WAL rule).
+//! * A read-only engine rebuilds pages as of a snapshot from the data file and the
+//!   logged changes, so it never needs the writer's cache.
 //! * Recovery redoes physical changes from the last checkpoint. The B+tree then
 //!   undoes every transaction that never committed.
 
@@ -28,7 +30,7 @@ use crate::pager::{
 use crate::wal::{Lsn, Record, TxnId, Wal};
 
 const MAGIC: &[u8; 8] = b"ROOMDB01";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const CHECKSUM_CRC32C: u8 = 1;
 const TYPE_HEADER: u8 = 0xF0;
 /// Writer id of a version committed before every open and future snapshot. Purge
@@ -53,6 +55,8 @@ pub(crate) struct Header {
     pub(crate) undo_tail: PageId,
     /// Bytes used in the tail undo page, after its header.
     pub(crate) undo_used: u32,
+    /// How long a reader in another process may hold a snapshot before the writer expires it.
+    pub(crate) reader_max_age: u64,
 }
 
 #[derive(Debug)]
@@ -67,7 +71,37 @@ pub(crate) struct Engine<F: VfsFile> {
     commits: BTreeMap<TxnId, Lsn>,
     /// Pages whose full image is in the log since the last checkpoint.
     full_image_logged: BTreeSet<PageId>,
+    /// Present only in a read-only engine: the log changes it reads pages through.
+    reader: Option<ReadState>,
 }
+
+/// What a read-only engine knows about the log.
+#[derive(Debug)]
+pub(crate) struct ReadState {
+    /// Every page change in the log, per page, in LSN order.
+    changes: BTreeMap<PageId, Vec<Change>>,
+    /// Log position up to which `changes` and the commit table are complete.
+    scanned: Lsn,
+    /// The snapshot being read. Zero when none is open.
+    snapshot: Lsn,
+}
+
+/// One change to a page, as the log recorded it.
+#[derive(Debug)]
+enum Change {
+    /// A full page image, logged before the page's first change after a checkpoint.
+    Image { lsn: Lsn, image: Vec<u8> },
+    /// Bytes written at `offset` by the change logged at `lsn`.
+    Bytes {
+        lsn: Lsn,
+        offset: u32,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Reads of a page that fail their checksum are retried this many times. A checkpoint
+/// writes each page in one go, so a retry sees either the old or the new bytes.
+const READ_ATTEMPTS: usize = 1000;
 
 impl<F: VfsFile> Engine<F> {
     /// Formats a new database into three empty files.
@@ -77,6 +111,7 @@ impl<F: VfsFile> Engine<F> {
         ctl_file: F,
         page_size: usize,
         cache_pages: usize,
+        max_reader_age: u64,
     ) -> Result<Self> {
         let wal = Wal::create(wal_file)?;
         let ctl = Ctl::create(ctl_file)?;
@@ -87,6 +122,7 @@ impl<F: VfsFile> Engine<F> {
             free_head: 0,
             undo_tail: 0,
             undo_used: 0,
+            reader_max_age: max_reader_age,
         };
         let durable = wal.durable();
         let mut engine = Self {
@@ -97,6 +133,7 @@ impl<F: VfsFile> Engine<F> {
             txns: BTreeMap::new(),
             commits: BTreeMap::new(),
             full_image_logged: BTreeSet::new(),
+            reader: None,
         };
         engine.pager.install(0, encode_header(&header), true)?;
         let leaf = Node::Leaf {
@@ -128,17 +165,133 @@ impl<F: VfsFile> Engine<F> {
                 free_head: 0,
                 undo_tail: 0,
                 undo_used: 0,
+                reader_max_age: 0,
             },
             txns: BTreeMap::new(),
             commits: BTreeMap::new(),
             full_image_logged: BTreeSet::new(),
+            reader: None,
         };
         engine.recover(records, checkpoint)?;
         Ok(engine)
     }
 
+    /// Opens a database read-only. Nothing is recovered or written. Pages are read from
+    /// the data file and brought up to a snapshot from the log (see [`Engine::begin_snapshot`]).
+    pub(crate) fn open_reader(
+        data: F,
+        wal_file: F,
+        ctl_file: F,
+        cache_pages: usize,
+    ) -> Result<Self> {
+        let (ctl, _checkpoint) = Ctl::open(ctl_file)?;
+        let wal = Wal::open_reader(wal_file)?;
+        let page_size = probe_page_size(&data)?;
+        let durable = wal.durable();
+        let scanned = wal.base();
+        Ok(Self {
+            pager: Pager::new(data, page_size, cache_pages, durable),
+            wal,
+            ctl,
+            header: Header {
+                page_size,
+                root: 1,
+                page_count: 2,
+                free_head: 0,
+                undo_tail: 0,
+                undo_used: 0,
+                reader_max_age: 0,
+            },
+            txns: BTreeMap::new(),
+            commits: BTreeMap::new(),
+            full_image_logged: BTreeSet::new(),
+            reader: Some(ReadState {
+                changes: BTreeMap::new(),
+                scanned,
+                snapshot: 0,
+            }),
+        })
+    }
+
+    /// Whether this engine is read-only.
+    pub(crate) fn is_reader(&self) -> bool {
+        self.reader.is_some()
+    }
+
+    /// Points a read-only engine at the snapshot taken at log position `at`. Brings the
+    /// commit table and the page changes up to `at`, and loads the header as of `at`.
+    /// Returns the transaction id that stands for the snapshot.
+    pub(crate) fn begin_snapshot(&mut self, at: Lsn) -> Result<TxnId> {
+        let scanned = self.reader.as_ref().ok_or(Error::ReadOnlyDatabase)?.scanned;
+        if self.reader.as_ref().is_some_and(|s| s.snapshot != 0) {
+            return Err(Error::TransactionActive);
+        }
+        let records = if at > scanned {
+            self.wal.read_range(scanned, at)?
+        } else {
+            Vec::new()
+        };
+        let state = self.reader.as_mut().ok_or(Error::ReadOnlyDatabase)?;
+        for (lsn, record) in records {
+            match record {
+                Record::Commit { txn, .. } => {
+                    self.commits.insert(txn, lsn);
+                }
+                Record::FullPage { page, image } => {
+                    state
+                        .changes
+                        .entry(page)
+                        .or_default()
+                        .push(Change::Image { lsn, image });
+                }
+                Record::Update {
+                    page,
+                    offset,
+                    after,
+                    ..
+                }
+                | Record::Clr {
+                    page,
+                    offset,
+                    bytes: after,
+                    ..
+                } => {
+                    state.changes.entry(page).or_default().push(Change::Bytes {
+                        lsn,
+                        offset,
+                        bytes: after,
+                    });
+                }
+                _ => {}
+            }
+        }
+        state.scanned = state.scanned.max(at);
+        state.snapshot = at;
+        self.txns.insert(at, at);
+        self.reload_header()?;
+        Ok(at)
+    }
+
+    /// Ends the snapshot `txn`, so a later one can begin.
+    pub(crate) fn end_snapshot(&mut self, txn: TxnId) {
+        self.txns.remove(&txn);
+        if let Some(state) = self.reader.as_mut() {
+            state.snapshot = 0;
+        }
+    }
+
+    /// Whether the dirty pages have grown past the point where a checkpoint is due.
+    pub(crate) fn checkpoint_due(&self) -> bool {
+        self.pager.dirty_count() > 4 * self.pager.capacity()
+    }
+
     pub(crate) fn header(&self) -> Header {
         self.header
+    }
+
+    /// The reader age limit recorded in the header, in nanoseconds.
+    pub(crate) fn max_reader_age(&self) -> u64 {
+        self.header.reader_max_age
     }
 
     /// Whether `writer`'s changes are part of a snapshot taken by `reader`. A
@@ -197,9 +350,75 @@ impl<F: VfsFile> Engine<F> {
         self.write(txn, page, image)
     }
 
-    /// Reads a page, checking its checksum.
+    /// Reads a page, checking its checksum. A read-only engine returns the page as it
+    /// was at its snapshot.
     pub(crate) fn read(&mut self, id: PageId) -> Result<Vec<u8>> {
+        if self.reader.is_some() {
+            return self.read_at_snapshot(id);
+        }
         self.pager.read(id)
+    }
+
+    /// Rebuilds a page as of the snapshot. The data file's copy has some LSN, and every
+    /// logged change to the page after that LSN and before the snapshot is applied in
+    /// order. A change is applied only if its LSN is newer than the page's, the same
+    /// rule recovery uses. A copy newer than the snapshot cannot be rebuilt, because
+    /// the checkpoint that wrote it was gated on this reader.
+    fn read_at_snapshot(&mut self, id: PageId) -> Result<Vec<u8>> {
+        let mut base = None;
+        for _ in 0..READ_ATTEMPTS {
+            if let Some(image) = self.pager.read_stable(id)? {
+                base = Some(image);
+                break;
+            }
+        }
+        let mut image = base
+            .ok_or_else(|| corrupt(format!("page {id} stays damaged while a reader reads it")))?;
+        let state = self.reader.as_ref().ok_or(Error::ReadOnlyDatabase)?;
+        let snapshot = state.snapshot;
+        if snapshot == 0 {
+            return Err(Error::NoTransaction);
+        }
+        let mut current = lsn_of(&image);
+        if current >= snapshot {
+            return Err(corrupt(format!(
+                "page {id} is at LSN {current}, past the snapshot at {snapshot}"
+            )));
+        }
+        if let Some(changes) = state.changes.get(&id) {
+            for change in changes {
+                match change {
+                    Change::Image { lsn, image: full } => {
+                        if *lsn >= snapshot {
+                            break;
+                        }
+                        if *lsn > current {
+                            image = full.clone();
+                            set_lsn(&mut image, *lsn);
+                            current = *lsn;
+                        }
+                    }
+                    Change::Bytes { lsn, offset, bytes } => {
+                        if *lsn >= snapshot {
+                            break;
+                        }
+                        if *lsn > current {
+                            let start = *offset as usize;
+                            let end = start + bytes.len();
+                            if end > image.len() {
+                                return Err(corrupt(format!(
+                                    "logged change at LSN {lsn} runs past page {id}"
+                                )));
+                            }
+                            image[start..end].copy_from_slice(bytes);
+                            set_lsn(&mut image, *lsn);
+                            current = *lsn;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(image)
     }
 
     /// Transactions still open, with their most recent records. Used after recovery.
@@ -391,7 +610,7 @@ impl<F: VfsFile> Engine<F> {
 
     /// Re-reads the header from page 0. Needed after an undo, which can change it.
     pub(crate) fn reload_header(&mut self) -> Result<()> {
-        self.header = decode_header(&self.pager.read(0)?)?;
+        self.header = decode_header(&self.read(0)?)?;
         Ok(())
     }
 
@@ -470,7 +689,7 @@ impl<F: VfsFile> Engine<F> {
     pub(crate) fn read_undo(&mut self, ptr: u64) -> Result<Vec<u8>> {
         let page = ptr / UNDO_PTR_SCALE;
         let at = (ptr % UNDO_PTR_SCALE) as usize;
-        let image = self.pager.read(page)?;
+        let image = self.read(page)?;
         if image[0] != TYPE_UNDO || at < UNDO_HEADER_LEN || at + 4 > image.len() {
             return Err(corrupt(format!(
                 "undo pointer {ptr} does not name a record"
@@ -621,6 +840,7 @@ fn encode_header(header: &Header) -> Vec<u8> {
     image[56..64].copy_from_slice(&header.free_head.to_le_bytes());
     image[64..72].copy_from_slice(&header.undo_tail.to_le_bytes());
     image[72..76].copy_from_slice(&header.undo_used.to_le_bytes());
+    image[80..88].copy_from_slice(&header.reader_max_age.to_le_bytes());
     image
 }
 
@@ -642,7 +862,11 @@ fn decode_header(image: &[u8]) -> Result<Header> {
         free_head: u64_at(image, 56),
         undo_tail: u64_at(image, 64),
         undo_used: u32_at(image, 72),
+        reader_max_age: u64_at(image, 80),
     };
+    if header.reader_max_age == 0 {
+        return Err(corrupt("header has no reader age limit"));
+    }
     if header.page_count < 2 || header.root == 0 || header.root >= header.page_count {
         return Err(corrupt("header describes an impossible tree"));
     }

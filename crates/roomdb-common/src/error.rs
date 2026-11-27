@@ -45,9 +45,23 @@ pub enum Error {
     #[error("transaction is read-only")]
     ReadOnlyTransaction,
 
+    /// A write, commit of a write transaction or checkpoint was attempted on a database
+    /// opened read-only.
+    #[error("database was opened read-only")]
+    ReadOnlyDatabase,
+
     /// Another process holds the database's write lease.
     #[error("database is locked by another writer")]
     Locked,
+
+    /// The snapshot was held longer than the database's reader age limit, so the writer
+    /// expired it. Its reads have ended; begin a new snapshot to read again.
+    #[error("snapshot is older than the reader age limit and has ended")]
+    SnapshotTooOld,
+
+    /// The reader age limit must be at least one nanosecond.
+    #[error("reader age limit must be at least one nanosecond")]
+    BadReaderAge,
 
     /// Every process slot of this database is in use, so no more processes can open it.
     #[error("too many processes have this database open")]

@@ -87,4 +87,8 @@ pub trait VfsFile {
 
     /// Maps `len` bytes of this file as shared memory. Signature fixed in M1; implemented in M2.
     fn map_shared(&mut self, len: usize) -> io::Result<Box<dyn SharedRegion>>;
+
+    /// Nanoseconds on a clock that never goes backwards and is the same for every handle
+    /// on the machine, so one process can judge the age of another's snapshot.
+    fn monotonic_nanos(&self) -> u64;
 }

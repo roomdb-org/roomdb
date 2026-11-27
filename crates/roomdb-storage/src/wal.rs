@@ -427,6 +427,52 @@ impl<F: VfsFile> Wal<F> {
         Record::decode(&payload)
     }
 
+    /// Opens a log for reading. Nothing is scanned or cut off: the reader asks for the
+    /// records it needs with [`Wal::read_range`].
+    pub(crate) fn open_reader(file: F) -> Result<Self> {
+        let mut header = [0u8; HEADER_LEN as usize];
+        file.read_at(&mut header, 0).map_err(|e| match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => corrupt("log is too short to hold a header"),
+            _ => Error::Io(e),
+        })?;
+        if &header[..8] != MAGIC {
+            return Err(corrupt("bad magic: not a RoomDB log"));
+        }
+        let base = le64(&header[8..16]);
+        Ok(Self {
+            file,
+            base,
+            end: base,
+            durable: base,
+        })
+    }
+
+    /// Reads the records whose LSNs lie in `from..until`, in order. `from` must be a
+    /// frame boundary and `until` must be the end of complete frames, so a frame that
+    /// does not fit or fails its checksum is corruption.
+    pub(crate) fn read_range(&self, from: Lsn, until: Lsn) -> Result<Vec<(Lsn, Record)>> {
+        let mut records = Vec::new();
+        let mut lsn = from.max(self.base);
+        while lsn < until {
+            let offset = self.offset_of(lsn);
+            let mut head = [0u8; 8];
+            self.file.read_at(&mut head, offset)?;
+            let len = le32(&head[..4]) as u64;
+            let crc = le32(&head[4..]);
+            if len == 0 || lsn + 8 + len > until {
+                return Err(corrupt(format!("frame at LSN {lsn} runs past the log")));
+            }
+            let mut payload = vec![0u8; len as usize];
+            self.file.read_at(&mut payload, offset + 8)?;
+            if crc32c::crc32c(&payload) != crc {
+                return Err(corrupt(format!("record at LSN {lsn} fails its checksum")));
+            }
+            records.push((lsn, Record::decode(&payload)?));
+            lsn += 8 + len;
+        }
+        Ok(records)
+    }
+
     /// Makes every appended record durable.
     pub(crate) fn flush(&mut self) -> Result<()> {
         self.file.sync()?;

@@ -98,6 +98,10 @@ impl VfsFile for OsFile {
         flock(&self.file, libc::LOCK_UN)
     }
 
+    fn monotonic_nanos(&self) -> u64 {
+        monotonic_clock()
+    }
+
     fn map_shared(&mut self, len: usize) -> io::Result<Box<dyn SharedRegion>> {
         if len == 0 || !len.is_multiple_of(8) {
             return Err(io::Error::new(
@@ -179,6 +183,22 @@ fn map_file(file: &File, len: usize) -> io::Result<OsRegion> {
         ptr: ptr.cast(),
         len,
     })
+}
+
+/// Reads `CLOCK_MONOTONIC`, which both Linux and macOS share across processes. It
+/// returns zero only if the system clock is unavailable, which these platforms do not do.
+#[allow(unsafe_code)]
+fn monotonic_clock() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 /// Applies a whole-file `flock`. Locks follow the open file description, so two

@@ -1,27 +1,29 @@
 //! Coordination between the processes that open one database.
 //!
 //! Each database has a coordination file, `<name>-shm`, that every open process maps.
-//! It holds three kinds of state, all as 8-byte atomic words:
+//! It holds 8-byte atomic words:
 //!
 //! - the **stable LSN**: a snapshot taken at this LSN sees every transaction committed
 //!   before it, and no operation is half-logged. The lease holder publishes it after
-//!   each commit and rollback.
-//! - the **horizon**: the lowest snapshot LSN that purge may assume. Only the lease
-//!   holder writes it. Every live snapshot is at or above it.
-//! - one **slot** per open process, holding the snapshot LSN that process is reading
-//!   at, or `NONE`.
+//!   each commit, rollback and checkpoint.
+//! - two **horizons**, written only by the lease holder. The purge horizon is the
+//!   lowest snapshot that purge must keep versions for. The read horizon is the lowest
+//!   snapshot a reader in another process holds, so a checkpoint can overwrite the data
+//!   file only when every such reader is at or past it.
+//! - one **slot** per open process, with two words: the snapshot LSN that process
+//!   publishes for purge, and the one it publishes for reads. Each holds the LSN or `NONE`.
 //!
 //! A process owns a slot by holding an exclusive `flock` on the slot's file,
 //! `<name>-slot-<i>`. The kernel drops the lock when the process dies, so a slot whose
-//! lock another process can take belongs to nobody, and its value is ignored.
+//! lock another process can take belongs to nobody, and its words are ignored.
 //!
-//! The coordination file is not durable. Its contents are rebuilt when they are missing
-//! or the magic word is wrong, and the lease holder restores the stable LSN from the log
-//! on every open.
+//! The coordination file is not durable. The lease holder rebuilds it when its magic
+//! word is wrong, and resets both horizons on every open.
 //!
-//! Ordering: every access is `SeqCst`. A reader publishes its snapshot and then checks
-//! the horizon; the lease holder stores the horizon and then rescans the slots. Whichever
-//! comes second sees the other, so a reader is never left below the horizon.
+//! Ordering: every access is `SeqCst`. A process publishes its snapshot and then checks
+//! the horizons. The lease holder stores a horizon and then rescans the slots. Whichever
+//! comes second sees the other, so a snapshot is never below a horizon that was computed
+//! without it.
 
 use std::io;
 use std::sync::atomic::Ordering::SeqCst;
@@ -31,17 +33,26 @@ use roomdb_common::{Error, LockMode, Result, SharedRegion, Vfs, VfsFile};
 /// Most processes that may have one database open at once.
 pub const MAX_SLOTS: usize = 64;
 
-/// Size of the coordination region. Only the first `SLOT_BASE + 8 * MAX_SLOTS` bytes are used.
+/// Size of the coordination region. Only the words below `SLOT_BASE + 32 * MAX_SLOTS` are used.
 const REGION_LEN: usize = 4096;
 const MAGIC: u64 = 0x524F_4F4D_434F_4F52; // "ROOMCOOR"
 const NONE: u64 = u64::MAX;
+/// Written by the lease holder over a reader's read word when the reader is older than
+/// the age limit. Above every real LSN, so the minimum computations skip it.
+const EXPIRED: u64 = u64::MAX - 1;
 const MAGIC_AT: usize = 0;
 const STABLE_AT: usize = 8;
-const HORIZON_AT: usize = 16;
+const PURGE_HORIZON_AT: usize = 16;
+const READ_HORIZON_AT: usize = 24;
 const SLOT_BASE: usize = 64;
+/// Offsets within a slot: the purge snapshot, the read snapshot, and the monotonic time
+/// at which the read snapshot was pinned.
+const PURGE_WORD: usize = 0;
+const READ_WORD: usize = 8;
+const STARTED_WORD: usize = 16;
 
-fn slot_at(index: usize) -> usize {
-    SLOT_BASE + 8 * index
+fn slot_word(index: usize, which: usize) -> usize {
+    SLOT_BASE + 32 * index + which
 }
 
 /// This process's attachment to a database's coordination state.
@@ -50,12 +61,17 @@ pub(crate) struct Coord<V: Vfs> {
     /// A handle to every slot file. The handle at `slot` holds this process's lock.
     slots: Vec<V::File>,
     slot: usize,
+    /// Age, in monotonic nanoseconds, after which a reader's pin is expired. Only the
+    /// lease holder uses it.
+    max_age: u64,
 }
 
 impl<V: Vfs> Coord<V> {
-    /// Attaches to the coordination state of the database at `path`, creating any of its
-    /// files that are missing, and claims a free slot. Call only while holding the write lease.
-    pub(crate) fn attach(vfs: &V, path: &str) -> Result<Self> {
+    /// Attaches as the lease holder: creates any missing files, initializes the region
+    /// if it is not valid, resets both horizons, and claims a free slot. Readers pinned
+    /// for longer than `max_age` nanoseconds are expired by this handle's sweeps. Call
+    /// only while holding the write lease.
+    pub(crate) fn attach(vfs: &V, path: &str, max_age: u64) -> Result<Self> {
         let shm_name = format!("{path}-shm");
         let mut shm = if vfs.exists(&shm_name)? {
             vfs.open(&shm_name)?
@@ -80,67 +96,185 @@ impl<V: Vfs> Coord<V> {
         if region.atomic_u64(MAGIC_AT).load(SeqCst) != MAGIC {
             // A fresh or lost region: no process can hold a snapshot in it.
             for index in 0..MAX_SLOTS {
-                region.atomic_u64(slot_at(index)).store(NONE, SeqCst);
+                for which in [PURGE_WORD, READ_WORD] {
+                    region
+                        .atomic_u64(slot_word(index, which))
+                        .store(NONE, SeqCst);
+                }
             }
             region.atomic_u64(STABLE_AT).store(0, SeqCst);
-            region.atomic_u64(HORIZON_AT).store(0, SeqCst);
             region.atomic_u64(MAGIC_AT).store(MAGIC, SeqCst);
         }
+        // The stable LSN can move backwards after a recovery cuts a torn tail, so no
+        // horizon from an earlier run can be trusted. Both start at zero.
+        region.atomic_u64(PURGE_HORIZON_AT).store(0, SeqCst);
+        region.atomic_u64(READ_HORIZON_AT).store(0, SeqCst);
 
-        let mut slot = None;
-        for (index, handle) in slots.iter_mut().enumerate() {
-            match handle.lock(LockMode::Exclusive) {
-                Ok(()) => {
-                    slot = Some(index);
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let Some(slot) = slot else {
-            return Err(Error::TooManyProcesses);
-        };
-        region.atomic_u64(slot_at(slot)).store(NONE, SeqCst);
-        Ok(Self {
+        let slot = claim(&mut slots)?;
+        let coord = Self {
             region,
             slots,
             slot,
-        })
+            max_age,
+        };
+        coord.clear_snapshot();
+        Ok(coord)
+    }
+
+    /// Attaches as a reader beside a writer. Creates nothing: the database's files must
+    /// exist, and a writer must have initialized the coordination region.
+    pub(crate) fn attach_reader(vfs: &V, path: &str) -> Result<Self> {
+        let shm_name = format!("{path}-shm");
+        if !vfs.exists(&shm_name)? {
+            return Err(Error::Corrupt(
+                "coordination file is missing; open the database for writing first".into(),
+            ));
+        }
+        let mut shm = vfs.open(&shm_name)?;
+        let region = shm.map_shared(REGION_LEN)?;
+        drop(shm);
+        if region.atomic_u64(MAGIC_AT).load(SeqCst) != MAGIC {
+            return Err(Error::Corrupt(
+                "coordination file is not initialized; open the database for writing first".into(),
+            ));
+        }
+
+        let mut slots = Vec::with_capacity(MAX_SLOTS);
+        for index in 0..MAX_SLOTS {
+            slots.push(vfs.open(&slot_name(path, index))?);
+        }
+        let slot = claim(&mut slots)?;
+        let coord = Self {
+            region,
+            slots,
+            slot,
+            // A reader never sweeps, so its limit is never used.
+            max_age: u64::MAX,
+        };
+        coord.clear_snapshot();
+        Ok(coord)
     }
 
     /// Records that every transaction committed before `lsn` is complete and no operation
-    /// is half-logged. Used at open and after each commit or rollback.
+    /// is half-logged. Used at open and after each commit, rollback and checkpoint.
     pub(crate) fn set_stable(&self, lsn: u64) {
         self.region.atomic_u64(STABLE_AT).store(lsn, SeqCst);
     }
 
-    /// Publishes the LSN of this process's oldest live snapshot, so the lease holder's
-    /// horizon stays at or below it. The LSN must be at or above the current horizon;
-    /// the lease holder only ever moves the horizon up to the stable LSN, which a snapshot
-    /// taken now cannot be below.
+    /// Publishes the LSN of this process's oldest in-process snapshot, so purge keeps
+    /// what it reads. Checkpoints ignore it: they never affect in-process readers.
     pub(crate) fn publish_snapshot(&self, lsn: u64) {
         self.region
-            .atomic_u64(slot_at(self.slot))
+            .atomic_u64(slot_word(self.slot, PURGE_WORD))
             .store(lsn, SeqCst);
     }
 
-    /// Withdraws this process's snapshot from the slot.
-    pub(crate) fn clear_snapshot(&self) {
-        self.region
-            .atomic_u64(slot_at(self.slot))
-            .store(NONE, SeqCst);
+    /// Pins a snapshot at the stable LSN for a reader in this process, publishing it for
+    /// both purge and checkpoints. Returns the snapshot's LSN. Retries until both
+    /// horizons are at or below it, so the data file and the undo area still hold what it reads.
+    pub(crate) fn pin_snapshot(&self) -> u64 {
+        let started = self.now();
+        loop {
+            let snapshot = self.region.atomic_u64(STABLE_AT).load(SeqCst);
+            self.region
+                .atomic_u64(slot_word(self.slot, STARTED_WORD))
+                .store(started, SeqCst);
+            self.region
+                .atomic_u64(slot_word(self.slot, PURGE_WORD))
+                .store(snapshot, SeqCst);
+            self.region
+                .atomic_u64(slot_word(self.slot, READ_WORD))
+                .store(snapshot, SeqCst);
+            let purge = self.region.atomic_u64(PURGE_HORIZON_AT).load(SeqCst);
+            let read = self.region.atomic_u64(READ_HORIZON_AT).load(SeqCst);
+            if purge <= snapshot && read <= snapshot {
+                return snapshot;
+            }
+        }
     }
 
-    /// Computes and publishes a new horizon: the lowest LSN any live process may read at,
-    /// capped at the stable LSN. Call only while holding the write lease, before purge.
-    pub(crate) fn horizon(&mut self) -> Result<u64> {
-        let mut candidate = self.min_snapshot()?;
+    /// Withdraws this process's snapshots from both words.
+    pub(crate) fn clear_snapshot(&self) {
+        for which in [PURGE_WORD, READ_WORD] {
+            self.region
+                .atomic_u64(slot_word(self.slot, which))
+                .store(NONE, SeqCst);
+        }
+    }
+
+    /// Whether this process's read snapshot is still `snapshot`. It stops being so when
+    /// the lease holder expires the pin, so readers check it before and after each read.
+    pub(crate) fn pin_valid(&self, snapshot: u64) -> bool {
+        self.region
+            .atomic_u64(slot_word(self.slot, READ_WORD))
+            .load(SeqCst)
+            == snapshot
+    }
+
+    /// Current monotonic time, from the same clock every process uses.
+    fn now(&self) -> u64 {
+        self.slots[self.slot].monotonic_nanos()
+    }
+
+    /// Expires every reader pinned for longer than the age limit. Each pin is replaced
+    /// by `EXPIRED` with a compare-and-swap, so a pin a reader has just taken is never
+    /// cleared by mistake. The purge word is withdrawn the same way.
+    fn expire_stale(&self) {
+        let now = self.now();
+        for index in 0..MAX_SLOTS {
+            let read_at = slot_word(index, READ_WORD);
+            let read = self.region.atomic_u64(read_at).load(SeqCst);
+            if read >= EXPIRED {
+                continue;
+            }
+            let started = self
+                .region
+                .atomic_u64(slot_word(index, STARTED_WORD))
+                .load(SeqCst);
+            if now.saturating_sub(started) <= self.max_age {
+                continue;
+            }
+            let expired = self
+                .region
+                .atomic_u64(read_at)
+                .compare_exchange(read, EXPIRED, SeqCst, SeqCst)
+                .is_ok();
+            if expired {
+                let purge_at = slot_word(index, PURGE_WORD);
+                let purge = self.region.atomic_u64(purge_at).load(SeqCst);
+                if purge < EXPIRED {
+                    let _ = self
+                        .region
+                        .atomic_u64(purge_at)
+                        .compare_exchange(purge, NONE, SeqCst, SeqCst);
+                }
+            }
+        }
+    }
+
+    /// Computes and publishes the purge horizon, after expiring stale readers. Call only
+    /// while holding the write lease.
+    pub(crate) fn purge_horizon(&mut self) -> Result<u64> {
+        self.expire_stale();
+        self.horizon(PURGE_WORD, PURGE_HORIZON_AT)
+    }
+
+    /// Computes and publishes the read horizon, after expiring stale readers: a checkpoint
+    /// may write the data file only if this is at or above the stable LSN. Call only while
+    /// holding the write lease.
+    pub(crate) fn read_horizon(&mut self) -> Result<u64> {
+        self.expire_stale();
+        self.horizon(READ_WORD, READ_HORIZON_AT)
+    }
+
+    /// Lowest published snapshot in `which`, capped at the stable LSN, stored in `horizon_at`.
+    fn horizon(&mut self, which: usize, horizon_at: usize) -> Result<u64> {
+        let mut candidate = self.lowest(which)?;
         loop {
-            self.region.atomic_u64(HORIZON_AT).store(candidate, SeqCst);
-            // A reader that published after the scan above either sees this horizon or
-            // is seen by the rescan. Lower the candidate for any reader below it.
-            let rescan = self.min_snapshot()?;
+            self.region.atomic_u64(horizon_at).store(candidate, SeqCst);
+            // A process that published after the scan above either sees this horizon
+            // or is seen by the rescan. Lower the candidate for any snapshot below it.
+            let rescan = self.lowest(which)?;
             if rescan >= candidate {
                 return Ok(candidate);
             }
@@ -148,12 +282,12 @@ impl<V: Vfs> Coord<V> {
         }
     }
 
-    /// The lowest snapshot published by a live process, capped at the stable LSN.
-    fn min_snapshot(&mut self) -> Result<u64> {
+    /// Lowest snapshot published in `which` by a live process, capped at the stable LSN.
+    fn lowest(&mut self, which: usize) -> Result<u64> {
         let mut lowest = self.region.atomic_u64(STABLE_AT).load(SeqCst);
         for index in 0..MAX_SLOTS {
-            let value = self.region.atomic_u64(slot_at(index)).load(SeqCst);
-            if value == NONE || value >= lowest {
+            let value = self.region.atomic_u64(slot_word(index, which)).load(SeqCst);
+            if value >= EXPIRED || value >= lowest {
                 continue;
             }
             if index == self.slot || self.is_live(index)? {
@@ -180,11 +314,21 @@ impl<V: Vfs> Coord<V> {
 
 impl<V: Vfs> Drop for Coord<V> {
     fn drop(&mut self) {
-        // Clear the slot before the lock goes, so no reader treats a freed slot as live.
-        self.region
-            .atomic_u64(slot_at(self.slot))
-            .store(NONE, SeqCst);
+        // Clear the words before the lock goes, so no process treats a freed slot as live.
+        self.clear_snapshot();
     }
+}
+
+/// Takes the first free slot whose lock this process can get.
+fn claim<F: VfsFile>(slots: &mut [F]) -> Result<usize> {
+    for (index, handle) in slots.iter_mut().enumerate() {
+        match handle.lock(LockMode::Exclusive) {
+            Ok(()) => return Ok(index),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::TooManyProcesses)
 }
 
 /// Name of a process slot's lock file.
@@ -206,8 +350,15 @@ mod tests {
     use super::*;
     use roomdb_sim::{CrashMode, SimVfs};
 
+    /// The age limit the tests use: 100 simulated nanoseconds.
+    const AGE: u64 = 100;
+
     fn attach(vfs: &SimVfs) -> Result<Coord<SimVfs>> {
-        Coord::attach(vfs, "db")
+        Coord::attach(vfs, "db", AGE)
+    }
+
+    fn attach_reader(vfs: &SimVfs) -> Result<Coord<SimVfs>> {
+        Coord::attach_reader(vfs, "db")
     }
 
     #[test]
@@ -242,7 +393,8 @@ mod tests {
         let vfs = SimVfs::new();
         let mut w = attach(&vfs).unwrap();
         w.set_stable(100);
-        assert_eq!(w.horizon().unwrap(), 100);
+        assert_eq!(w.purge_horizon().unwrap(), 100);
+        assert_eq!(w.read_horizon().unwrap(), 100);
     }
 
     #[test]
@@ -253,9 +405,9 @@ mod tests {
         w.set_stable(100);
         r.publish_snapshot(100);
         w.set_stable(200);
-        assert_eq!(w.horizon().unwrap(), 100);
+        assert_eq!(w.purge_horizon().unwrap(), 100);
         r.clear_snapshot();
-        assert_eq!(w.horizon().unwrap(), 200);
+        assert_eq!(w.purge_horizon().unwrap(), 200);
     }
 
     #[test]
@@ -267,9 +419,34 @@ mod tests {
         w.set_stable(300);
         a.publish_snapshot(150);
         b.publish_snapshot(120);
-        assert_eq!(w.horizon().unwrap(), 120);
+        assert_eq!(w.purge_horizon().unwrap(), 120);
         b.clear_snapshot();
-        assert_eq!(w.horizon().unwrap(), 150);
+        assert_eq!(w.purge_horizon().unwrap(), 150);
+    }
+
+    #[test]
+    fn in_process_snapshots_do_not_hold_the_read_horizon() {
+        let vfs = SimVfs::new();
+        let mut w = attach(&vfs).unwrap();
+        let a = attach(&vfs).unwrap();
+        w.set_stable(100);
+        a.publish_snapshot(40);
+        assert_eq!(w.read_horizon().unwrap(), 100);
+        assert_eq!(w.purge_horizon().unwrap(), 40);
+    }
+
+    #[test]
+    fn pinned_reader_holds_both_horizons() {
+        let vfs = SimVfs::new();
+        let mut w = attach(&vfs).unwrap();
+        let r = attach_reader(&vfs).unwrap();
+        w.set_stable(100);
+        assert_eq!(r.pin_snapshot(), 100);
+        w.set_stable(200);
+        assert_eq!(w.read_horizon().unwrap(), 100);
+        assert_eq!(w.purge_horizon().unwrap(), 100);
+        r.clear_snapshot();
+        assert_eq!(w.read_horizon().unwrap(), 200);
     }
 
     #[test]
@@ -279,10 +456,10 @@ mod tests {
         let r = attach(&vfs).unwrap();
         w.set_stable(100);
         r.publish_snapshot(100);
-        // Every process dies in a crash: the reader's lock goes, its value stays.
+        // Every process dies in a crash: the reader's lock goes, its word stays.
         vfs.crash(CrashMode::DropUnsynced);
         w.set_stable(200);
-        assert_eq!(w.horizon().unwrap(), 200);
+        assert_eq!(w.purge_horizon().unwrap(), 200);
         std::mem::forget(r);
     }
 
@@ -294,8 +471,58 @@ mod tests {
         drop(w);
         vfs.crash(CrashMode::DropUnsynced);
         let mut again = attach(&vfs).unwrap();
-        assert_eq!(again.horizon().unwrap(), 0);
-        assert_eq!(again.min_snapshot().unwrap(), 0);
+        assert_eq!(again.purge_horizon().unwrap(), 0);
+        assert_eq!(again.read_horizon().unwrap(), 0);
+    }
+
+    #[test]
+    fn reader_cannot_attach_before_a_writer_initializes_the_region() {
+        let vfs = SimVfs::new();
+        let mut f = vfs.create("db-shm").unwrap();
+        f.write_at(&[0u8; 8], 0).unwrap();
+        assert!(matches!(attach_reader(&vfs), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn reader_older_than_the_limit_stops_holding_the_horizons() {
+        let vfs = SimVfs::new();
+        let mut w = attach(&vfs).unwrap();
+        let r = attach_reader(&vfs).unwrap();
+        w.set_stable(50);
+        assert_eq!(r.pin_snapshot(), 50);
+        vfs.advance_clock(AGE + 1);
+        w.set_stable(200);
+        assert_eq!(w.read_horizon().unwrap(), 200);
+        assert_eq!(w.purge_horizon().unwrap(), 200);
+        assert!(!r.pin_valid(50), "the reader must see its pin is gone");
+    }
+
+    #[test]
+    fn reader_within_the_limit_still_holds_the_horizons() {
+        let vfs = SimVfs::new();
+        let mut w = attach(&vfs).unwrap();
+        let r = attach_reader(&vfs).unwrap();
+        w.set_stable(50);
+        r.pin_snapshot();
+        vfs.advance_clock(AGE);
+        w.set_stable(200);
+        assert_eq!(w.read_horizon().unwrap(), 50);
+        assert!(r.pin_valid(50));
+    }
+
+    #[test]
+    fn expired_reader_can_pin_again() {
+        let vfs = SimVfs::new();
+        let mut w = attach(&vfs).unwrap();
+        let r = attach_reader(&vfs).unwrap();
+        w.set_stable(50);
+        r.pin_snapshot();
+        vfs.advance_clock(AGE + 1);
+        w.set_stable(200);
+        w.read_horizon().unwrap();
+        assert_eq!(r.pin_snapshot(), 200);
+        assert!(r.pin_valid(200));
+        assert_eq!(w.read_horizon().unwrap(), 200);
     }
 
     #[test]
@@ -307,6 +534,6 @@ mod tests {
         // A snapshot begun after the last commit is above the stable LSN; the horizon
         // stays at the stable LSN, which is equivalent because nothing commits in between.
         r.publish_snapshot(20);
-        assert_eq!(w.horizon().unwrap(), 10);
+        assert_eq!(w.purge_horizon().unwrap(), 10);
     }
 }

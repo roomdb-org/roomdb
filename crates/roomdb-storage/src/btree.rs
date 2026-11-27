@@ -37,7 +37,7 @@ pub struct BTree<V: Vfs> {
     eng: Engine<V::File>,
     /// The write lease. Holding this handle's exclusive lock makes this process the only writer.
     /// Held only to keep the lock: the lease ends when this handle closes.
-    _lease: V::File,
+    _lease: Option<V::File>,
     /// Which open transaction holds each key.
     locks: BTreeMap<Vec<u8>, TxnId>,
     /// The keys each open transaction holds, for release at its end.
@@ -99,23 +99,50 @@ fn companion_names(path: &str) -> [String; 4] {
     ]
 }
 
+/// How long a reader may hold a snapshot before the writer expires it, unless the
+/// database was created with another limit: ten minutes, in nanoseconds.
+pub const DEFAULT_MAX_READER_AGE_NANOS: u64 = 10 * 60 * 1_000_000_000;
+
 impl<V: Vfs> BTree<V> {
-    /// Creates a new database. Fails if any of its files already exists.
+    /// Creates a new database with the default reader age limit. Fails if any of its
+    /// files already exists.
     pub fn create(vfs: &V, path: &str, page_size: u32, cache_pages: usize) -> Result<Self> {
+        Self::create_with_max_reader_age(
+            vfs,
+            path,
+            page_size,
+            cache_pages,
+            DEFAULT_MAX_READER_AGE_NANOS,
+        )
+    }
+
+    /// Creates a new database. `max_reader_age_nanos` is how long a reader in another
+    /// process may keep a snapshot before the writer expires it. It is stored in the
+    /// file, so every process agrees on it. Fails if any of the files already exists.
+    pub fn create_with_max_reader_age(
+        vfs: &V,
+        path: &str,
+        page_size: u32,
+        cache_pages: usize,
+        max_reader_age_nanos: u64,
+    ) -> Result<Self> {
         let size = check_page_size(page_size)?;
+        if max_reader_age_nanos == 0 {
+            return Err(Error::BadReaderAge);
+        }
         let [data, wal, ctl, lock] = companion_names(path);
         let mut lease = vfs.create(&lock)?;
         lease.lock(LockMode::Exclusive).map_err(lock_error)?;
         let data = vfs.create(&data)?;
         let wal = vfs.create(&wal)?;
         let ctl = vfs.create(&ctl)?;
-        let coord = Coord::attach(vfs, path)?;
+        let coord = Coord::attach(vfs, path, max_reader_age_nanos)?;
         vfs.sync_dir(parent_dir(path))?;
-        let eng = Engine::create(data, wal, ctl, size, cache_pages)?;
+        let eng = Engine::create(data, wal, ctl, size, cache_pages, max_reader_age_nanos)?;
         coord.set_stable(eng.log_end());
         Ok(Self {
             eng,
-            _lease: lease,
+            _lease: Some(lease),
             locks: BTreeMap::new(),
             held: BTreeMap::new(),
             read_only: BTreeSet::new(),
@@ -133,10 +160,11 @@ impl<V: Vfs> BTree<V> {
         let data = vfs.open(&data)?;
         let wal = vfs.open(&wal)?;
         let ctl = vfs.open(&ctl)?;
-        let coord = Coord::attach(vfs, path)?;
+        let eng = Engine::open(data, wal, ctl, cache_pages)?;
+        let coord = Coord::attach(vfs, path, eng.max_reader_age())?;
         let mut tree = Self {
-            eng: Engine::open(data, wal, ctl, cache_pages)?,
-            _lease: lease,
+            eng,
+            _lease: Some(lease),
             locks: BTreeMap::new(),
             held: BTreeMap::new(),
             read_only: BTreeSet::new(),
@@ -147,13 +175,51 @@ impl<V: Vfs> BTree<V> {
         for (txn, _) in losers {
             tree.rollback(txn)?;
         }
-        tree.eng.checkpoint()?;
-        tree.coord.set_stable(tree.eng.log_end());
+        tree.checkpoint()?;
         Ok(tree)
+    }
+
+    /// Opens a database read-only, beside a writer that may be running. Nothing is
+    /// recovered or written. Reads go through snapshots: [`BTree::begin_snapshot`]
+    /// takes one at the latest committed point, and [`BTree::get`] reads it.
+    pub fn open_read_only(vfs: &V, path: &str, cache_pages: usize) -> Result<Self> {
+        let [data, wal, ctl, _lock] = companion_names(path);
+        let data = vfs.open(&data)?;
+        let wal = vfs.open(&wal)?;
+        let ctl = vfs.open(&ctl)?;
+        let coord = Coord::attach_reader(vfs, path)?;
+        Ok(Self {
+            eng: Engine::open_reader(data, wal, ctl, cache_pages)?,
+            _lease: None,
+            locks: BTreeMap::new(),
+            held: BTreeMap::new(),
+            read_only: BTreeSet::new(),
+            coord,
+        })
+    }
+
+    /// How long a reader may hold a snapshot before it is expired, in nanoseconds.
+    pub fn max_reader_age_nanos(&self) -> u64 {
+        self.eng.max_reader_age()
+    }
+
+    /// Whether this handle was opened read-only.
+    pub fn is_read_only(&self) -> bool {
+        self.eng.is_reader()
+    }
+
+    /// Fails on a read-only handle. Every change to the database goes through here.
+    fn writable(&self) -> Result<()> {
+        if self.is_read_only() {
+            Err(Error::ReadOnlyDatabase)
+        } else {
+            Ok(())
+        }
     }
 
     /// Starts a transaction and returns its id.
     pub fn begin(&mut self) -> Result<TxnId> {
+        self.writable()?;
         self.eng.begin()
     }
 
@@ -166,38 +232,81 @@ impl<V: Vfs> BTree<V> {
     /// Starts a read-only snapshot transaction. Its reads see exactly the data
     /// committed before it began, and never wait for or conflict with writers.
     pub fn begin_snapshot(&mut self) -> Result<TxnId> {
+        if self.is_read_only() {
+            // One snapshot at a time: the pin is a single slot.
+            if !self.read_only.is_empty() {
+                return Err(Error::TransactionActive);
+            }
+            let at = self.coord.pin_snapshot();
+            return match self.eng.begin_snapshot(at) {
+                Ok(txn) => {
+                    self.read_only.insert(txn);
+                    Ok(txn)
+                }
+                Err(e) => {
+                    self.coord.clear_snapshot();
+                    Err(e)
+                }
+            };
+        }
         let txn = self.eng.begin()?;
         self.read_only.insert(txn);
         self.publish_snapshots();
         Ok(txn)
     }
 
-    /// Commits a transaction. Returns once its changes are durable.
+    /// Commits a transaction. Returns once its changes are durable. On a read-only
+    /// handle, ends a snapshot instead.
     pub fn commit(&mut self, txn: TxnId) -> Result<()> {
+        if self.is_read_only() {
+            return self.end_reader_snapshot(txn);
+        }
         self.eng.commit(txn)?;
         self.read_only.remove(&txn);
         self.release(txn);
-        self.end_operation();
-        Ok(())
+        self.end_operation()
     }
 
-    /// Undoes a transaction's changes and ends it.
+    /// Undoes a transaction's changes and ends it. On a read-only handle, ends a snapshot.
     pub fn rollback(&mut self, txn: TxnId) -> Result<()> {
+        if self.is_read_only() {
+            return self.end_reader_snapshot(txn);
+        }
         let last = self.eng.last_of(txn)?;
         self.undo_chain(txn, last, 0)?;
         self.eng.abort(txn)?;
         self.eng.reload_header()?;
         self.read_only.remove(&txn);
         self.release(txn);
-        self.end_operation();
+        self.end_operation()
+    }
+
+    /// Ends a snapshot taken on a read-only handle and lets the writer move on.
+    fn end_reader_snapshot(&mut self, txn: TxnId) -> Result<()> {
+        if !self.read_only.remove(&txn) {
+            return Err(Error::NoTransaction);
+        }
+        self.eng.end_snapshot(txn);
+        self.coord.clear_snapshot();
         Ok(())
     }
 
     /// Called when a transaction ends: the log is at an operation boundary, so readers
     /// may take their snapshot here, and the oldest live snapshot is republished.
-    fn end_operation(&self) {
+    fn end_operation(&mut self) -> Result<()> {
         self.coord.set_stable(self.eng.log_end());
         self.publish_snapshots();
+        self.maybe_checkpoint()
+    }
+
+    /// Checkpoints once the dirty pages have outgrown the cache. Called only at
+    /// operation boundaries, so the data file never holds half an operation.
+    fn maybe_checkpoint(&mut self) -> Result<()> {
+        if self.eng.checkpoint_due() {
+            self.checkpoint()
+        } else {
+            Ok(())
+        }
     }
 
     /// Publishes this process's oldest live snapshot to the coordination file, or
@@ -210,7 +319,18 @@ impl<V: Vfs> BTree<V> {
     }
 
     /// Writes a checkpoint, which bounds how much log recovery must replay.
+    ///
+    /// The data file is overwritten only if every reader in another process is at or
+    /// past this point. A reader older than it still reads the old pages, so while one
+    /// is open the checkpoint writes nothing and returns `Ok`. The next call tries again.
     pub fn checkpoint(&mut self) -> Result<()> {
+        self.writable()?;
+        // Between operations, so the log end is a consistent point for readers.
+        let at = self.eng.log_end();
+        self.coord.set_stable(at);
+        if self.coord.read_horizon()? < at {
+            return Ok(());
+        }
         self.eng.checkpoint()
     }
 
@@ -232,10 +352,37 @@ impl<V: Vfs> BTree<V> {
     /// Returns the value stored under `key`, if any. Locks the key for `txn`.
     pub fn get(&mut self, txn: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
         if self.read_only.contains(&txn) {
-            return self.snapshot_get(txn, key);
+            return self.read_snapshot(txn, key);
+        }
+        if self.is_read_only() {
+            // A read-only handle has no locking transactions, only snapshots.
+            return Err(Error::NoTransaction);
         }
         self.lock(txn, key)?;
         self.get_raw(key)
+    }
+
+    /// Reads `key` in a snapshot. On a read-only handle the pin must hold before and
+    /// after the read. If the writer expired it, the snapshot ends and the read fails,
+    /// so a page the checkpoint overwrote is never returned.
+    fn read_snapshot(&mut self, txn: TxnId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if !self.is_read_only() {
+            return self.snapshot_get(txn, key);
+        }
+        if !self.coord.pin_valid(txn) {
+            return self.expire_snapshot(txn);
+        }
+        let value = self.snapshot_get(txn, key);
+        if !self.coord.pin_valid(txn) {
+            return self.expire_snapshot(txn);
+        }
+        value
+    }
+
+    /// Ends a snapshot whose pin the writer expired, so this handle can begin another.
+    fn expire_snapshot(&mut self, txn: TxnId) -> Result<Option<Vec<u8>>> {
+        self.end_reader_snapshot(txn)?;
+        Err(Error::SnapshotTooOld)
     }
 
     /// The value of `key` as of the snapshot `reader` began with. Walks the versions
@@ -263,6 +410,7 @@ impl<V: Vfs> BTree<V> {
 
     /// Inserts `key`, or replaces its value. Locks the key for `txn`.
     pub fn put(&mut self, txn: TxnId, key: &[u8], value: &[u8]) -> Result<()> {
+        self.writable()?;
         if self.read_only.contains(&txn) {
             return Err(Error::ReadOnlyTransaction);
         }
@@ -285,7 +433,8 @@ impl<V: Vfs> BTree<V> {
             self.undo_to(txn, start)?;
             return Err(e);
         }
-        self.eng.log_op(txn, key, old, start)
+        self.eng.log_op(txn, key, old, start)?;
+        self.maybe_checkpoint()
     }
 
     /// Removes `key`. Returns whether it was present. Locks the key for `txn`.
@@ -293,6 +442,7 @@ impl<V: Vfs> BTree<V> {
     /// The entry stays as a tombstone version, so the old value remains reachable
     /// through the undo area.
     pub fn delete(&mut self, txn: TxnId, key: &[u8]) -> Result<bool> {
+        self.writable()?;
         if self.read_only.contains(&txn) {
             return Err(Error::ReadOnlyTransaction);
         }
@@ -309,6 +459,7 @@ impl<V: Vfs> BTree<V> {
             return Err(e);
         }
         self.eng.log_op(txn, key, old, start)?;
+        self.maybe_checkpoint()?;
         Ok(true)
     }
 
@@ -389,8 +540,9 @@ impl<V: Vfs> BTree<V> {
     /// Purge runs as one transaction with nothing interleaved, so a crash mid-purge
     /// undoes it cleanly.
     pub fn purge(&mut self) -> Result<PurgeStats> {
+        self.writable()?;
         let readers: Vec<TxnId> = self.read_only.iter().copied().collect();
-        let horizon = self.coord.horizon()?;
+        let horizon = self.coord.purge_horizon()?;
         let mut stats = PurgeStats::default();
         let txn = self.eng.begin()?;
 

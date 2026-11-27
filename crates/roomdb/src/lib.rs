@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 pub use roomdb_common::{Error, Result, Vfs, VfsFile};
 pub use roomdb_storage::os::{OsFile, OsVfs, SystemClock};
@@ -44,6 +45,10 @@ pub struct Options {
     pub page_size: u32,
     /// Pages held in memory. Minimum 2; larger values trade memory for fewer reads.
     pub cache_pages: usize,
+    /// How long a snapshot read by another process may stay open before the writer
+    /// expires it, so it cannot block checkpoints for longer than this. Used only when
+    /// creating: the value is stored in the file. Default ten minutes.
+    pub max_reader_age: Duration,
 }
 
 impl Default for Options {
@@ -51,6 +56,7 @@ impl Default for Options {
         Self {
             page_size: 8192,
             cache_pages: 1024,
+            max_reader_age: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -86,7 +92,14 @@ fn lock<V: Vfs>(tree: &Mutex<BTree<V>>) -> MutexGuard<'_, BTree<V>> {
 impl<V: Vfs> Database<V> {
     /// Creates a new database. Fails if any of its files already exist.
     pub fn create(vfs: &V, path: &str, options: Options) -> Result<Self> {
-        let tree = BTree::create(vfs, path, options.page_size, options.cache_pages)?;
+        let max_age = u64::try_from(options.max_reader_age.as_nanos()).unwrap_or(u64::MAX);
+        let tree = BTree::create_with_max_reader_age(
+            vfs,
+            path,
+            options.page_size,
+            options.cache_pages,
+            max_age,
+        )?;
         Ok(Self {
             tree: Arc::new(Mutex::new(tree)),
         })
@@ -266,7 +279,21 @@ mod tests {
         Options {
             page_size: 4096,
             cache_pages: 4,
+            ..Options::default()
         }
+    }
+
+    #[test]
+    fn zero_reader_age_limit_is_refused() {
+        let vfs = SimVfs::new();
+        let options = Options {
+            max_reader_age: Duration::ZERO,
+            ..small()
+        };
+        assert!(matches!(
+            Database::create(&vfs, "db", options),
+            Err(Error::BadReaderAge)
+        ));
     }
 
     #[test]
