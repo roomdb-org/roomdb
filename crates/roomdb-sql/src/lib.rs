@@ -1,9 +1,13 @@
-//! RoomDB SQL, phase 1: parsing the v1 SQL subset into RoomDB's own AST.
+//! RoomDB SQL: parsing the v1 SQL subset into RoomDB's own AST, and binding that AST against a
+//! catalog.
 //!
-//! [`parse`] takes a script and returns one [`ast::Statement`] per statement. It does not bind
-//! names, plan, or execute. Parsing uses sqlparser-rs (pinned) with a RoomDB dialect, and the
-//! sqlparser AST is lowered into [`ast`] inside a single module. Anything outside the subset is
-//! refused with [`Error::Unsupported`], which names the construct.
+//! [`parse`] takes a script and returns one [`ast::Statement`] per statement. Parsing uses
+//! sqlparser-rs (pinned) with a RoomDB dialect, and the sqlparser AST is lowered into [`ast`]
+//! inside a single module. Anything outside the subset is refused with [`Error::Unsupported`],
+//! which names the construct.
+//!
+//! [`bind`] resolves the names of a parsed statement against a [`Catalog`], type-checks it, and
+//! returns a [`bound::BoundStatement`]. It does not change the catalog, plan, or execute.
 //!
 //! ```
 //! use roomdb_sql::{ast::Statement, parse};
@@ -16,6 +20,33 @@
 
 mod assignment;
 pub mod ast;
+mod bind;
+mod bind_ddl;
+mod bind_dml;
+mod bind_expr;
+mod bind_select;
+mod bind_support;
+mod bind_types;
+pub mod bound;
+mod bound_assignment;
+mod bound_constraint;
+mod bound_create_index;
+mod bound_create_table;
+mod bound_delete;
+mod bound_drop_index;
+mod bound_drop_table;
+mod bound_expr;
+mod bound_expr_kind;
+mod bound_from;
+mod bound_insert;
+mod bound_join;
+mod bound_relation;
+mod bound_select;
+mod bound_select_item;
+mod bound_statement;
+mod bound_update;
+mod catalog;
+mod column;
 mod column_def;
 mod create_index;
 mod create_table;
@@ -26,17 +57,51 @@ mod drop_table;
 mod error;
 mod foreign_key;
 mod from_clause;
+mod in_memory_catalog;
+mod index;
 mod insert;
 mod join;
 mod order_by_item;
 mod parse;
 mod position;
 mod room_db_dialect;
+mod scope;
 mod select;
+mod table;
 mod table_ref;
 mod update;
 
+pub use catalog::Catalog;
+pub use column::Column;
 pub use error::{Error, Position, Result};
+pub use in_memory_catalog::InMemoryCatalog;
+pub use index::Index;
+pub use table::Table;
+
+/// Binds one parsed statement against a catalog.
+///
+/// Every column reference is resolved to a position in its relation, every expression gets a
+/// type, and the statement is checked against the catalog. Transaction control statements have no
+/// names to bind and come back unchanged.
+///
+/// The result is valid only for the catalog it was bound against. A later step that changes the
+/// catalog must bind again.
+///
+/// # Errors
+///
+/// - [`Error::UnknownTable`], [`Error::UnknownIndex`], [`Error::UnknownColumn`] when a name is not
+///   in the catalog or in scope.
+/// - [`Error::AmbiguousColumn`] when an unqualified column name matches two relations.
+/// - [`Error::DuplicateRelation`], [`Error::DuplicateColumn`], [`Error::TableExists`] and
+///   [`Error::IndexExists`] when a name is given twice or already exists.
+/// - [`Error::TypeMismatch`] when an expression or value has a type the context does not accept.
+/// - [`Error::ArityMismatch`] when an `INSERT` row has the wrong number of values.
+/// - [`Error::InvalidDefinition`] when a table definition is not well formed.
+/// - [`Error::Unsupported`] when the statement uses a construct the executor does not support yet.
+///   The error names the construct.
+pub fn bind(statement: &ast::Statement, catalog: &dyn Catalog) -> Result<bound::BoundStatement> {
+    bind::bind(statement, catalog)
+}
 
 /// Parses a script of `;`-separated statements in the v1 subset.
 ///

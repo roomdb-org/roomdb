@@ -22,6 +22,84 @@ pub enum Error {
     /// A literal in the text cannot be represented, such as an integer out of range.
     #[error("invalid literal: {0}")]
     InvalidLiteral(String),
+    /// The binder: a table name is not in the catalog.
+    #[error("unknown table `{name}`")]
+    UnknownTable {
+        /// The name as written (after identifier folding).
+        name: String,
+    },
+    /// The binder: an index name is not in the catalog.
+    #[error("unknown index `{name}`")]
+    UnknownIndex {
+        /// The name as written.
+        name: String,
+    },
+    /// The binder: a column reference matches no column in scope.
+    #[error("unknown column {}", column_text(.table, .name))]
+    UnknownColumn {
+        /// The qualifier as written, if any.
+        table: Option<String>,
+        /// The column name.
+        name: String,
+    },
+    /// The binder: an unqualified column name matches more than one relation in scope.
+    #[error("column reference `{name}` is ambiguous")]
+    AmbiguousColumn {
+        /// The column name.
+        name: String,
+    },
+    /// The binder: two relations in one FROM clause have the same qualifier.
+    #[error("table name `{name}` appears more than once in FROM; give one an alias")]
+    DuplicateRelation {
+        /// The repeated qualifier.
+        name: String,
+    },
+    /// The binder: a column is named more than once in one list (a table definition, an INSERT
+    /// column list, a SET list, or an index).
+    #[error("column `{name}` is given more than once")]
+    DuplicateColumn {
+        /// The repeated column name.
+        name: String,
+    },
+    /// The binder: `CREATE TABLE` names a table that already exists.
+    #[error("table `{name}` already exists")]
+    TableExists {
+        /// The table name.
+        name: String,
+    },
+    /// The binder: `CREATE INDEX` names an index that already exists.
+    #[error("index `{name}` already exists")]
+    IndexExists {
+        /// The index name.
+        name: String,
+    },
+    /// The binder: an expression or value has a type the context does not accept.
+    #[error("type mismatch in {context}: expected {expected}, found {found}")]
+    TypeMismatch {
+        /// Where the mismatch is, such as `WHERE` or `INSERT into column `id``.
+        context: String,
+        /// The type the context needs, by SQL name.
+        expected: String,
+        /// The type found, by SQL name.
+        found: String,
+    },
+    /// The binder: an `INSERT` row has a different number of values from the column list.
+    #[error("{context}: expected {expected} values per row, found {found}")]
+    ArityMismatch {
+        /// The statement, such as `INSERT`.
+        context: String,
+        /// The number of columns named.
+        expected: usize,
+        /// The number of values given.
+        found: usize,
+    },
+    /// The binder: a definition is not well formed, such as two primary keys or a foreign key
+    /// whose column counts differ.
+    #[error("invalid definition: {message}")]
+    InvalidDefinition {
+        /// What is wrong with the definition.
+        message: String,
+    },
 }
 
 /// Result type for this crate.
@@ -31,5 +109,12 @@ fn syntax_message(message: &str, position: &Option<Position>) -> String {
     match position {
         Some(p) => format!("syntax error at {p}: {message}"),
         None => format!("syntax error: {message}"),
+    }
+}
+
+fn column_text(table: &Option<String>, name: &str) -> String {
+    match table {
+        Some(table) => format!("`{table}.{name}`"),
+        None => format!("`{name}`"),
     }
 }
