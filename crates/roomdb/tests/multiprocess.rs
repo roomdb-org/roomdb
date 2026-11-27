@@ -11,7 +11,10 @@
 use std::io::{BufRead, BufReader};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
-use roomdb::{Database, Error, Options, OsVfs, ReadOnly};
+use std::time::Duration;
+
+use roomdb::{Database, Error, Options, OsVfs, ReadOnly, Snapshot, SystemClock};
+use roomdb_common::Clock;
 use tempfile::TempDir;
 
 const ROLE_VAR: &str = "ROOMDB_MP_ROLE";
@@ -25,8 +28,12 @@ const TRANSFERS: u32 = 200;
 /// The writer checkpoints this often, so readers get windows with no write transaction open.
 const CHECKPOINT_EVERY: u32 = 10;
 /// Snapshot attempts a reader makes before it gives up on a writer that is still running. It is a
-/// guard against a hung writer, not a budget: a refused attempt costs a few atomic loads, so a
-/// small budget can end the loop inside one checkpoint cycle, before the writer has finished.
+/// guard against a hung writer, not a budget. A refused attempt is cheap, so 100,000 attempts end
+/// within about 50 ms, while the bank writer runs for about 1.4 s alone and several seconds in the
+/// full binary. At 100,000 the bank reader gave up with the writer still running in every bank-only
+/// run, and in 4 of 6 full runs it had no snapshot at all. At 10,000,000 the cap is still reached
+/// in the full binary, with the expiry test running beside it: 2 of 4 runs used exactly the cap.
+/// The invariant is still checked on every snapshot taken, but those runs cover less of the writer.
 const MAX_SNAPSHOT_ATTEMPTS: u32 = 10_000_000;
 const LOSER_KEYS: u32 = 50;
 const KEYS: u32 = 20;
@@ -34,6 +41,13 @@ const KEYS: u32 = 20;
 const SEQ_ROUNDS: u32 = 150;
 /// The sequence writer checkpoints after this many rounds.
 const SEQ_CHECKPOINT_EVERY: u32 = 4;
+/// Commits the expiry writer makes. Each one writes a log key, so a snapshot's log keys show how
+/// many commits it includes.
+const EXPIRY_TRANSFERS: u32 = 400;
+/// Maximum transaction and snapshot age the expiry test creates its database with, in
+/// milliseconds. Short enough that a snapshot expires within the writer's run, and long enough
+/// that a commit with its fsync normally finishes inside it.
+const EXPIRY_AGE_MS: u64 = 100;
 
 fn role_is(role: &str) -> bool {
     std::env::var(ROLE_VAR).is_ok_and(|value| value == role)
@@ -193,6 +207,181 @@ fn bank_invariant_holds_for_every_snapshot_while_another_process_transfers() {
     assert!(taken > 0, "no snapshot succeeded");
     let last = snapshot_total(&reader).expect("snapshot after the writer exits");
     assert_eq!(last, total);
+}
+
+/// Keys the expiry writer commits in each transfer: one log key per commit, holding its index.
+fn log_key(i: u32) -> Vec<u8> {
+    format!("log{i:05}").into_bytes()
+}
+
+/// Every key the expiry test reads, accounts first, then the log keys in commit order.
+fn expiry_keys() -> Vec<Vec<u8>> {
+    (0..ACCOUNTS)
+        .map(account)
+        .chain((0..EXPIRY_TRANSFERS).map(log_key))
+        .collect()
+}
+
+/// Reads every key of `keys` in one snapshot. A missing key is `None`.
+fn read_all(snapshot: &Snapshot<OsVfs>, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, Error> {
+    keys.iter().map(|key| snapshot.get(key)).collect()
+}
+
+/// Checks what one snapshot shows and returns how many commits it includes. The balances must sum
+/// to the constant total. The log keys must be a prefix: log `i` is present only if every earlier
+/// log is, and it holds `i`.
+fn visible_commits(values: &[Option<Vec<u8>>], total: u64) -> u64 {
+    let (accounts, logs) = values.split_at(ACCOUNTS as usize);
+    let sum: u64 = accounts
+        .iter()
+        .map(|value| balance_of(value.as_ref().expect("account is in every snapshot")))
+        .sum();
+    assert_eq!(sum, total, "a snapshot saw a partial transfer");
+    let mut visible = 0usize;
+    for (i, value) in logs.iter().enumerate() {
+        if let Some(bytes) = value {
+            assert_eq!(
+                visible, i,
+                "a snapshot shows log {i} but not log {visible}, which came first"
+            );
+            assert_eq!(balance_of(bytes), i as u64, "log {i} holds the wrong value");
+            visible += 1;
+        }
+    }
+    visible as u64
+}
+
+/// A reader holds one snapshot at a time while another process commits and checkpoints. Every
+/// snapshot read must return the values that snapshot shows, or fail with `SnapshotTooOld` once the
+/// writer expires it. A re-read of one snapshot must match its first read, and an expired snapshot
+/// must stay expired. The writer checkpoints after every commit, so each held snapshot is expired
+/// soon after it passes the age limit, and the reader's reads race that expiry and the checkpoint
+/// that follows it.
+#[test]
+fn snapshot_reads_during_writer_expiry_are_whole_or_too_old_in_another_process() {
+    let dir = TempDir::new().expect("temporary directory");
+    let path = db_file(&dir);
+    let age = Duration::from_millis(EXPIRY_AGE_MS);
+    let db = Database::create(
+        &OsVfs,
+        &path,
+        Options {
+            max_transaction_age: age,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    for i in 0..ACCOUNTS {
+        db.put(&account(i), &balance_bytes(OPENING)).unwrap();
+    }
+    db.checkpoint().unwrap();
+    drop(db);
+    let total = OPENING * u64::from(ACCOUNTS);
+    let keys = expiry_keys();
+
+    let mut writer = Worker::start(
+        "child_expiry_writer",
+        "expiry-writer",
+        &path,
+        EXPIRY_TRANSFERS,
+    );
+    writer.await_ready();
+    let reader = Database::open_read_only(&OsVfs, &path, Options::default()).unwrap();
+    let clock = SystemClock::new();
+    // A snapshot is held for at most this long, so the test ends even if no expiry comes.
+    let hold_limit = 4 * age.as_nanos() as u64;
+
+    let (mut snapshots, mut conflicts, mut reads, mut overlapped) = (0u32, 0u32, 0u32, 0u32);
+    let (mut expired_snapshots, mut expired_reads) = (0u32, 0u32);
+    let mut newest = 0u64;
+    loop {
+        // Read the writer's state before the snapshot, so the last cycle runs after it exits.
+        let running_at_start = writer.is_running();
+        let snapshot = match reader.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(Error::Conflict(_)) => {
+                conflicts += 1;
+                if !running_at_start {
+                    break;
+                }
+                continue;
+            }
+            Err(e) => panic!("taking a snapshot failed unexpectedly: {e:?}"),
+        };
+        snapshots += 1;
+        let started = clock.now_nanos();
+        let mut first: Option<Vec<Option<Vec<u8>>>> = None;
+        let mut expired = false;
+        loop {
+            let running = writer.is_running();
+            match read_all(&snapshot, &keys) {
+                Ok(values) => {
+                    reads += 1;
+                    if running {
+                        overlapped += 1;
+                    }
+                    match &first {
+                        None => {
+                            let seen = visible_commits(&values, total);
+                            assert!(
+                                seen >= newest,
+                                "a snapshot went back from {newest} commits to {seen}"
+                            );
+                            newest = seen;
+                            first = Some(values);
+                        }
+                        Some(expected) => assert_eq!(
+                            &values, expected,
+                            "a re-read of one snapshot returned different values"
+                        ),
+                    }
+                }
+                Err(Error::SnapshotTooOld) => {
+                    expired = true;
+                    expired_reads += 1;
+                    break;
+                }
+                Err(e) => panic!("a snapshot read failed unexpectedly: {e:?}"),
+            }
+            if !running || clock.now_nanos() - started > hold_limit {
+                break;
+            }
+        }
+        if expired {
+            expired_snapshots += 1;
+            // An expired snapshot stays expired: reads fail, and so does ending it as a commit.
+            for _ in 0..3 {
+                assert!(
+                    matches!(read_all(&snapshot, &keys), Err(Error::SnapshotTooOld)),
+                    "an expired snapshot returned a value"
+                );
+            }
+            assert!(
+                matches!(snapshot.end(), Err(Error::SnapshotTooOld)),
+                "an expired snapshot ended without SnapshotTooOld"
+            );
+        } else {
+            snapshot.end().expect("a live snapshot ends cleanly");
+        }
+        if !running_at_start {
+            break;
+        }
+    }
+    eprintln!(
+        "expiry: {snapshots} snapshots, {expired_snapshots} expired, {reads} reads ok, \
+         {expired_reads} reads expired, {overlapped} reads while the writer ran, {conflicts} refused"
+    );
+    writer.finish();
+
+    assert!(reads > 0, "no snapshot read succeeded");
+    assert!(overlapped > 0, "no snapshot read overlapped the writer");
+    assert!(
+        expired_snapshots > 0,
+        "no snapshot expired, so the expiry race was not exercised"
+    );
+    let last = reader.snapshot().expect("snapshot after the writer exits");
+    let values = read_all(&last, &keys).expect("read after the writer exits");
+    assert_eq!(visible_commits(&values, total), u64::from(EXPIRY_TRANSFERS));
 }
 
 /// Name of the file where the sequence writer records its progress.
@@ -578,6 +767,60 @@ fn child_seq_writer() {
             db.checkpoint().unwrap();
         }
     }
+}
+
+/// Child: the expiry writer. Each commit writes its log key and moves money, and the writer
+/// checkpoints after every commit so that the reader's held snapshots expire. A transfer that
+/// the age limit ends is retried, with the same amounts.
+#[test]
+fn child_expiry_writer() {
+    if !role_is("expiry-writer") {
+        return;
+    }
+    let db = Database::open(&OsVfs, &child_path(), Options::default()).unwrap();
+    println!("READY");
+    let mut state: u64 = 0x5EED_1234_ABCD_0002;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 33
+    };
+    for n in 0..child_count() {
+        let from = (next() % u64::from(ACCOUNTS)) as u32;
+        let to = ((u64::from(from) + 1 + next() % (u64::from(ACCOUNTS) - 1)) % u64::from(ACCOUNTS))
+            as u32;
+        let amount = next() % 50 + 1;
+        loop {
+            match expiry_transfer(&db, n, from, to, amount) {
+                Ok(()) => break,
+                Err(Error::TransactionTooOld) => continue,
+                Err(e) => panic!("the writer failed unexpectedly: {e:?}"),
+            }
+        }
+        // Each checkpoint expires the readers held past the age limit, so checkpointing after every
+        // commit brings each expiry close to the moment it is due.
+        db.checkpoint().unwrap();
+    }
+}
+
+/// One expiry-writer commit: writes log key `n`, and moves `amount` if `from` can pay it.
+fn expiry_transfer(
+    db: &Database<OsVfs>,
+    n: u32,
+    from: u32,
+    to: u32,
+    amount: u64,
+) -> Result<(), Error> {
+    let tx = db.begin()?;
+    tx.put(&log_key(n), &balance_bytes(u64::from(n)))?;
+    let from_balance = balance_of(&tx.get(&account(from))?.expect("account exists"));
+    if from_balance >= amount {
+        let to_balance = balance_of(&tx.get(&account(to))?.expect("account exists"));
+        tx.put(&account(from), &balance_bytes(from_balance - amount))?;
+        tx.put(&account(to), &balance_bytes(to_balance + amount))?;
+    }
+    tx.commit()
 }
 
 /// Child: overwrites every key in one committed transaction, then checkpoints.

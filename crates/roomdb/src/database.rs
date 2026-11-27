@@ -107,6 +107,16 @@ impl<V: Vfs> Database<V> {
         snapshot.get(key)
     }
 
+    /// Streams the latest committed value for `key` to `visit`, one chunk at a time, read in its
+    /// own snapshot. Returns whether the key has a value; an absent key passes no chunk. If
+    /// `visit` returns an error, the stream stops and that error is returned. `visit` runs while
+    /// the database is locked, so it must not call into the same database: that call would wait
+    /// on the lock it runs under and never return.
+    pub fn get_chunks(&self, key: &[u8], visit: impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
+        let snapshot = self.snapshot()?;
+        snapshot.get_chunks(key, visit)
+    }
+
     /// Inserts or replaces `key` in its own transaction.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
         let tx = self.begin()?;
