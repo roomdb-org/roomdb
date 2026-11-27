@@ -1303,6 +1303,41 @@ fn limit_and_offset(
 /// GROUP BY, VALUES, SET, CHECK). Parentheses carry no node of their own, so grouping is in the
 /// tree shape.
 fn lower_expr(expr: &sp::Expr, aggregates: bool) -> Result<ast::Expr> {
+    let depth = EXPR_DEPTH.with(|d| {
+        let depth = d.get();
+        d.set(depth + 1);
+        depth
+    });
+    let _guard = ExprDepthGuard;
+    if depth >= MAX_EXPR_NESTING {
+        return unsupported(format!(
+            "expression nested deeper than {MAX_EXPR_NESTING} levels"
+        ));
+    }
+    lower_expr_node(expr, aggregates)
+}
+
+/// The deepest expression the parser lowers. A deeper one is refused before the recursion gets
+/// deep. In a debug build each level of lowering takes about 10 KB of stack, so a limit of 256
+/// overflowed a 2 MB thread at about 180 levels. Release builds use much less.
+const MAX_EXPR_NESTING: usize = 128;
+
+thread_local! {
+    /// How many `lower_expr` calls are active on this thread.
+    static EXPR_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Leaves one level of expression nesting when it drops, on every return path.
+struct ExprDepthGuard;
+
+impl Drop for ExprDepthGuard {
+    fn drop(&mut self) {
+        EXPR_DEPTH.with(|d| d.set(d.get() - 1));
+    }
+}
+
+/// Lowers one expression node. Its operands are lowered through `lower_expr`, which counts depth.
+fn lower_expr_node(expr: &sp::Expr, aggregates: bool) -> Result<ast::Expr> {
     use sp::Expr as E;
     Ok(match expr {
         E::Identifier(id) => ast::Expr::Column {

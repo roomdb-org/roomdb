@@ -1,5 +1,9 @@
 use super::*;
-use crate::ast::DataType;
+use crate::ast::{BinaryOp, DataType, Literal, ReferentialAction};
+use crate::bound_constraint::BoundConstraint;
+use crate::bound_expr::BoundExpr;
+use crate::bound_expr_kind::BoundExprKind;
+use crate::bound_foreign_key::BoundForeignKey;
 use proptest::prelude::*;
 
 const ALL_TYPES: [DataType; 7] = [
@@ -42,8 +46,18 @@ fn every_column_shape() -> Table {
     }
 }
 
+fn stored_of(id: u32, table: &Table, index_names: &[String]) -> StoredTable {
+    StoredTable {
+        id,
+        table: table.clone(),
+        index_names: index_names.to_vec(),
+        constraints: Vec::new(),
+        referenced_by: Vec::new(),
+    }
+}
+
 fn table_row(table: &Table) -> Vec<u8> {
-    encode_table_row(ID, table, &[])
+    encode_table_row(&stored_of(ID, table, &[]))
 }
 
 fn decode_table(name: &str, bytes: &[u8]) -> CatalogResult<StoredTable> {
@@ -58,7 +72,7 @@ fn index_row(index: &Index) -> Vec<u8> {
 fn table_round_trips_for_every_type_nullability_and_key_flag() {
     let table = every_column_shape();
     let names = vec!["ix_a".to_owned(), "ix_b".to_owned()];
-    let bytes = encode_table_row(ID, &table, &names);
+    let bytes = encode_table_row(&stored_of(ID, &table, &names));
     let stored = decode_table("every_shape", &bytes).unwrap();
     assert_eq!(stored.table, table);
     assert_eq!(stored.index_names, names);
@@ -112,7 +126,11 @@ fn unicode_names_round_trip() {
 fn ids_round_trip_at_the_extremes() {
     let table = every_column_shape();
     for id in [1, u32::from(u8::MAX), 0x00FF_FFFF, 0xFEFF_FFFF] {
-        let stored = decode_table("every_shape", &encode_table_row(id, &table, &[])).unwrap();
+        let stored = decode_table(
+            "every_shape",
+            &encode_table_row(&stored_of(id, &table, &[])),
+        )
+        .unwrap();
         assert_eq!(stored.id, id);
     }
     let index = Index {
@@ -206,7 +224,7 @@ fn a_version_one_row_is_refused_and_says_which_version_it_has() {
     assert!(is_corrupt(&error));
     let message = error.to_string();
     assert!(message.contains("format version 1"), "{message}");
-    assert!(message.contains("expected 2"), "{message}");
+    assert!(message.contains("expected 3"), "{message}");
 
     let mut index_bytes = index_row(&Index {
         name: "ix".to_owned(),
@@ -294,7 +312,7 @@ fn trailing_bytes_after_a_row_are_corrupt() {
 
 #[test]
 fn every_truncation_of_a_row_is_corrupt_and_never_panics() {
-    let table_bytes = encode_table_row(ID, &every_column_shape(), &["ix".to_owned()]);
+    let table_bytes = encode_table_row(&stored_of(ID, &every_column_shape(), &["ix".to_owned()]));
     for cut in 0..table_bytes.len() {
         assert!(
             is_corrupt(&decode_table("every_shape", &table_bytes[..cut]).unwrap_err()),
@@ -340,7 +358,7 @@ proptest! {
         index_names in prop::collection::vec("\\PC{0,8}", 0..4),
     ) {
         let table = Table { name: name.clone(), columns };
-        let bytes = encode_table_row(id, &table, &index_names);
+        let bytes = encode_table_row(&stored_of(id, &table, &index_names));
         let stored = decode_table_row(&name, &bytes).unwrap();
         prop_assert_eq!(stored.table, table);
         prop_assert_eq!(stored.index_names, index_names);
@@ -360,4 +378,121 @@ proptest! {
         prop_assert_eq!(stored.index, index);
         prop_assert_eq!(stored.id, id);
     }
+}
+
+fn constrained_table() -> StoredTable {
+    let table = Table {
+        name: "t".to_owned(),
+        columns: vec![
+            Column {
+                name: "a".to_owned(),
+                data_type: DataType::Integer,
+                nullable: true,
+                primary_key: false,
+            },
+            Column {
+                name: "b".to_owned(),
+                data_type: DataType::Integer,
+                nullable: true,
+                primary_key: false,
+            },
+        ],
+    };
+    let check = BoundExpr {
+        kind: BoundExprKind::Binary {
+            op: BinaryOp::Gt,
+            left: Box::new(BoundExpr {
+                kind: BoundExprKind::Column {
+                    relation: 0,
+                    column: 0,
+                },
+                data_type: DataType::Integer,
+            }),
+            right: Box::new(BoundExpr {
+                kind: BoundExprKind::Literal(Literal::Integer(-3)),
+                data_type: DataType::Integer,
+            }),
+        },
+        data_type: DataType::Boolean,
+    };
+    StoredTable {
+        id: ID,
+        table,
+        index_names: vec!["t_a_key".to_owned(), "t_b_fkey".to_owned()],
+        constraints: vec![
+            BoundConstraint::Unique {
+                name: Some("u".to_owned()),
+                index: "t_a_key".to_owned(),
+                columns: vec![0],
+            },
+            BoundConstraint::ForeignKey(BoundForeignKey {
+                name: None,
+                columns: vec![1],
+                ref_table: "p".to_owned(),
+                ref_columns: vec![0],
+                on_delete: ReferentialAction::Cascade,
+                on_update: ReferentialAction::SetNull,
+                index: "t_b_fkey".to_owned(),
+            }),
+            BoundConstraint::Check {
+                name: Some("ck".to_owned()),
+                expr: check,
+            },
+        ],
+        referenced_by: vec!["t".to_owned(), "x".to_owned()],
+    }
+}
+
+#[test]
+fn constraints_and_references_round_trip() {
+    let stored = constrained_table();
+    let bytes = encode_table_row(&stored);
+    let decoded = decode_table("t", &bytes).unwrap();
+    assert_eq!(decoded, stored);
+}
+
+#[test]
+fn every_truncation_of_a_constrained_row_is_corrupt_and_never_panics() {
+    let bytes = encode_table_row(&constrained_table());
+    for cut in 0..bytes.len() {
+        assert!(
+            is_corrupt(&decode_table("t", &bytes[..cut]).unwrap_err()),
+            "cut at {cut} must be corrupt"
+        );
+    }
+}
+
+#[test]
+fn a_version_two_row_is_refused_and_names_its_version() {
+    let mut bytes = encode_table_row(&constrained_table());
+    bytes[0] = 2;
+    let error = decode_table("t", &bytes).unwrap_err();
+    assert!(is_corrupt(&error));
+    let message = error.to_string();
+    assert!(message.contains("format version 2"), "{message}");
+    assert!(message.contains("expected 3"), "{message}");
+}
+
+#[test]
+fn an_unknown_constraint_tag_or_a_stored_set_default_is_corrupt() {
+    let stored = constrained_table();
+    // Without constraints and references, the row ends with two zero counts. The first constraint's
+    // tag follows the constraint count, which is the fourth byte from the end of that bare row.
+    let mut bare = stored.clone();
+    bare.constraints.clear();
+    bare.referenced_by.clear();
+    let tag_at = encode_table_row(&bare).len() - 4;
+
+    let mut bad_tag = encode_table_row(&stored);
+    assert_eq!(bad_tag[tag_at], 1, "the first constraint is UNIQUE");
+    bad_tag[tag_at] = 9;
+    assert!(is_corrupt(&decode_table("t", &bad_tag).unwrap_err()));
+
+    // SET DEFAULT is refused by the binder, so no row holds it. A row that does is corrupt.
+    let mut changed = stored;
+    if let BoundConstraint::ForeignKey(foreign_key) = &mut changed.constraints[1] {
+        foreign_key.on_delete = ReferentialAction::SetDefault;
+    }
+    let set_default = encode_table_row(&changed);
+    assert!(is_corrupt(&decode_table("t", &set_default).unwrap_err()));
 }

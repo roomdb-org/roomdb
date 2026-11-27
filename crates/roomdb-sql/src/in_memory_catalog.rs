@@ -38,6 +38,14 @@ impl Catalog for InMemoryCatalog {
     fn index(&self, name: &str) -> Option<Index> {
         self.indexes.get(name).cloned()
     }
+
+    fn indexes_on(&self, table: &str) -> Vec<Index> {
+        self.indexes
+            .values()
+            .filter(|index| index.table == table)
+            .cloned()
+            .collect()
+    }
 }
 
 #[cfg(test)]

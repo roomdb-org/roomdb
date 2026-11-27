@@ -72,6 +72,8 @@ fn sql_state(error: &SqlError) -> &'static str {
         SqlError::InvalidLimit { .. } => "2201W",
         SqlError::InvalidOffset { .. } => "2201X",
         SqlError::NotGrouped { .. } => "42803",
+        SqlError::ReferencedKeyMissing { .. } => "42830",
+        SqlError::TableReferenced { .. } | SqlError::IndexInUse { .. } => "2BP01",
         SqlError::InvalidDefinition { .. } => "42P16",
     }
 }
@@ -95,6 +97,11 @@ fn row_state(error: &RowError) -> &'static str {
         RowError::KeyTooLarge { .. } | RowError::ValueTooLarge { .. } => "54000",
         RowError::ReservedKey => "42939",
         RowError::IdsExhausted => "53000",
+        RowError::ForeignKeyMissingParent { .. } | RowError::ForeignKeyStillReferenced { .. } => {
+            "23503"
+        }
+        RowError::CheckViolation { .. } => "23514",
+        RowError::CascadeTooDeep { .. } => "54001",
         RowError::Storage(error) => storage_state(error),
     }
 }

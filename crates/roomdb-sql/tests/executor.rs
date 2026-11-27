@@ -177,18 +177,14 @@ fn cases() -> Vec<(&'static str, String, Vec<Want>)> {
             vec![Want::Ddl, Want::Error("unknown index")],
         ),
         (
-            "unique_constraint_in_create_table_is_refused",
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT UNIQUE)".to_owned(),
-            vec![Want::Error("UNIQUE constraint")],
+            "unique_constraint_in_create_table_is_enforced_by_its_index",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT UNIQUE); INSERT INTO t VALUES (1, 'a'); INSERT INTO t VALUES (2, 'a')".to_owned(),
+            vec![Want::Ddl, Want::Affected(1), Want::Error("unique index")],
         ),
         (
-            "check_constraint_is_bound_and_not_enforced",
+            "check_constraint_is_enforced_on_insert",
             "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER CHECK (k > 0)); INSERT INTO t VALUES (1, -5); SELECT k FROM t".to_owned(),
-            vec![
-                Want::Ddl,
-                Want::Affected(1),
-                Want::Rows(&["k"], vec![vec![int(-5)]]),
-            ],
+            vec![Want::Ddl, Want::Error("CHECK constraint"), Want::Rows(&["k"], vec![])],
         ),
         (
             "join_is_refused",

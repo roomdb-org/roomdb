@@ -82,6 +82,22 @@ impl<V: Vfs> Catalog for StoredCatalog<'_, V> {
     fn index(&self, name: &str) -> Option<Index> {
         self.lookup(|tree, txn| Ok(load_index(tree, txn, name)?.map(|stored| stored.index)))
     }
+
+    fn indexes_on(&self, table: &str) -> Vec<Index> {
+        self.lookup(|tree, txn| {
+            let Some(stored) = load_table(tree, txn, table)? else {
+                return Ok(None);
+            };
+            let mut indexes = Vec::with_capacity(stored.index_names.len());
+            for name in &stored.index_names {
+                if let Some(index) = load_index(tree, txn, name)? {
+                    indexes.push(index.index);
+                }
+            }
+            Ok(Some(indexes))
+        })
+        .unwrap_or_default()
+    }
 }
 
 impl<V: Vfs> fmt::Debug for StoredCatalog<'_, V> {

@@ -6,11 +6,13 @@ use roomdb_storage::{BTree, TxnId};
 use crate::bound_insert::BoundInsert;
 use crate::eval::eval;
 use crate::exec_error::ExecResult;
+use crate::row_change::RowChange;
 use crate::row_ops::insert_row;
 use crate::row_schema::RowSchema;
 use crate::value::Value;
 
-/// Runs an INSERT inside `txn` and returns the number of rows written.
+/// Runs an INSERT inside `txn` and returns the number of rows written. Each row written is added to
+/// `changes`.
 ///
 /// Every value expression is evaluated, and every full row is checked for type and NOT NULL, before
 /// the first write. A column that the statement does not name gets NULL. A run-time error or a
@@ -22,6 +24,7 @@ pub(crate) fn insert<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,
     insert: &BoundInsert,
+    changes: &mut Vec<RowChange>,
 ) -> ExecResult<u64> {
     let name = &insert.table.name;
     let width = insert.table.columns.len();
@@ -35,12 +38,18 @@ pub(crate) fn insert<V: Vfs>(
     }
 
     let schema = RowSchema::load(tree, txn, name)?;
+    let mut typed: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
     for row in &rows {
-        schema.checked_row(row)?;
+        typed.push(schema.checked_row(row)?);
     }
 
-    for row in &rows {
-        insert_row(tree, txn, name, row)?;
+    for row in typed {
+        insert_row(tree, txn, name, &row)?;
+        changes.push(RowChange {
+            table: name.clone(),
+            old: None,
+            new: Some(row),
+        });
     }
     Ok(rows.len() as u64)
 }

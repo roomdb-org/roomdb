@@ -7,12 +7,14 @@ use crate::bound_update::BoundUpdate;
 use crate::eval::eval;
 use crate::exec_error::ExecResult;
 use crate::exec_scan::{matching_rows, primary_key_of};
+use crate::row_change::RowChange;
 use crate::row_error::RowError;
 use crate::row_ops::{delete_row, insert_row};
 use crate::row_schema::RowSchema;
 use crate::value::Value;
 
-/// Runs an UPDATE inside `txn` and returns the number of rows it updated.
+/// Runs an UPDATE inside `txn` and returns the number of rows it updated. Each old and new row pair
+/// is added to `changes`.
 ///
 /// The matching rows are read first, using the table as the statement began. Each SET expression
 /// is evaluated against the old row, so a SET never sees another SET of the same statement. Every
@@ -32,21 +34,26 @@ pub(crate) fn update<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,
     update: &BoundUpdate,
+    changes: &mut Vec<RowChange>,
 ) -> ExecResult<u64> {
     let table = &update.table;
     let schema = RowSchema::load(tree, txn, &table.name)?;
     let matched = matching_rows(tree, txn, table, update.filter.as_ref())?;
 
-    let mut changes: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(matched.len());
+    let mut pairs: Vec<(Vec<Value>, Vec<Value>, Vec<Value>)> = Vec::with_capacity(matched.len());
     for old in &matched {
         let mut new_row = old.clone();
         for assignment in &update.assignments {
             new_row[assignment.column] = eval(&assignment.value, old)?;
         }
-        changes.push((primary_key_of(table, old), schema.checked_row(&new_row)?));
+        pairs.push((
+            primary_key_of(table, old),
+            old.clone(),
+            schema.checked_row(&new_row)?,
+        ));
     }
 
-    for (key, _) in &changes {
+    for (key, _, _) in &pairs {
         if !delete_row(tree, txn, &table.name, key)? {
             return Err(RowError::corrupt(format!(
                 "a row of `{}` read by UPDATE is missing when removed",
@@ -55,8 +62,13 @@ pub(crate) fn update<V: Vfs>(
             .into());
         }
     }
-    for (_, row) in &changes {
-        insert_row(tree, txn, &table.name, row)?;
+    for (_, old, new) in &pairs {
+        insert_row(tree, txn, &table.name, new)?;
+        changes.push(RowChange {
+            table: table.name.clone(),
+            old: Some(old.clone()),
+            new: Some(new.clone()),
+        });
     }
-    Ok(changes.len() as u64)
+    Ok(pairs.len() as u64)
 }

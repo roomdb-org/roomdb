@@ -1,18 +1,23 @@
 //! Binding of CREATE TABLE, CREATE INDEX, DROP TABLE and DROP INDEX. These are checked against the
 //! catalog. The catalog itself is not changed here: that belongs to the transactional catalog.
 
-use crate::ast::{Constraint, CreateIndex, CreateTable, DropIndex, DropTable, ForeignKey};
+use crate::ast::{
+    Constraint, CreateIndex, CreateTable, DropIndex, DropTable, ForeignKey, ReferentialAction,
+};
 use crate::bind_expr::bind_expr;
-use crate::bind_support::{lookup_table, resolve_columns, single_table_scope};
+use crate::bind_support::{lookup_table, resolve_columns, single_table_scope, unsupported};
 use crate::bind_types::{mismatch, require_boolean};
 use crate::bound_constraint::BoundConstraint;
 use crate::bound_create_index::BoundCreateIndex;
 use crate::bound_create_table::BoundCreateTable;
 use crate::bound_drop_index::BoundDropIndex;
 use crate::bound_drop_table::BoundDropTable;
+use crate::bound_foreign_key::BoundForeignKey;
 use crate::catalog::Catalog;
+use crate::catalog_expr_codec::{MAX_DEPTH, depth_of};
 use crate::column::Column;
 use crate::error::{Error, Result};
+use crate::foreign_key_lookup::same_columns;
 use crate::index::Index;
 use crate::table::Table;
 
@@ -71,46 +76,91 @@ pub(crate) fn bind_create_table(
         }
     }
 
+    // UNIQUE constraints come before the foreign keys and CHECKs, so that a foreign key of this
+    // table can reference one of its own unique keys. Each one is enforced by a unique index that
+    // is created with the table.
     let mut constraints = Vec::new();
+    let mut implicit_indexes: Vec<Index> = Vec::new();
+    for constraint in &create.constraints {
+        let Constraint::Unique { name, columns } = constraint else {
+            continue;
+        };
+        let positions = resolve_columns(&table, columns)?;
+        let index = implicit_index(&table, &positions, true);
+        claim_index_name(catalog, already_exists, &index.name, &implicit_indexes)?;
+        constraints.push(BoundConstraint::Unique {
+            name: name.clone(),
+            index: index.name.clone(),
+            columns: positions,
+        });
+        implicit_indexes.push(index);
+    }
+
     for constraint in &create.constraints {
         match constraint {
-            Constraint::PrimaryKey { columns, .. } => {
-                constraints.push(BoundConstraint::PrimaryKey(resolve_columns(
-                    &table, columns,
-                )?));
-            }
-            Constraint::Unique { columns, .. } => {
-                constraints.push(BoundConstraint::Unique(resolve_columns(&table, columns)?));
-            }
-            Constraint::NotNull { .. } => {}
             Constraint::ForeignKey(foreign_key) => {
-                constraints.push(bind_foreign_key(foreign_key, &table, catalog)?);
+                let bound = bind_foreign_key(
+                    foreign_key,
+                    &table,
+                    catalog,
+                    &mut implicit_indexes,
+                    already_exists,
+                )?;
+                constraints.push(BoundConstraint::ForeignKey(bound));
             }
-            Constraint::Check { expr, .. } => {
+            Constraint::Check { name, expr } => {
                 let scope = single_table_scope(&table)?;
                 let bound = bind_expr(&scope, expr)?;
                 require_boolean(&bound, "CHECK")?;
-                constraints.push(BoundConstraint::Check(bound));
+                if depth_of(&bound) > MAX_DEPTH {
+                    return Err(unsupported(&format!(
+                        "CHECK expression nested more than {MAX_DEPTH} levels deep"
+                    )));
+                }
+                constraints.push(BoundConstraint::Check {
+                    name: name.clone(),
+                    expr: bound,
+                });
             }
+            _ => {}
         }
     }
 
     Ok(BoundCreateTable {
         table,
         constraints,
+        implicit_indexes,
         already_exists,
     })
 }
 
 /// Binds a foreign key of the table being created. A self-reference is resolved against that
-/// table, not the catalog.
+/// table, not the catalog, and may reference a unique constraint of the same statement.
+///
+/// The referenced columns must be the primary key of the parent, or the columns of one of its
+/// unique indexes. The index that finds the referencing rows is an existing non-unique index on the
+/// same columns from this statement when there is one, and otherwise a new one.
 fn bind_foreign_key(
     foreign_key: &ForeignKey,
     table: &Table,
     catalog: &dyn Catalog,
-) -> Result<BoundConstraint> {
+    implicit_indexes: &mut Vec<Index>,
+    already_exists: bool,
+) -> Result<BoundForeignKey> {
+    for (action, clause) in [
+        (foreign_key.on_delete, "ON DELETE"),
+        (foreign_key.on_update, "ON UPDATE"),
+    ] {
+        if action == ReferentialAction::SetDefault {
+            return Err(unsupported(&format!(
+                "{clause} SET DEFAULT in a foreign key of `{}`",
+                table.name
+            )));
+        }
+    }
     let columns = resolve_columns(table, &foreign_key.columns)?;
-    let parent = if foreign_key.ref_table == table.name {
+    let is_self = foreign_key.ref_table == table.name;
+    let parent = if is_self {
         table.clone()
     } else {
         lookup_table(catalog, &foreign_key.ref_table)?
@@ -148,13 +198,110 @@ fn bind_foreign_key(
             ));
         }
     }
-    Ok(BoundConstraint::ForeignKey {
+
+    let ref_names: Vec<String> = ref_columns
+        .iter()
+        .map(|&p| parent.columns[p].name.clone())
+        .collect();
+    let is_key = same_columns(&ref_columns, &parent.primary_key())
+        || if is_self {
+            implicit_indexes
+                .iter()
+                .any(|index| is_unique_key(&ref_names, index))
+        } else {
+            catalog
+                .indexes_on(&parent.name)
+                .iter()
+                .any(|index| is_unique_key(&ref_names, index))
+        };
+    if !is_key {
+        return Err(Error::ReferencedKeyMissing {
+            table: table.name.clone(),
+            ref_table: parent.name.clone(),
+            columns: ref_names,
+        });
+    }
+
+    let child_names: Vec<String> = columns
+        .iter()
+        .map(|&p| table.columns[p].name.clone())
+        .collect();
+    let existing = implicit_indexes
+        .iter()
+        .find(|index| !index.unique && index.columns == child_names)
+        .map(|index| index.name.clone());
+    let index = match existing {
+        Some(name) => name,
+        None => {
+            let index = implicit_index_named(&table.name, &child_names, "fkey", false);
+            claim_index_name(catalog, already_exists, &index.name, implicit_indexes)?;
+            let name = index.name.clone();
+            implicit_indexes.push(index);
+            name
+        }
+    };
+    Ok(BoundForeignKey {
+        name: foreign_key.name.clone(),
         columns,
         ref_table: parent.name,
         ref_columns,
         on_delete: foreign_key.on_delete,
         on_update: foreign_key.on_update,
+        index,
     })
+}
+
+/// Whether a unique index has exactly the named columns.
+fn is_unique_key(names: &[String], index: &Index) -> bool {
+    index.unique && {
+        let mut a: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut b: Vec<&str> = index.columns.iter().map(String::as_str).collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        a == b
+    }
+}
+
+/// The index that a constraint on `positions` of `table` needs, named from the table and columns.
+fn implicit_index(table: &Table, positions: &[usize], unique: bool) -> Index {
+    let names: Vec<String> = positions
+        .iter()
+        .map(|&p| table.columns[p].name.clone())
+        .collect();
+    implicit_index_named(
+        &table.name,
+        &names,
+        if unique { "key" } else { "fkey" },
+        unique,
+    )
+}
+
+fn implicit_index_named(table: &str, columns: &[String], suffix: &str, unique: bool) -> Index {
+    Index {
+        name: format!("{table}_{}_{suffix}", columns.join("_")),
+        table: table.to_owned(),
+        columns: columns.to_vec(),
+        unique,
+    }
+}
+
+/// Refuses a generated index name that the catalog or this statement already uses. A table that
+/// already exists is not created again, so its names are not checked.
+fn claim_index_name(
+    catalog: &dyn Catalog,
+    already_exists: bool,
+    name: &str,
+    implicit_indexes: &[Index],
+) -> Result<()> {
+    if already_exists {
+        return Ok(());
+    }
+    if catalog.index(name).is_some() || implicit_indexes.iter().any(|index| index.name == name) {
+        return Err(Error::IndexExists {
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn bind_create_index(

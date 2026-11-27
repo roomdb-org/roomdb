@@ -161,6 +161,18 @@ encoded primary key as its value. Every other entry is keyed by index id, the en
 the encoded primary key, with an empty value. A unique insert point-reads the key and returns
 `DuplicateUnique` for a visible entry. A key held by another open transaction is refused with
 `Conflict` by the tree's write rules.
+Constraints (catalog format version 3): a table row stores its UNIQUE, FOREIGN KEY and CHECK
+constraints, and the names of the tables whose foreign keys reference it. CREATE TABLE creates the
+index that each constraint needs: a unique index for UNIQUE, and a non-unique index on the
+referencing columns for a foreign key. A foreign key's referenced columns must be the primary key or
+the columns of a unique index of the parent. DROP TABLE refuses a table that another table
+references, and DROP INDEX refuses an index that a constraint needs. A write statement checks its
+constraints at its end (`statement_check.rs`), after its own writes. A foreign key is checked on
+each written row by a point read of the parent key, and a NULL in a referencing column satisfies
+it. A changed or removed parent key is checked at the end: NO ACTION and RESTRICT refuse it while a
+row still references the old key, and a key that comes back is allowed. CASCADE and SET NULL act
+on the referencing rows, which are found before the statement's cascade writes, and the rows
+those writes change are checked in turn. CHECK is evaluated on each written row, and NULL passes.
 
 **Not built:**
 
@@ -179,12 +191,14 @@ the encoded primary key, with an empty value. A unique insert point-reads the ke
   the file is returned, and a live page above a free page blocks the rest.
 - A reader's snapshot has no cross-process write-skew protection beyond the safe-snapshot gate.
 - SQL execution is partly built (M4 phase 3). The parser, binder, stored catalog, row layer,
-  unique indexes, range cursor and single-table executor are built, in `roomdb-sql`. The
-  single-table SELECT supports `DISTINCT`, `OFFSET`, `IN`, `BETWEEN`, `CASE`, `CAST`, aggregates
-  (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, with `DISTINCT` inside the call), `GROUP BY` and `HAVING`.
-  Not built: joins, foreign keys and `CHECK`, planning and index selection, savepoints, and the
-  sqllogictest gate. The executor scans each table fully and reads it into memory, and it groups
-  and sorts in memory. A grouped query outputs its groups in key order unless ORDER BY is given. A bound statement is valid only
+  unique indexes, range cursor (several may be open at once), phantom tracking, the single-table
+  executor, the session with transactions and savepoints, foreign keys and `CHECK` at statement
+  end, and the sqllogictest gate (single-table scripts) are built, in `roomdb-sql`. The single-table
+  SELECT supports `DISTINCT`, `OFFSET`, `IN`, `BETWEEN`, `CASE`, `CAST`, aggregates (`COUNT`, `SUM`,
+  `AVG`, `MIN`, `MAX`, with `DISTINCT` inside the call), `GROUP BY` and `HAVING`. Not built: joins,
+  planning and index selection, and streaming scans. The executor scans each table fully and reads
+  it into memory, and it groups and sorts in memory. A grouped query outputs its groups in key order
+  unless ORDER BY is given. A bound statement is valid only
   for the catalog it was bound against. A failed statement is rolled back to its start, so the
   transaction stays usable. The caller rolls back only to abandon a transaction, or after a doomed
   conflict. Uniqueness and primary keys are checked at statement end: UPDATE deletes the matched
@@ -195,8 +209,12 @@ the encoded primary key, with an empty value. A unique insert point-reads the ke
 - Row layer limits: a table needs a PRIMARY KEY. TIMESTAMP and NULL-typed columns are refused with
   `Unsupported`, so a table with one cannot be read or written. A scan returns its whole result in
   memory. There are no savepoints in the row layer. The executor rolls a failed statement back to its start with a statement mark, so the caller rolls back only to abandon a transaction or after a doom. A key over
-  `max_key_len` is refused by name, so long TEXT or BLOB values in a key column are refused. FOREIGN
-  KEY and CHECK constraints are not stored or enforced.
+  `max_key_len` is refused by name, so long TEXT or BLOB values in a key column are refused. Foreign key and CHECK limits: NO ACTION and RESTRICT give the same result, both checked at
+  statement end, so the standard's earlier check for RESTRICT is not built. SET DEFAULT is refused at
+  CREATE TABLE. A CHECK nested deeper than 200 levels is refused at CREATE TABLE, so every stored
+  expression decodes. Cascades that still change rows after 10,000 rounds fail with
+  `CascadeTooDeep`. There is no ALTER TABLE, so constraints are set only at CREATE TABLE. A table
+  that references itself can be dropped.
 - UNIQUE with a NULL in the indexed values is not checked, so two rows with a NULL coexist. That
   is the SQL rule, not a gap. A unique check on a value with a NULL never refuses.
 - The v2 wire protocol and the C API.
@@ -304,5 +322,16 @@ now calls `Engine::sync_log` first.
   model proptest), and skipping the put when only the primary key changes under a unique value
   (caught by its unit test and the model proptest). Not checked: the own-row branch of `check_unique`
   by mutation. Multi-process row access is not tested.
+- Constraints (`tests/foreign_keys.rs`, `tests/constraint_model.rs`, and the codec unit tests in
+  `catalog_codec_tests.rs` and `catalog_expr_codec_tests.rs`): each action of NO ACTION, RESTRICT,
+  CASCADE and SET NULL on delete and on update, a key that changes and comes back, a self
+  reference, CHECK on NULL and on FALSE, the CREATE TABLE and DROP refusals, a failed cascade that
+  leaves nothing written, crash and reopen, and a proptest model over a parent and a child for
+  every pair of actions (200 cases, checked after every statement). Mutation checks, each restored
+  and compared with `cmp`: skipping the foreign key check on a written row fails 7 tests, skipping
+  the cascade child change fails 6, and treating a NULL CHECK result as failure fails 1. Not
+  tested: RESTRICT against NO ACTION (they match, so no test separates them), two foreign keys from
+  one table into the same parent in one statement, multi-process writes (the write lease makes the
+  writer single), and the cost of the statement check on large tables.
 - Undo: a write can leave undo one page over the threshold while it holds keys whose chains
   cannot be purged.

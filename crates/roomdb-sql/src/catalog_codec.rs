@@ -2,13 +2,15 @@
 //!
 //! Every row starts with [`FORMAT_VERSION`] and a kind byte. Strings are a big-endian `u32` length
 //! followed by UTF-8 bytes. Counts and ids are big-endian `u32`s. A table row ends with the names of
-//! the indexes on the table, so dropping the table can find them with point reads only.
+//! the indexes on the table, so dropping the table can find them with point reads only. Then come
+//! its constraints, and the names of the tables whose foreign keys reference it.
 //!
 //! Decoding checks the version, the kind, the name against the key, and that no bytes are left
-//! over. Any mismatch is a corrupt-row error. Version 1 rows had no ids, so a version 1 row is
-//! refused, not read with a default id.
+//! over. Any mismatch is a corrupt-row error. Version 1 rows had no ids, and version 2 rows had no
+//! constraints, so both are refused, not read with defaults.
 
 use crate::ast::DataType;
+use crate::catalog_constraint_codec::{decode_constraint, encode_constraint};
 use crate::catalog_error::{CatalogError, CatalogResult};
 use crate::catalog_reader::CatalogReader;
 use crate::column::Column;
@@ -19,19 +21,21 @@ use crate::table::Table;
 
 /// The first byte of every catalog row. A row with another version is refused.
 ///
-/// Version 2 added the table and index ids that row keys are built from. Version 1 rows are refused.
-pub(crate) const FORMAT_VERSION: u8 = 2;
+/// Version 2 added the table and index ids that row keys are built from. Version 3 added the
+/// constraints of a table and the tables that reference it. Version 1 and 2 rows are refused.
+pub(crate) const FORMAT_VERSION: u8 = 3;
 
 const KIND_TABLE: u8 = 1;
 const KIND_INDEX: u8 = 2;
 const FLAG_NULLABLE: u8 = 0b01;
 const FLAG_PRIMARY_KEY: u8 = 0b10;
 
-/// Encodes the row for `table` with id `id`, and the names of the indexes that are on it.
-pub(crate) fn encode_table_row(id: u32, table: &Table, index_names: &[String]) -> Vec<u8> {
+/// Encodes the row for `stored`, the table with its id, indexes, constraints and references.
+pub(crate) fn encode_table_row(stored: &StoredTable) -> Vec<u8> {
+    let table = &stored.table;
     let mut out = vec![FORMAT_VERSION, KIND_TABLE];
     put_string(&mut out, &table.name);
-    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&stored.id.to_be_bytes());
     put_count(&mut out, table.columns.len());
     for column in &table.columns {
         put_string(&mut out, &column.name);
@@ -45,8 +49,16 @@ pub(crate) fn encode_table_row(id: u32, table: &Table, index_names: &[String]) -
         }
         out.push(flags);
     }
-    put_count(&mut out, index_names.len());
-    for name in index_names {
+    put_count(&mut out, stored.index_names.len());
+    for name in &stored.index_names {
+        put_string(&mut out, name);
+    }
+    put_count(&mut out, stored.constraints.len());
+    for constraint in &stored.constraints {
+        encode_constraint(&mut out, constraint);
+    }
+    put_count(&mut out, stored.referenced_by.len());
+    for name in &stored.referenced_by {
         put_string(&mut out, name);
     }
     out
@@ -63,7 +75,7 @@ pub(crate) fn decode_table_row(name: &str, bytes: &[u8]) -> CatalogResult<Stored
         )));
     }
     let id = reader.u32()?;
-    let column_count = reader.u32()?;
+    let column_count = reader.count()?;
     let mut columns = Vec::new();
     for _ in 0..column_count {
         let column_name = reader.string()?;
@@ -79,10 +91,20 @@ pub(crate) fn decode_table_row(name: &str, bytes: &[u8]) -> CatalogResult<Stored
             primary_key: flags & FLAG_PRIMARY_KEY != 0,
         });
     }
-    let index_count = reader.u32()?;
+    let index_count = reader.count()?;
     let mut index_names = Vec::new();
     for _ in 0..index_count {
         index_names.push(reader.string()?);
+    }
+    let constraint_count = reader.count()?;
+    let mut constraints = Vec::new();
+    for _ in 0..constraint_count {
+        constraints.push(decode_constraint(&mut reader)?);
+    }
+    let reference_count = reader.count()?;
+    let mut referenced_by = Vec::new();
+    for _ in 0..reference_count {
+        referenced_by.push(reader.string()?);
     }
     reader.finish()?;
     Ok(StoredTable {
@@ -92,6 +114,8 @@ pub(crate) fn decode_table_row(name: &str, bytes: &[u8]) -> CatalogResult<Stored
             columns,
         },
         index_names,
+        constraints,
+        referenced_by,
     })
 }
 
@@ -121,7 +145,7 @@ pub(crate) fn decode_index_row(name: &str, bytes: &[u8]) -> CatalogResult<Stored
     }
     let id = reader.u32()?;
     let table = reader.string()?;
-    let column_count = reader.u32()?;
+    let column_count = reader.count()?;
     let mut columns = Vec::new();
     for _ in 0..column_count {
         columns.push(reader.string()?);
@@ -161,7 +185,7 @@ fn expect_header(reader: &mut CatalogReader<'_>, kind: u8) -> CatalogResult<()> 
 
 /// The stored code of a column type. The match has no wildcard, so a new variant does not compile
 /// until it has a code.
-fn data_type_code(data_type: DataType) -> u8 {
+pub(crate) fn data_type_code(data_type: DataType) -> u8 {
     match data_type {
         DataType::Integer => 0,
         DataType::Real => 1,
@@ -173,7 +197,7 @@ fn data_type_code(data_type: DataType) -> u8 {
     }
 }
 
-fn data_type_from_code(code: u8) -> CatalogResult<DataType> {
+pub(crate) fn data_type_from_code(code: u8) -> CatalogResult<DataType> {
     Ok(match code {
         0 => DataType::Integer,
         1 => DataType::Real,
@@ -190,12 +214,12 @@ fn data_type_from_code(code: u8) -> CatalogResult<DataType> {
     })
 }
 
-fn put_string(out: &mut Vec<u8>, value: &str) {
+pub(crate) fn put_string(out: &mut Vec<u8>, value: &str) {
     put_count(out, value.len());
     out.extend_from_slice(value.as_bytes());
 }
 
-fn put_count(out: &mut Vec<u8>, count: usize) {
+pub(crate) fn put_count(out: &mut Vec<u8>, count: usize) {
     // Names and column lists are bounded by the key and value limits of the tree, which are far
     // below u32::MAX, so the length always fits.
     let count = u32::try_from(count).expect("catalog counts fit in u32");

@@ -119,6 +119,37 @@ pub enum Error {
         /// What is wrong with the definition.
         message: String,
     },
+    /// The binder: a foreign key names columns that are neither the primary key nor the column set
+    /// of a unique index of the referenced table.
+    #[error(
+        "foreign key of `{table}` references `{ref_table}` ({}), which is not a primary key or unique index",
+        names(.columns)
+    )]
+    ReferencedKeyMissing {
+        /// The referencing table.
+        table: String,
+        /// The referenced table.
+        ref_table: String,
+        /// The referenced columns, as written.
+        columns: Vec<String>,
+    },
+    /// DROP TABLE of a table that a foreign key of another table references.
+    #[error("table `{name}` is referenced by a foreign key of `{by}`, so it cannot be dropped")]
+    TableReferenced {
+        /// The table to drop.
+        name: String,
+        /// A table whose foreign key references it.
+        by: String,
+    },
+    /// DROP INDEX of an index that a constraint needs: the index of a UNIQUE constraint, the index
+    /// that finds a foreign key's rows, or a unique index that a foreign key references.
+    #[error("index `{name}` is needed by {by}, so it cannot be dropped")]
+    IndexInUse {
+        /// The index.
+        name: String,
+        /// The constraint that needs it.
+        by: String,
+    },
 }
 
 /// Result type for this crate.
@@ -129,6 +160,10 @@ fn syntax_message(message: &str, position: &Option<Position>) -> String {
         Some(p) => format!("syntax error at {p}: {message}"),
         None => format!("syntax error: {message}"),
     }
+}
+
+fn names(columns: &[String]) -> String {
+    columns.join(", ")
 }
 
 fn column_text(table: &Option<String>, name: &str) -> String {
