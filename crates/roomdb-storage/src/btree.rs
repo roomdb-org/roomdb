@@ -19,7 +19,8 @@
 //! it replaced (or removing the key if there was none), so a rollback never restores
 //! raw bytes that another transaction may share.
 //!
-//! Limits: keys up to `page_size / 8` bytes and values up to `page_size / 4` bytes,
+//! Limits: keys up to `page_size / 8` bytes and values up to `MAX_VALUE_LEN` bytes. A value larger than `page_size / 4` is stored in an
+//! overflow chain, not inline.
 //! both stored inline. Overflow pages are not implemented.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +33,7 @@ use roomdb_common::{Error, LockMode, Result, Vfs, VfsFile};
 use crate::coord::Coord;
 use crate::engine::{Engine, FROZEN, Limits, undo_page_of};
 use crate::node::{Node, split_internal, split_leaf};
+use crate::overflow;
 use crate::pager::{PageId, check_page_size, corrupt};
 pub use crate::purge_stats::PurgeStats;
 use crate::removal::Removal;
@@ -206,6 +208,9 @@ fn doom_failure(txn: TxnId, reason: Doom) -> Error {
 /// Commit-status entries above which a checkpoint purges first, so the checkpoint record
 /// stays small.
 const COMMIT_TABLE_LIMIT: usize = 4096;
+
+/// Largest value [`BTree::put`] accepts, in bytes.
+pub const MAX_VALUE_LEN: usize = 1 << 24;
 
 /// How long a reader may hold a snapshot before the writer expires it, unless the
 /// database was created with another limit: ten minutes, in nanoseconds.
@@ -837,6 +842,11 @@ impl<V: Vfs> BTree<V> {
 
     /// Largest accepted value, in bytes.
     pub fn max_value_len(&self) -> usize {
+        MAX_VALUE_LEN
+    }
+
+    /// Values up to this many bytes are stored inline. Larger ones go to an overflow chain.
+    fn inline_value_len(&self) -> usize {
         self.page_size() / 4
     }
 
@@ -930,7 +940,7 @@ impl<V: Vfs> BTree<V> {
                     value = Some(if header.tombstone {
                         None
                     } else {
-                        Some(payload.to_vec())
+                        Some(self.payload_of(&header, payload)?)
                     });
                     break;
                 }
@@ -942,6 +952,15 @@ impl<V: Vfs> BTree<V> {
             }
         }
         Ok((value.flatten(), skipped))
+    }
+
+    /// The value a version holds: its payload when inline, or the contents of its overflow chain.
+    fn payload_of(&mut self, header: &TupleHeader, payload: &[u8]) -> Result<Vec<u8>> {
+        if header.overflow == 0 {
+            Ok(payload.to_vec())
+        } else {
+            overflow::read_chain(&mut self.eng, header.overflow)
+        }
     }
 
     /// Whether a version written by `writer` is visible to `reader` at `level`. The snapshot
@@ -1091,6 +1110,19 @@ impl<V: Vfs> BTree<V> {
                 )));
             }
         }
+        let mut chains = Vec::new();
+        for (_, stored) in self.raw_entries()? {
+            for (_, header, _) in self.version_locations(&stored)? {
+                if header.overflow != 0 {
+                    chains.extend(overflow::chain_pages(&mut self.eng, header.overflow)?);
+                }
+            }
+        }
+        for id in chains {
+            if !seen.insert(id) {
+                return Err(Error::Corrupt(format!("overflow page {id} is also in use")));
+            }
+        }
         let undo = self.eng.undo_pages()?;
         if undo.len() as u64 != self.eng.header().undo_pages {
             return Err(Error::Corrupt(format!(
@@ -1133,7 +1165,7 @@ impl<V: Vfs> BTree<V> {
         };
         loop {
             let (header, payload) = tuple::decode(&stored)?;
-            out.push((header, payload.to_vec()));
+            out.push((header, self.payload_of(&header, payload)?));
             if header.undo == 0 {
                 return Ok(out);
             }
@@ -1182,6 +1214,11 @@ impl<V: Vfs> BTree<V> {
             let versions = self.version_locations(&stored)?;
             // Everyone sees the delete: the key can go, with its whole history.
             if versions[0].1.tombstone && self.eng.committed_before(versions[0].1.writer, horizon) {
+                for (_, header, _) in &versions {
+                    if header.overflow != 0 {
+                        overflow::free_chain(&mut self.eng, txn, header.overflow)?;
+                    }
+                }
                 self.remove_physical(txn, &key)?;
                 stats.keys_removed += 1;
                 stats.versions_cut += versions.len() - 1;
@@ -1201,6 +1238,11 @@ impl<V: Vfs> BTree<V> {
             }
             let kept: Vec<usize> = (0..versions.len()).filter(|&i| needed[i]).collect();
             stats.versions_cut += versions.len() - kept.len();
+            for (i, (_, header, _)) in versions.iter().enumerate() {
+                if !needed[i] && header.overflow != 0 {
+                    overflow::free_chain(&mut self.eng, txn, header.overflow)?;
+                }
+            }
             // Relink the kept versions, each to the next one kept.
             for (pos, &i) in kept.iter().enumerate() {
                 let want = match kept.get(pos + 1) {
@@ -1389,10 +1431,24 @@ impl<V: Vfs> BTree<V> {
     /// Runs the inverse of a key operation. `old` is the stored version the operation
     /// replaced, restored exactly; `None` means the key had no entry, so it is removed.
     fn apply_inverse(&mut self, txn: TxnId, key: &[u8], old: Option<Vec<u8>>) -> Result<()> {
+        let current = self.stored_of(key)?;
+        let restored = match &old {
+            Some(stored) => tuple::decode(stored)?.0.overflow,
+            None => 0,
+        };
         match old {
-            Some(stored) => self.put_stored(txn, key, &stored),
-            None => self.remove_physical(txn, key).map(|_| ()),
+            Some(stored) => self.put_stored(txn, key, &stored)?,
+            None => {
+                self.remove_physical(txn, key)?;
+            }
         }
+        if let Some(stored) = current {
+            let dropped = tuple::decode(&stored)?.0.overflow;
+            if dropped != 0 && dropped != restored {
+                overflow::free_chain(&mut self.eng, txn, dropped)?;
+            }
+        }
+        Ok(())
     }
 
     /// Writes a new version of `key`. The superseded version, if any, goes to the undo
@@ -1409,12 +1465,18 @@ impl<V: Vfs> BTree<V> {
             Some(stored) => self.eng.append_undo(txn, stored)?,
             None => 0,
         };
+        let (inline, overflow) = if payload.len() > self.inline_value_len() {
+            (&[][..], overflow::write_chain(&mut self.eng, txn, payload)?)
+        } else {
+            (payload, 0)
+        };
         let header = TupleHeader {
             writer: txn,
             tombstone,
             undo,
+            overflow,
         };
-        let stored = tuple::encode(header, payload);
+        let stored = tuple::encode(header, inline);
         self.put_stored(txn, key, &stored)
     }
 
@@ -1673,7 +1735,7 @@ impl<V: Vfs> BTree<V> {
                 for (key, stored) in keys.into_iter().zip(values) {
                     let (header, payload) = tuple::decode(&stored)?;
                     if !header.tombstone {
-                        out.push((key, payload.to_vec()));
+                        out.push((key, self.payload_of(&header, payload)?));
                     }
                 }
             }

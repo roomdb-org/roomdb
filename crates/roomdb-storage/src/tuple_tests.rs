@@ -6,6 +6,7 @@ fn round_trips_header_and_payload() {
         writer: 42,
         tombstone: true,
         undo: 7,
+        overflow: 0,
     };
     let stored = encode(header, b"payload");
     assert_eq!(stored.len(), HEADER_LEN + 7);
@@ -22,6 +23,7 @@ fn rejects_short_or_malformed_input() {
             writer: 1,
             tombstone: false,
             undo: 0,
+            overflow: 0,
         },
         b"",
     );
@@ -36,6 +38,7 @@ fn empty_payload_is_allowed() {
             writer: 3,
             tombstone: false,
             undo: 0,
+            overflow: 0,
         },
         b"",
     );

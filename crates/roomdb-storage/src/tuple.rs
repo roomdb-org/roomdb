@@ -1,8 +1,9 @@
-//! Tuple header: the 17 bytes stored in front of every value in a leaf.
+//! Tuple header: the 25 bytes stored in front of every value in a leaf.
 //!
 //! `writer` is the transaction that wrote the value; `tombstone` marks a deleted
-//! version (unused until versions are kept); `undo` points at the previous version
-//! in the undo store (zero for none, also unused until the store exists).
+//! version; `undo` points at the previous version in the undo store (zero for none);
+//! `overflow` is the first page of the chain that holds a large value (zero when the
+//! value is inline, in which case the payload is the value).
 
 use roomdb_common::Result;
 
@@ -10,7 +11,7 @@ use crate::pager::{corrupt, le64};
 pub(crate) use crate::tuple_header::TupleHeader;
 
 /// Bytes of header in front of each stored value.
-pub(crate) const HEADER_LEN: usize = 17;
+pub(crate) const HEADER_LEN: usize = 25;
 
 /// Builds the stored bytes for a value: header, then payload.
 pub(crate) fn encode(header: TupleHeader, payload: &[u8]) -> Vec<u8> {
@@ -18,6 +19,7 @@ pub(crate) fn encode(header: TupleHeader, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&header.writer.to_le_bytes());
     out.push(u8::from(header.tombstone));
     out.extend_from_slice(&header.undo.to_le_bytes());
+    out.extend_from_slice(&header.overflow.to_le_bytes());
     out.extend_from_slice(payload);
     out
 }
@@ -36,6 +38,7 @@ pub(crate) fn decode(stored: &[u8]) -> Result<(TupleHeader, &[u8])> {
         writer: le64(&stored[0..8]),
         tombstone,
         undo: le64(&stored[9..17]),
+        overflow: le64(&stored[17..25]),
     };
     Ok((header, &stored[HEADER_LEN..]))
 }

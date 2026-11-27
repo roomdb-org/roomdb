@@ -126,7 +126,7 @@ Mechanisms the code relies on:
 ## Status
 
 **Built** (storage unless noted): pager with checksums; WAL with ARIES-style recovery; control
-file; clustered B+tree with keys up to page/8 and inline values up to page/4; exclusive key locks for writes with no-wait conflicts; serializable snapshot isolation for
+file; clustered B+tree with keys up to page/8, values up to 16 MiB, and values above page/4 kept in overflow chains; exclusive key locks for writes with no-wait conflicts; serializable snapshot isolation for
 in-process transactions, with snapshot and read committed levels chosen per transaction by
 `begin_with` (`Error::Conflict` on refusal); tuple headers and an undo store; snapshot reads
 that walk undo chains; purge; the write lease; the coordination region with per-slot liveness;
@@ -153,7 +153,10 @@ runs with no transaction open in the process (the trim is logged, then the file 
 - SQL binding, planning and execution (M4 phases 2 and 3). The parser is built (`roomdb-sql`).
   Range iteration is part of phase 2.
 - The v2 wire protocol and the C API.
-- Overflow pages. Values above page/4 are rejected.
+- Overflow chains are tested but not yet exercised by the power-loss harness, and a value is
+  read whole, with no streaming. A chain belongs to one stored version: purge frees the chains
+  of versions it cuts, a rolled-back put frees the chain it wrote, and `check` counts every
+  chain page as reachable or free.
 - Continuous integration has never run. `.github/workflows/ci.yml` exists but is unverified until
   it runs on GitHub.
 - Automated testing on Linux. The code compiles for Linux, but only macOS has been exercised.

@@ -7,6 +7,7 @@ use proptest::prelude::*;
 use roomdb_common::{Error, LockMode, Rng, Vfs, VfsFile};
 use roomdb_sim::{CrashMode, SimVfs, SplitMix64};
 
+use crate::btree::MAX_VALUE_LEN;
 use crate::slot_model_tests::SlotModel;
 use crate::{BTree, TxnId};
 
@@ -986,18 +987,18 @@ pub(crate) fn limits_and_page_sizes_are_enforced() {
 
     let mut tree = BTree::create(&vfs, "c", PAGE, 8).unwrap();
     assert_eq!(tree.max_key_len(), 512);
-    assert_eq!(tree.max_value_len(), 1024);
+    assert_eq!(tree.max_value_len(), MAX_VALUE_LEN);
     let t = tree.begin().unwrap();
     assert!(matches!(
         tree.put(t, &[0u8; 513], b"v"),
         Err(Error::KeyTooLarge { len: 513, max: 512 })
     ));
     assert!(matches!(
-        tree.put(t, b"k", &[0u8; 1025]),
+        tree.put(t, b"k", &vec![0u8; MAX_VALUE_LEN + 1]),
         Err(Error::ValueTooLarge {
-            len: 1025,
-            max: 1024
-        })
+            len,
+            max
+        }) if len == MAX_VALUE_LEN + 1 && max == MAX_VALUE_LEN
     ));
     tree.put(t, &[0u8; 512], &[0u8; 1024]).unwrap();
     tree.commit(t).unwrap();
@@ -3219,5 +3220,248 @@ pub(crate) mod power {
             vec![(b"kept".to_vec(), b"1".to_vec())],
             "an uncommitted write survived recovery"
         );
+    }
+}
+
+/// Values that leave the leaf: overflow chains, their freeing, and their crash safety.
+mod overflow_values {
+    use super::*;
+    use crate::Isolation;
+    use crate::btree::MAX_VALUE_LEN;
+    use crate::overflow;
+    use roomdb_sim::CrashMode;
+
+    /// A value of `len` bytes that is not a repetition of one byte, so a misplaced chunk shows.
+    fn value(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+            .collect()
+    }
+
+    fn tree() -> (SimVfs, BTree<SimVfs>) {
+        let vfs = SimVfs::new();
+        let tree = BTree::create(&vfs, PATH, PAGE, 16).unwrap();
+        (vfs, tree)
+    }
+
+    /// Writes `value` under `key` in one committed transaction.
+    fn commit_put(tree: &mut BTree<SimVfs>, key: &[u8], value: &[u8]) {
+        let t = tree.begin().unwrap();
+        tree.put(t, key, value).unwrap();
+        tree.commit(t).unwrap();
+    }
+
+    fn read(tree: &mut BTree<SimVfs>, key: &[u8]) -> Option<Vec<u8>> {
+        let t = tree.begin().unwrap();
+        let v = tree.get(t, key).unwrap();
+        tree.commit(t).unwrap();
+        v
+    }
+
+    #[test]
+    fn values_around_the_inline_limit_round_trip() {
+        let (_vfs, mut tree) = tree();
+        let inline = PAGE as usize / 4;
+        for (i, len) in [
+            0,
+            1,
+            inline - 1,
+            inline,
+            inline + 1,
+            3 * overflow::capacity(PAGE as usize) + 17,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("k{i}");
+            let v = value(len, i as u8);
+            commit_put(&mut tree, key.as_bytes(), &v);
+            assert_eq!(read(&mut tree, key.as_bytes()), Some(v), "length {len}");
+        }
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn a_large_value_round_trips_and_is_counted_by_check() {
+        let (_vfs, mut tree) = tree();
+        let v = value(1 << 20, 7);
+        commit_put(&mut tree, b"big", &v);
+        assert_eq!(read(&mut tree, b"big"), Some(v));
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn the_largest_accepted_value_is_stored_and_one_more_byte_is_refused() {
+        let (_vfs, mut tree) = tree();
+        let t = tree.begin().unwrap();
+        assert!(matches!(
+            tree.put(t, b"k", &vec![0u8; MAX_VALUE_LEN + 1]),
+            Err(Error::ValueTooLarge { .. })
+        ));
+        tree.rollback(t).unwrap();
+    }
+
+    #[test]
+    fn overwriting_keeps_the_old_value_for_a_snapshot_and_check_still_passes() {
+        let (_vfs, mut tree) = tree();
+        let old = value(3000, 1);
+        let new = value(9000, 2);
+        commit_put(&mut tree, b"k", &old);
+        let reader = tree.begin_with(Isolation::Snapshot).unwrap();
+        commit_put(&mut tree, b"k", &new);
+        assert_eq!(tree.get(reader, b"k").unwrap(), Some(old));
+        tree.commit(reader).unwrap();
+        assert_eq!(read(&mut tree, b"k"), Some(new));
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn rolling_back_a_large_put_frees_its_chain() {
+        let (_vfs, mut tree) = tree();
+        let v = value(20_000, 3);
+        let t = tree.begin().unwrap();
+        tree.put(t, b"k", &v).unwrap();
+        tree.rollback(t).unwrap();
+        tree.check().unwrap();
+        let pages = tree.page_count();
+        for _ in 0..5 {
+            let t = tree.begin().unwrap();
+            tree.put(t, b"k", &v).unwrap();
+            tree.rollback(t).unwrap();
+        }
+        assert_eq!(
+            tree.page_count(),
+            pages,
+            "rollbacks must reuse the freed pages"
+        );
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn rolling_back_an_update_restores_the_old_value_and_frees_the_new_chain() {
+        let (_vfs, mut tree) = tree();
+        let old = value(12_000, 4);
+        commit_put(&mut tree, b"k", &old);
+        let t = tree.begin().unwrap();
+        tree.put(t, b"k", &value(30_000, 5)).unwrap();
+        tree.rollback(t).unwrap();
+        assert_eq!(read(&mut tree, b"k"), Some(old));
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn purge_frees_the_chains_of_versions_nobody_can_read() {
+        let (_vfs, mut tree) = tree();
+        let first = value(16_000, 6);
+        let second = value(16_000, 7);
+        commit_put(&mut tree, b"k", &first);
+        commit_put(&mut tree, b"k", &second);
+        tree.purge().unwrap();
+        tree.check().unwrap();
+        assert_eq!(read(&mut tree, b"k"), Some(second));
+        // Purge freed the first version's chain, so writing a value that size again reuses it.
+        let pages = tree.page_count();
+        commit_put(&mut tree, b"k", &first);
+        assert_eq!(tree.page_count(), pages, "the freed chain must be reused");
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn deleting_a_large_value_and_purging_frees_everything() {
+        let (_vfs, mut tree) = tree();
+        commit_put(&mut tree, b"k", &value(20_000, 8));
+        let t = tree.begin().unwrap();
+        assert!(tree.delete(t, b"k").unwrap());
+        tree.commit(t).unwrap();
+        tree.purge().unwrap();
+        tree.check().unwrap();
+        assert_eq!(read(&mut tree, b"k"), None);
+    }
+
+    #[test]
+    fn a_read_only_handle_reads_a_chain_the_writer_committed() {
+        let vfs = SimVfs::new();
+        let mut writer = BTree::create(&vfs, PATH, PAGE, 16).unwrap();
+        let v = value(30_000, 11);
+        commit_put(&mut writer, b"k", &v);
+        let mut reader = BTree::open_read_only(&vfs, PATH, 16).unwrap();
+        let s = reader.begin_snapshot().unwrap();
+        assert_eq!(reader.get(s, b"k").unwrap(), Some(v));
+        reader.commit(s).unwrap();
+    }
+
+    #[test]
+    fn a_committed_large_value_survives_a_crash() {
+        let (vfs, mut tree) = tree();
+        let v = value(50_000, 9);
+        commit_put(&mut tree, b"k", &v);
+        drop(tree);
+        vfs.crash(CrashMode::DropUnsynced);
+        let mut tree = BTree::open(&vfs, PATH, 16).unwrap();
+        assert_eq!(read(&mut tree, b"k"), Some(v));
+        tree.check().unwrap();
+    }
+
+    #[test]
+    fn an_uncommitted_large_value_is_gone_after_a_crash_and_its_pages_are_free() {
+        let (vfs, mut tree) = tree();
+        let t = tree.begin().unwrap();
+        tree.put(t, b"k", &value(50_000, 10)).unwrap();
+        tree.checkpoint().unwrap();
+        drop(tree);
+        vfs.crash(CrashMode::Torn(5));
+        let mut tree = BTree::open(&vfs, PATH, 16).unwrap();
+        assert_eq!(read(&mut tree, b"k"), None);
+        tree.check().unwrap();
+    }
+
+    /// Sizes that straddle the inline limit, the chain boundaries, and the largest value.
+    const SIZES: [usize; 5] = [0, 200, 1024, 5000, 40_000];
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 150, ..ProptestConfig::default() })]
+
+        /// Each step writes or deletes one key in its own transaction, which commits or rolls
+        /// back, and sometimes purges. After every step the entries match a model, and `check`
+        /// finds no page leaked or doubly used.
+        #[test]
+        fn random_sizes_commit_roll_back_and_purge_like_a_model(
+            steps in proptest::collection::vec((0u8..4, 0usize..SIZES.len(), 0u8..5), 1..30),
+        ) {
+            let (_vfs, mut tree) = tree();
+            let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            for (n, (key, size, action)) in steps.into_iter().enumerate() {
+                let key = vec![b'k', key];
+                let v = value(SIZES[size], n as u8);
+                let t = tree.begin().unwrap();
+                match action {
+                    // Commit a put.
+                    0 | 1 => {
+                        tree.put(t, &key, &v).unwrap();
+                        tree.commit(t).unwrap();
+                        model.insert(key, v);
+                    }
+                    // Roll back a put: the model keeps the old value.
+                    2 => {
+                        tree.put(t, &key, &v).unwrap();
+                        tree.rollback(t).unwrap();
+                    }
+                    // Commit a delete.
+                    3 => {
+                        tree.delete(t, &key).unwrap();
+                        tree.commit(t).unwrap();
+                        model.remove(&key);
+                    }
+                    _ => {
+                        tree.rollback(t).unwrap();
+                        tree.purge().unwrap();
+                    }
+                }
+                let entries = tree.entries().unwrap();
+                let want: Vec<(Vec<u8>, Vec<u8>)> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                prop_assert_eq!(entries, want);
+                prop_assert!(tree.check().is_ok(), "check failed after step {n}: {:?}", tree.check());
+            }
+        }
     }
 }
