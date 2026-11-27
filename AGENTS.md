@@ -173,9 +173,16 @@ the encoded primary key, with an empty value. A unique insert point-reads the ke
 - Freeing free pages in the middle of the data file. Only the run of free pages at the end of
   the file is returned, and a live page above a free page blocks the rest.
 - A reader's snapshot has no cross-process write-skew protection beyond the safe-snapshot gate.
-- SQL planning and execution (M4 phase 3), and range iteration (M4 phase 2). The parser
-  (`roomdb-sql`) and the binder are built. A bound statement is valid only for the catalog it was
-  bound against.
+- SQL execution is partly built (M4 phase 3). The parser, binder, stored catalog, row layer,
+  unique indexes, range cursor and single-table executor are built, in `roomdb-sql`. Not built:
+  joins, aggregates, `GROUP BY`, `HAVING`, `DISTINCT`, `OFFSET`, `IN`, `BETWEEN`, `CASE`, `CAST`,
+  foreign keys and `CHECK`, planning and index selection, savepoints, and the sqllogictest gate.
+  The executor scans each table fully and reads it into memory. A bound statement is valid only
+  for the catalog it was bound against. A failed statement is rolled back to its start, so the
+  transaction stays usable. The caller rolls back only to abandon a transaction, or after a doomed
+  conflict. Uniqueness and primary keys are checked at statement end: UPDATE deletes the matched
+  rows before it inserts the new ones, so `UPDATE s SET id = id + 1` succeeds, and a duplicate that
+  survives the statement is refused.
 - Raw keys written straight to the tree are not checked against the catalog's reserved byte `0xff`.
   The row layer checks every key it writes with `check_user_key`.
 - Row layer limits: a table needs a PRIMARY KEY. TIMESTAMP and NULL-typed columns are refused with
