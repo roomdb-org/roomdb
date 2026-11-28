@@ -19,9 +19,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use std::sync::Arc;
+
 use roomdb_common::{Error, Result, VfsFile};
 
 use crate::ctl::Ctl;
+use crate::group_commit::GroupCommit;
 pub(crate) use crate::header::Header;
 pub(crate) use crate::limits::Limits;
 use crate::node::Node;
@@ -80,8 +83,12 @@ pub(crate) struct Engine<F: VfsFile> {
     header: Header,
     /// Open transactions, each with its most recent record.
     txns: BTreeMap<TxnId, Lsn>,
-    /// Committed transactions and the LSN of their commit record. Rebuilt from the whole log on open.
+    /// Committed transactions and the position their commit is visible from. Rebuilt from the log on open.
     commits: BTreeMap<TxnId, Lsn>,
+    /// Transactions whose `Commit` record is appended but not yet published, with the record's
+    /// LSN. Readers do not see them until [`Engine::finish_commit`]. A checkpoint lists them as
+    /// committed: it syncs the log first, so their records are durable by then.
+    committing: BTreeMap<TxnId, Lsn>,
     /// Pages whose full image is in the log since the last checkpoint.
     full_image_logged: BTreeSet<PageId>,
     /// Present only in a read-only engine: the log changes it reads pages through.
@@ -115,12 +122,13 @@ impl<F: VfsFile> Engine<F> {
     pub(crate) fn create(
         data: F,
         wal_files: [F; 2],
+        wal_syncs: [F; 2],
         ctl_file: F,
         page_size: usize,
         cache_pages: usize,
         limits: Limits,
     ) -> Result<Self> {
-        let wal = Wal::create(wal_files)?;
+        let wal = Wal::create(wal_files, wal_syncs)?;
         let ctl = Ctl::create(ctl_file)?;
         let header = Header {
             page_size,
@@ -142,6 +150,7 @@ impl<F: VfsFile> Engine<F> {
             header,
             txns: BTreeMap::new(),
             commits: BTreeMap::new(),
+            committing: BTreeMap::new(),
             full_image_logged: BTreeSet::new(),
             reader: None,
         };
@@ -161,11 +170,12 @@ impl<F: VfsFile> Engine<F> {
     pub(crate) fn open(
         data: F,
         wal_files: [F; 2],
+        wal_syncs: [F; 2],
         ctl_file: F,
         cache_pages: usize,
     ) -> Result<Self> {
         let (ctl, state) = Ctl::open(ctl_file)?;
-        let (mut wal, records) = Wal::open(wal_files, state.active)?;
+        let (mut wal, records) = Wal::open(wal_files, wal_syncs, state.active)?;
         wal.truncate_to_end()?;
         let page_size = probe_page_size(&data)?;
         let durable = wal.durable();
@@ -187,6 +197,7 @@ impl<F: VfsFile> Engine<F> {
             },
             txns: BTreeMap::new(),
             commits: BTreeMap::new(),
+            committing: BTreeMap::new(),
             full_image_logged: BTreeSet::new(),
             reader: None,
         };
@@ -199,11 +210,12 @@ impl<F: VfsFile> Engine<F> {
     pub(crate) fn open_reader(
         data: F,
         wal_files: [F; 2],
+        wal_syncs: [F; 2],
         ctl_file: F,
         cache_pages: usize,
     ) -> Result<Self> {
         let (ctl, state) = Ctl::open(ctl_file)?;
-        let wal = Wal::open_reader(wal_files, state.active)?;
+        let wal = Wal::open_reader(wal_files, wal_syncs, state.active)?;
         let page_size = probe_page_size(&data)?;
         let durable = wal.durable();
         let scanned = wal.base();
@@ -225,6 +237,7 @@ impl<F: VfsFile> Engine<F> {
             },
             txns: BTreeMap::new(),
             commits: BTreeMap::new(),
+            committing: BTreeMap::new(),
             full_image_logged: BTreeSet::new(),
             reader: Some(ReadState {
                 changes: BTreeMap::new(),
@@ -488,11 +501,6 @@ impl<F: VfsFile> Engine<F> {
         FAIL_AFTER_COPY.with(|f| f.set(true));
     }
 
-    /// Log position of a transaction's commit record, if it committed and is still known.
-    pub(crate) fn commit_lsn(&self, txn: TxnId) -> Option<Lsn> {
-        self.commits.get(&txn).copied()
-    }
-
     /// First LSN of the active log file. Tests check that checkpoints move it.
     #[cfg(test)]
     pub(crate) fn log_base(&self) -> Lsn {
@@ -641,14 +649,65 @@ impl<F: VfsFile> Engine<F> {
         Ok(id)
     }
 
-    /// Commits a transaction. Returns once its records are durable in the log.
+    /// Commits a transaction and syncs the log before it returns, with the caller holding the
+    /// engine. The engine's own transactions (purge, trimming) commit this way.
     pub(crate) fn commit(&mut self, txn: TxnId) -> Result<()> {
+        self.commit_append(txn)?;
+        self.wal.flush()?;
+        self.finish_commit(txn)?;
+        self.pager.set_durable(self.wal.durable());
+        self.pager.trim()
+    }
+
+    /// Appends a transaction's `Commit` record and takes the transaction out of the open set. The
+    /// record is not yet durable, and the commit is not published: readers do not see it until
+    /// [`Engine::finish_commit`]. The caller waits on [`Engine::commit_group`] for the record
+    /// first.
+    /// Returns the LSN just past the record, which is the point the wait must reach.
+    pub(crate) fn commit_append(&mut self, txn: TxnId) -> Result<Lsn> {
         let last = self.last_of(txn)?;
         let commit_lsn = self.wal.append(&Record::Commit { txn, prev: last })?;
-        self.wal.flush()?;
         self.txns.remove(&txn);
-        self.commits.insert(txn, commit_lsn);
-        self.pager.set_durable(self.wal.durable());
+        self.committing.insert(txn, commit_lsn);
+        Ok(self.wal.end())
+    }
+
+    /// Publishes a commit whose record is durable. A reader at log position `S` sees a commit
+    /// stored at `c` when `c < S`. Readers that began before this call have `S` before the current
+    /// end, so they keep their view. Readers that begin from now on have `S` at or past the end.
+    /// The commit is stored at the last byte before the end. No record starts there, so that value
+    /// is below every later position and above every earlier one.
+    pub(crate) fn finish_commit(&mut self, txn: TxnId) -> Result<()> {
+        if self.committing.remove(&txn).is_none() {
+            return Err(Error::NoTransaction);
+        }
+        self.commits.insert(txn, self.wal.end() - 1);
+        Ok(())
+    }
+
+    /// Ends a commit whose record never became durable. Nothing is logged. A later record for the
+    /// transaction would make recovery read it as committed, so the record simply stays unsynced.
+    pub(crate) fn abandon_commit(&mut self, txn: TxnId) {
+        self.committing.remove(&txn);
+    }
+
+    /// Fails if an earlier log sync failed. A commit checks this before it appends.
+    pub(crate) fn check_log(&self) -> Result<()> {
+        self.wal.group().check()
+    }
+
+    /// The group that shares log syncs. See [`GroupCommit`].
+    pub(crate) fn commit_group(&self) -> Arc<GroupCommit<F>> {
+        self.wal.group()
+    }
+
+    /// Records below this LSN are durable.
+    pub(crate) fn durable(&self) -> Lsn {
+        self.wal.durable()
+    }
+
+    /// Drops clean pages the cache no longer needs. Called once a commit is durable.
+    pub(crate) fn trim_pages(&mut self) -> Result<()> {
         self.pager.trim()
     }
 
@@ -679,7 +738,14 @@ impl<F: VfsFile> Engine<F> {
         self.pager.sync_data()?;
 
         let active: Vec<(TxnId, Lsn)> = self.open_txns();
-        let commits: Vec<(TxnId, Lsn)> = self.commits.iter().map(|(&t, &l)| (t, l)).collect();
+        // Commits still waiting for their sync are listed as committed too. The sync at the top of
+        // this function made their records durable, so recovery must treat them as committed.
+        let commits: Vec<(TxnId, Lsn)> = self
+            .commits
+            .iter()
+            .chain(self.committing.iter())
+            .map(|(&t, &l)| (t, l))
+            .collect();
         let lsn = self.wal.append(&Record::Checkpoint {
             active: active.clone(),
             commits,

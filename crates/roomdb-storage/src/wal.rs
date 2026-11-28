@@ -4,9 +4,12 @@
 //! `len u32`, `crc32c u32` over the payload, then the payload. A record's LSN is
 //! its byte position in the logical log, so LSNs keep growing across restarts.
 
+use std::sync::Arc;
+
 use roomdb_common::{Error, Result, VfsFile};
 
 use crate::cursor::Cursor;
+use crate::group_commit::GroupCommit;
 use crate::pager::{PageId, corrupt, le32, le64};
 
 /// Log sequence number: the position of a record in the logical log.
@@ -291,8 +294,8 @@ pub(crate) struct Wal<F: VfsFile> {
     base: Lsn,
     /// LSN the next record will get.
     end: Lsn,
-    /// Records below this LSN are durable.
-    durable: Lsn,
+    /// Owns the durable point and the leader's sync handles. See [`GroupCommit`].
+    group: Arc<GroupCommit<F>>,
 }
 
 #[cfg(test)]
@@ -368,20 +371,24 @@ fn read_frame_at<F: VfsFile>(file: &F, offset: u64, lsn: Lsn) -> Result<Record> 
 
 impl<F: VfsFile> Wal<F> {
     /// Writes a fresh, empty log header into the first file and makes it durable.
-    pub(crate) fn create(mut files: [F; 2]) -> Result<Self> {
+    pub(crate) fn create(mut files: [F; 2], syncs: [F; 2]) -> Result<Self> {
         write_header(&mut files[0], FIRST_LSN)?;
         Ok(Self {
             files,
             active: 0,
             base: FIRST_LSN,
             end: FIRST_LSN,
-            durable: FIRST_LSN,
+            group: Arc::new(GroupCommit::new(syncs, FIRST_LSN, 0)),
         })
     }
 
     /// Opens the active log file and returns every intact record in order. Scanning
     /// stops at the first damaged frame, which is how a torn tail is recognized.
-    pub(crate) fn open(files: [F; 2], active: usize) -> Result<(Self, Vec<(Lsn, Record)>)> {
+    pub(crate) fn open(
+        files: [F; 2],
+        syncs: [F; 2],
+        active: usize,
+    ) -> Result<(Self, Vec<(Lsn, Record)>)> {
         let base = read_base(&files[active])?;
         let file = &files[active];
         let size = file.size()?;
@@ -419,21 +426,21 @@ impl<F: VfsFile> Wal<F> {
             active,
             base,
             end: lsn,
-            durable: lsn,
+            group: Arc::new(GroupCommit::new(syncs, lsn, active)),
         };
         Ok((wal, records))
     }
 
     /// Opens a log for reading. Nothing is scanned or cut off: the reader asks for the
     /// records it needs with [`Wal::read_range`].
-    pub(crate) fn open_reader(files: [F; 2], active: usize) -> Result<Self> {
+    pub(crate) fn open_reader(files: [F; 2], syncs: [F; 2], active: usize) -> Result<Self> {
         let base = read_base(&files[active])?;
         Ok(Self {
             files,
             active,
             base,
             end: base,
-            durable: base,
+            group: Arc::new(GroupCommit::new(syncs, base, active)),
         })
     }
 
@@ -442,7 +449,7 @@ impl<F: VfsFile> Wal<F> {
         self.base = read_base(&self.files[active])?;
         self.active = active;
         self.end = self.base;
-        self.durable = self.base;
+        self.group.reset(self.base, active);
         Ok(())
     }
 
@@ -486,7 +493,12 @@ impl<F: VfsFile> Wal<F> {
 
     /// Records below this LSN are durable.
     pub(crate) fn durable(&self) -> Lsn {
-        self.durable
+        self.group.durable()
+    }
+
+    /// The group that shares this log's syncs. Commits wait on it without the tree lock.
+    pub(crate) fn group(&self) -> Arc<GroupCommit<F>> {
+        Arc::clone(&self.group)
     }
 
     /// Appends a record and returns its LSN. The record is not yet durable.
@@ -500,6 +512,7 @@ impl<F: VfsFile> Wal<F> {
         let offset = self.offset_of(lsn);
         self.file_mut().write_at(&frame, offset)?;
         self.end += frame.len() as u64;
+        self.group.note_appended(self.end);
         Ok(lsn)
     }
 
@@ -592,12 +605,15 @@ impl<F: VfsFile> Wal<F> {
     pub(crate) fn activate(&mut self, active: usize, base: Lsn) {
         self.active = active;
         self.base = base;
+        self.group.set_active(active);
     }
 
-    /// Makes every appended record durable.
+    /// Makes every appended record durable. Refused once a log sync has failed, so that no
+    /// record of a commit that was reported failed can be made durable by this process later.
     pub(crate) fn flush(&mut self) -> Result<()> {
+        self.group.check()?;
         self.file_mut().sync()?;
-        self.durable = self.end;
+        self.group.mark_durable(self.end);
         Ok(())
     }
 

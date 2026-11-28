@@ -17,6 +17,8 @@ pub mod fuzz_hooks;
 mod coord;
 mod ctl;
 mod engine;
+mod group_commit;
+mod group_state;
 mod node;
 mod overflow;
 mod pager;
@@ -62,6 +64,7 @@ mod tuple_header;
 mod wslot_tests;
 
 pub use btree::{BTree, Isolation, PurgeStats, VacuumStats};
+pub use group_commit::GroupCommit;
 pub use pager::{MAX_PAGE_SIZE, MIN_PAGE_SIZE, PageId};
 pub use range_cursor::RangeCursor;
 pub use statement_mark::StatementMark;

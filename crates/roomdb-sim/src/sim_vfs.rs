@@ -47,6 +47,12 @@ impl SimVfs {
         self.lock().mutating_ops
     }
 
+    /// Number of successful file syncs, across all files, since the simulator was created.
+    /// Tests use it to count how many log syncs a group of commits shared.
+    pub fn syncs(&self) -> u64 {
+        self.lock().syncs
+    }
+
     pub(crate) fn lock(&self) -> MutexGuard<'_, DiskState> {
         self.disk
             .lock()

@@ -1,8 +1,8 @@
-use crate::lock;
 use crate::sql_error::SqlError;
 use crate::sql_script;
 use crate::user_key::{check_user_key_len, max_user_key_len, stored_key};
 use crate::{Output, ResultSet};
+use crate::{commit_txn, lock};
 use roomdb_common::{Result, Vfs};
 use roomdb_storage::BTree;
 use roomdb_storage::TxnId;
@@ -96,7 +96,7 @@ impl<V: Vfs> Transaction<V> {
     /// Makes the transaction's changes durable. Returns once they are in the log on disk.
     pub fn commit(mut self) -> Result<()> {
         self.finished = true;
-        lock(&self.tree).commit(self.id)
+        commit_txn(&self.tree, self.id)
     }
 
     /// Discards the transaction's changes.

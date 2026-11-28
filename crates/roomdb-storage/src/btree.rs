@@ -32,8 +32,11 @@ use std::io;
 
 use roomdb_common::{Error, LockMode, Result, Vfs, VfsFile};
 
+use std::sync::Arc;
+
 use crate::coord::Coord;
 use crate::engine::{Engine, FROZEN, Limits, View, undo_page_of};
+use crate::group_commit::GroupCommit;
 use crate::node::{Node, split_internal, split_leaf};
 use crate::overflow;
 use crate::pager::{PageId, check_page_size, corrupt};
@@ -330,12 +333,21 @@ impl<V: Vfs> BTree<V> {
         lease.lock(LockMode::Exclusive).map_err(lock_error)?;
         let data = vfs.create(&data)?;
         let wal_a = vfs.create(&wal)?;
-        let wal_b = vfs.create(&wal_b)?;
+        let wal_b_file = vfs.create(&wal_b)?;
         let ctl = vfs.create(&ctl)?;
         let coord = Coord::attach(vfs, path, max_transaction_age_nanos)?;
         coord.clear_data_written();
         vfs.sync_dir(parent_dir(path))?;
-        let eng = Engine::create(data, [wal_a, wal_b], ctl, size, cache_pages, limits)?;
+        let syncs = [vfs.open(&wal)?, vfs.open(&wal_b)?];
+        let eng = Engine::create(
+            data,
+            [wal_a, wal_b_file],
+            syncs,
+            ctl,
+            size,
+            cache_pages,
+            limits,
+        )?;
         // No transaction is open yet, so the safe LSN is the stable LSN.
         let at = eng.log_end();
         coord.set_stable(at);
@@ -375,10 +387,11 @@ impl<V: Vfs> BTree<V> {
         let mut lease = vfs.open(&lock)?;
         lease.lock(LockMode::Exclusive).map_err(lock_error)?;
         let data = vfs.open(&data)?;
+        let syncs = [vfs.open(&wal)?, vfs.open(&wal_b)?];
         let wal_a = vfs.open(&wal)?;
         let wal_b = vfs.open(&wal_b)?;
         let ctl = vfs.open(&ctl)?;
-        let eng = Engine::open(data, [wal_a, wal_b], ctl, cache_pages)?;
+        let eng = Engine::open(data, [wal_a, wal_b], syncs, ctl, cache_pages)?;
         let coord = Coord::attach(vfs, path, eng.max_transaction_age())?;
         let mut tree = Self::with_parts(eng, Some(lease), coord);
         let mut losers = tree.eng.open_txns();
@@ -396,11 +409,12 @@ impl<V: Vfs> BTree<V> {
     pub fn open_read_only(vfs: &V, path: &str, cache_pages: usize) -> Result<Self> {
         let [data, wal, wal_b, ctl, _lock] = companion_names(path);
         let data = vfs.open(&data)?;
+        let syncs = [vfs.open(&wal)?, vfs.open(&wal_b)?];
         let wal_a = vfs.open(&wal)?;
         let wal_b = vfs.open(&wal_b)?;
         let ctl = vfs.open(&ctl)?;
         let coord = Coord::attach_reader(vfs, path)?;
-        let eng = Engine::open_reader(data, [wal_a, wal_b], ctl, cache_pages)?;
+        let eng = Engine::open_reader(data, [wal_a, wal_b], syncs, ctl, cache_pages)?;
         Ok(Self::with_parts(eng, None, coord))
     }
 
@@ -505,12 +519,41 @@ impl<V: Vfs> BTree<V> {
         Ok(txn)
     }
 
-    /// Commits a transaction. Returns once its changes are durable. On a read-only
-    /// handle, ends a snapshot instead.
+    /// Commits a transaction. Returns once its changes are durable and published. On a read-only
+    /// handle, ends a snapshot instead. If the wait fails, the transaction ends as aborted and the
+    /// error is returned.
+    ///
+    /// This waits for the log sync with the handle held. Commits from other threads cannot append
+    /// while it waits, so they cannot join its sync. A caller that holds a lock on the handle
+    /// should use [`BTree::commit_begin`], [`BTree::commit_group`], and then either
+    /// [`BTree::commit_finish`] or [`BTree::commit_abandon`], which release the lock during the
+    /// wait.
     pub fn commit(&mut self, txn: TxnId) -> Result<()> {
         if self.is_read_only() {
             return self.end_reader_snapshot(txn, true);
         }
+        let end = self.commit_begin(txn)?;
+        match self.eng.commit_group().wait_durable(end) {
+            Ok(()) => self.commit_finish(txn),
+            Err(error) => {
+                self.commit_abandon(txn);
+                Err(error)
+            }
+        }
+    }
+
+    /// First half of a commit. Checks that the transaction may commit, and appends its `Commit`
+    /// record. The transaction stays open for visibility and conflicts, so other transactions see
+    /// its changes as uncommitted and its keys stay locked. Returns the log position just past that
+    /// record. The commit is durable once the group reports that position durable.
+    ///
+    /// Then the caller waits for that position on [`BTree::commit_group`], without this handle's
+    /// lock. If the wait returns `Ok`, the caller calls [`BTree::commit_finish`], which publishes
+    /// the commit. If the wait fails, the caller calls [`BTree::commit_abandon`]. Concurrent
+    /// commits that wait together share one log sync.
+    pub fn commit_begin(&mut self, txn: TxnId) -> Result<Lsn> {
+        self.writable()?;
+        self.eng.check_log()?;
         self.expire_transactions()?;
         if self.expired.remove(&txn) {
             return Err(Error::TransactionTooOld);
@@ -529,16 +572,53 @@ impl<V: Vfs> BTree<V> {
             self.rollback_writer(txn)?;
             return Err(serialization_failure(txn));
         }
+        // Expiry skips the transaction from here on: rolling it back would append records after
+        // its `Commit` record.
         self.started.remove(&txn);
-        self.eng.commit(txn)?;
+        let end = self.eng.commit_append(txn)?;
+        self.ssi.get_mut().mark_committing(txn);
+        Ok(end)
+    }
+
+    /// The group that shares this handle's log syncs. See [`BTree::commit_begin`].
+    pub fn commit_group(&self) -> Arc<GroupCommit<V::File>> {
+        self.eng.commit_group()
+    }
+
+    /// Ends a commit whose wait failed. The transaction counts as aborted in this process: it is
+    /// never published, and its keys and writer state are released. Nothing is logged for it,
+    /// because its `Commit` record may be in the log and any record after it would be read as a
+    /// commit. After a failed sync the database refuses commits and log syncs, so the record
+    /// cannot be made durable by this process later. What a crash leaves depends on whether the
+    /// record reached the disk. If it did, recovery commits the transaction. If it did not,
+    /// recovery undoes it. That is the one case where the caller's error and the disk can disagree.
+    pub fn commit_abandon(&mut self, txn: TxnId) {
+        self.eng.abandon_commit(txn);
         self.writers.remove(&txn);
         self.levels.remove(&txn);
-        if let Some(lsn) = self.eng.commit_lsn(txn) {
-            self.ssi.get_mut().committed(txn, lsn);
-        }
         self.read_only.remove(&txn);
+        self.ssi.get_mut().forget(txn);
         self.release(txn);
-        self.end_operation()
+    }
+
+    /// Second half of a commit, after the wait for its record returned `Ok`. Publishes the commit
+    /// to readers that begin from now on, releases the transaction's keys and its writer state,
+    /// publishes the stable LSN without syncing, drops clean cache pages, and runs the maintenance
+    /// that waits for an operation boundary: snapshot publication, purge and checkpoint.
+    pub fn commit_finish(&mut self, txn: TxnId) -> Result<()> {
+        self.eng.finish_commit(txn)?;
+        self.writers.remove(&txn);
+        self.levels.remove(&txn);
+        self.read_only.remove(&txn);
+        // The commit is published at the current end, so readers that began earlier stay
+        // concurrent with it. See `Engine::finish_commit`.
+        self.ssi.get_mut().committed(txn, self.eng.log_end());
+        self.release(txn);
+        self.publish_stable_lazy();
+        self.eng.trim_pages()?;
+        self.publish_snapshots();
+        self.maybe_purge(true)?;
+        self.maybe_checkpoint()
     }
 
     /// Undoes a transaction's changes and ends it. On a read-only handle, ends a snapshot.
@@ -766,6 +846,16 @@ impl<V: Vfs> BTree<V> {
     /// log at an LSN published here. The safe LSN is the stable LSN only when no read-write
     /// transaction is open, and zero otherwise. The stable LSN is stored first, but no reader in
     /// another process reads it, so that order is not relied on across processes.
+    /// Publishes the stable and safe LSNs without syncing. Stable is the durable LSN, so it never
+    /// passes the durable log. Safe is that LSN only when no writer is open and every record is
+    /// durable. Used on the commit path, where the group's sync makes the record durable.
+    fn publish_stable_lazy(&mut self) {
+        let at = self.eng.durable();
+        self.coord.set_stable(at);
+        let quiet = self.writers.is_empty() && at == self.eng.log_end();
+        self.coord.set_safe(if quiet { at } else { 0 });
+    }
+
     fn publish_stable(&mut self) -> Result<Lsn> {
         self.eng.sync_log()?;
         let at = self.eng.log_end();
