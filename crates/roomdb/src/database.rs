@@ -1,3 +1,4 @@
+use crate::Connection;
 use crate::ReadOnly;
 use crate::Snapshot;
 use crate::Transaction;
@@ -162,6 +163,12 @@ impl<V: Vfs> Database<V> {
         let outputs = run?;
         tx.commit().map_err(SqlError::storage)?;
         Ok(outputs)
+    }
+
+    /// Opens a connection for one caller. A connection runs SQL with transaction control in the
+    /// text (BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE and SET TRANSACTION). See [`Connection`].
+    pub fn connect(&self) -> Connection<V> {
+        Connection::new(Arc::clone(&self.tree))
     }
 
     /// Runs exactly one SELECT in its own snapshot of the latest committed data, and returns its

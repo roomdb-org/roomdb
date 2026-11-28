@@ -57,6 +57,7 @@ pub use roomdb_common::{Error, Result, Vfs, VfsFile};
 pub use roomdb_storage::os::{OsFile, OsVfs, SystemClock};
 pub use roomdb_storage::{Isolation, PurgeStats, TxnId};
 
+pub use crate::connection::Connection;
 pub use crate::database::Database;
 pub use crate::options::Options;
 pub use crate::read_only::ReadOnly;
@@ -71,6 +72,7 @@ pub(crate) fn lock<V: Vfs>(tree: &Mutex<BTree<V>>) -> MutexGuard<'_, BTree<V>> {
     tree.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+mod connection;
 mod database;
 mod options;
 mod read_only;

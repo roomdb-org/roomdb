@@ -1,7 +1,7 @@
 //! Errors from running SQL through the facade.
 
 use roomdb_common::Error;
-use roomdb_sql::{CatalogError, ExecError, RowError};
+use roomdb_sql::{CatalogError, ExecError, RowError, SessionError};
 
 /// What kind of failure a [`SqlError`] is. Callers branch on this, and on
 /// [`SqlError::is_conflict`] to decide whether to retry.
@@ -26,10 +26,16 @@ pub enum SqlErrorKind {
     /// A statement that writes was given to a read-only handle: a [`crate::Snapshot`] or a
     /// [`crate::ReadOnly`]. Nothing in the script ran.
     ReadOnly,
-    /// BEGIN, COMMIT, ROLLBACK, a savepoint statement or SET TRANSACTION was given in SQL text.
-    /// Transactions are run through the handles instead: [`crate::Database::begin_with`],
-    /// [`crate::Transaction::commit`] and [`crate::Transaction::rollback`].
+    /// BEGIN, COMMIT, ROLLBACK, a savepoint statement or SET TRANSACTION was given to a
+    /// [`crate::Transaction`] or [`crate::Snapshot`]. Those handles run no transaction control:
+    /// use [`crate::Database::begin_with`] and [`crate::Transaction::commit`] and
+    /// [`crate::Transaction::rollback`], or a [`crate::Connection`] for control in SQL text.
     TransactionControl,
+    /// A transaction control statement does not fit the open transaction of a
+    /// [`crate::Connection`]: BEGIN while one is open, COMMIT, ROLLBACK, a savepoint statement or
+    /// SET TRANSACTION with none open, a savepoint name that is not open, or SET TRANSACTION after a
+    /// statement has run. The message says which. See [`crate::Connection`] for what each leaves.
+    TransactionState,
     /// `query` was given something other than exactly one SELECT.
     NotAQuery,
     /// The storage layer failed, for a reason other than a conflict. [`SqlError::storage_error`]
@@ -52,6 +58,7 @@ enum Source {
     Parse(roomdb_sql::Error),
     Exec(Box<ExecError>),
     Storage(Error),
+    Session(SessionError),
     ReadOnly,
     TransactionControl,
     NotAQuery,
@@ -71,6 +78,16 @@ impl SqlError {
 
     pub(crate) fn storage(error: Error) -> Self {
         Self::from_source(Source::Storage(error))
+    }
+
+    /// An error from a connection's session. Execution and storage errors keep their kinds, so a
+    /// conflict stays retryable. The transaction-state errors are [`SqlErrorKind::TransactionState`].
+    pub(crate) fn session(error: SessionError) -> Self {
+        match error {
+            SessionError::Exec(error) => Self::exec(error),
+            SessionError::Storage(error) => Self::storage(error),
+            error => Self::from_source(Source::Session(error)),
+        }
     }
 
     pub(crate) fn read_only() -> Self {
@@ -103,6 +120,7 @@ impl SqlError {
             Source::Parse(error) => parse_kind(error),
             Source::Exec(error) => exec_kind(error),
             Source::Storage(error) => storage_kind(error),
+            Source::Session(_) => SqlErrorKind::TransactionState,
             Source::ReadOnly => SqlErrorKind::ReadOnly,
             Source::TransactionControl => SqlErrorKind::TransactionControl,
             Source::NotAQuery => SqlErrorKind::NotAQuery,
@@ -146,6 +164,7 @@ impl std::fmt::Display for SqlError {
             Source::Parse(error) => write!(f, "{error}"),
             Source::Exec(error) => write!(f, "{error}"),
             Source::Storage(error) => write!(f, "{error}"),
+            Source::Session(error) => write!(f, "{error}"),
             Source::ReadOnly => write!(f, "this handle is read-only, so it runs only SELECT"),
             Source::TransactionControl => write!(
                 f,
@@ -162,6 +181,7 @@ impl std::error::Error for SqlError {
             Source::Parse(error) => Some(error),
             Source::Exec(error) => Some(error.as_ref()),
             Source::Storage(error) => Some(error),
+            Source::Session(error) => Some(error),
             Source::ReadOnly | Source::TransactionControl | Source::NotAQuery => None,
         }
     }
