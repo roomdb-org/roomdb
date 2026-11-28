@@ -9,7 +9,7 @@
 
 use sqlparser::ast as sp;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use crate::ast;
 use crate::drop_flags::DropFlags;
@@ -19,7 +19,11 @@ use crate::timestamp::parse_timestamp;
 
 /// Parses a script into RoomDB statements.
 pub(crate) fn parse(sql: &str) -> Result<Vec<ast::Statement>> {
-    refuse_lexical_forms(sql)?;
+    // If the tokenizer fails, the parser below reports the same failure.
+    if let Ok(tokens) = Tokenizer::new(&RoomDbDialect, sql).tokenize_with_location() {
+        refuse_lexical_forms(&tokens)?;
+        refuse_deep_table_nesting(&tokens)?;
+    }
     let statements = Parser::parse_sql(&RoomDbDialect, sql).map_err(syntax_error)?;
     statements.iter().map(lower_statement).collect()
 }
@@ -27,13 +31,9 @@ pub(crate) fn parse(sql: &str) -> Result<Vec<ast::Statement>> {
 /// Refuses two token forms that sqlparser would otherwise accept: an unquoted name that starts
 /// with a digit (`1abc`), which is a syntax error in standard SQL, and a hexadecimal, octal or
 /// binary integer (`0x1F`), which RoomDB does not support. Runs on the tokens alone, so the
-/// positions are the tokenizer's. If the tokenizer fails, the parser reports that error instead.
-pub(crate) fn refuse_lexical_forms(sql: &str) -> Result<()> {
-    let mut tokenizer = Tokenizer::new(&RoomDbDialect, sql);
-    let Ok(tokens) = tokenizer.tokenize_with_location() else {
-        return Ok(());
-    };
-    for token in &tokens {
+/// positions are the tokenizer's.
+fn refuse_lexical_forms(tokens: &[TokenWithSpan]) -> Result<()> {
+    for token in tokens {
         let position = Position {
             line: token.span.start.line,
             column: token.span.start.column,
@@ -69,6 +69,136 @@ fn is_non_decimal(text: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Table nesting
+// ---------------------------------------------------------------------------
+
+/// The message for a statement nested too deeply to parse. Release builds get it from sqlparser's
+/// recursion limit. Every build gets it from [`refuse_deep_table_nesting`] when the nesting is in a
+/// FROM or JOIN list.
+const TOO_DEEP: &str = "statement is nested too deeply";
+
+/// The deepest table-list nesting the parser accepts. A deeper statement is refused before
+/// sqlparser sees it. A debug build overflows a 2 MB thread stack at 18 parentheses in a FROM list,
+/// at 20 derived tables, and at 36 JOIN parentheses, and a table-list level costs about 100 KB of
+/// stack there. A limit of 10 leaves room for the caller's frames.
+///
+/// The limit changes which error a statement gets, not which statements are accepted. Every
+/// table-list form is refused by the lowering anyway: a derived table, a parenthesized join, and
+/// a parenthesized table each fail in [`table_factor`] or sit where a comma-separated FROM list is
+/// refused.
+const MAX_TABLE_NESTING: usize = 10;
+
+/// Refuses a script with a statement whose table-list nesting is deeper than
+/// [`MAX_TABLE_NESTING`].
+fn refuse_deep_table_nesting(tokens: &[TokenWithSpan]) -> Result<()> {
+    if table_nesting(tokens) > MAX_TABLE_NESTING {
+        return Err(Error::Syntax {
+            message: TOO_DEEP.to_owned(),
+            position: None,
+        });
+    }
+    Ok(())
+}
+
+/// The deepest nesting of table-list parentheses in `tokens`, over the statements of a script.
+///
+/// A parenthesis is a table-list parenthesis when it opens where a FROM or JOIN list takes a
+/// table: right after FROM, JOIN or LATERAL, or after a comma or another table-list parenthesis,
+/// while the enclosing clause is a FROM list. A clause becomes a FROM list at FROM or JOIN, and
+/// stops being one at a clause keyword such as WHERE or ON. A FROM inside a call to EXTRACT,
+/// SUBSTRING, TRIM or OVERLAY, or after DISTINCT, starts no FROM list. Expression parentheses
+/// outside a FROM list are never counted.
+fn table_nesting(tokens: &[TokenWithSpan]) -> usize {
+    // One entry per open parenthesis, the root included: (the clause here is a FROM list, this
+    // is a table-list parenthesis, this opens a call to a FROM-taking function).
+    let mut frames: Vec<(bool, bool, bool)> = vec![(false, false, false)];
+    let mut open_tables = 0;
+    let mut deepest = 0;
+    let mut previous: Option<&Token> = None;
+    for token in tokens.iter().map(|t| &t.token) {
+        if matches!(token, Token::Whitespace(_)) {
+            continue;
+        }
+        let prev_word = previous.and_then(unquoted_word);
+        match token {
+            Token::LParen => {
+                let from_list = frames.last().is_some_and(|frame| frame.0);
+                let opens_table = from_list
+                    && (matches!(previous, Some(Token::Comma | Token::LParen))
+                        || is_one_of(prev_word, &["FROM", "JOIN", "LATERAL"]));
+                let calls_from_function = is_one_of(
+                    prev_word,
+                    &["EXTRACT", "SUBSTRING", "SUBSTR", "TRIM", "OVERLAY"],
+                );
+                frames.push((opens_table, opens_table, calls_from_function));
+                if opens_table {
+                    open_tables += 1;
+                    deepest = deepest.max(open_tables);
+                }
+            }
+            Token::RParen if frames.len() > 1 => {
+                if let Some((_, true, _)) = frames.pop() {
+                    open_tables -= 1;
+                }
+            }
+            Token::SemiColon => {
+                frames = vec![(false, false, false)];
+                open_tables = 0;
+            }
+            _ => {
+                if let (Some(word), Some(frame)) = (unquoted_word(token), frames.last_mut()) {
+                    if word.eq_ignore_ascii_case("FROM") {
+                        if !is_one_of(prev_word, &["DISTINCT"]) && !frame.2 {
+                            frame.0 = true;
+                        }
+                    } else if word.eq_ignore_ascii_case("JOIN") {
+                        frame.0 = true;
+                    } else if is_one_of(
+                        Some(word),
+                        &[
+                            "SELECT",
+                            "WHERE",
+                            "GROUP",
+                            "HAVING",
+                            "ORDER",
+                            "LIMIT",
+                            "OFFSET",
+                            "FETCH",
+                            "UNION",
+                            "INTERSECT",
+                            "EXCEPT",
+                            "ON",
+                            "VALUES",
+                            "SET",
+                            "WINDOW",
+                            "QUALIFY",
+                            "RETURNING",
+                        ],
+                    ) {
+                        frame.0 = false;
+                    }
+                }
+            }
+        }
+        previous = Some(token);
+    }
+    deepest
+}
+
+/// The text of an unquoted word, such as a keyword or a function name.
+fn unquoted_word(token: &Token) -> Option<&str> {
+    match token {
+        Token::Word(word) if word.quote_style.is_none() => Some(&word.value),
+        _ => None,
+    }
+}
+
+/// Whether `word` is one of `names`, ignoring ASCII case.
+fn is_one_of(word: Option<&str>, names: &[&str]) -> bool {
+    word.is_some_and(|word| names.iter().any(|name| word.eq_ignore_ascii_case(name)))
+}
+
+// ---------------------------------------------------------------------------
 // Errors and small helpers
 // ---------------------------------------------------------------------------
 
@@ -93,7 +223,7 @@ fn syntax_error(err: ParserError) -> Error {
         ParserError::TokenizerError(text) | ParserError::ParserError(text) => text,
         ParserError::RecursionLimitExceeded => {
             return Error::Syntax {
-                message: "statement is nested too deeply".to_owned(),
+                message: TOO_DEEP.to_owned(),
                 position: None,
             };
         }
