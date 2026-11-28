@@ -53,6 +53,18 @@ pub(crate) fn bind_select(select: &Select, catalog: &dyn Catalog) -> Result<Boun
     } else {
         (projection, order_by, None)
     };
+    // With DISTINCT, rows are compared on their output values, so a sort key must be one of them.
+    // The standard refuses any other form, and so do we, by name.
+    if select.distinct
+        && order_by
+            .iter()
+            .any(|item| !projection.iter().any(|output| output.expr == item.expr))
+    {
+        return Err(Error::Unsupported {
+            construct: "ORDER BY on a column that is not in the select list, with DISTINCT"
+                .to_owned(),
+        });
+    }
     Ok(BoundSelect {
         from,
         projection,

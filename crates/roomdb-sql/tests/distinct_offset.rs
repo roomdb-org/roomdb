@@ -77,17 +77,15 @@ fn distinct_with_order_by_sorts_then_keeps_the_first_of_each_value() {
 }
 
 #[test]
-fn distinct_with_order_by_on_an_unselected_column_keeps_the_first_in_sorted_order() {
-    // Sorted by id the values are a, b, a, NULL, b, c. The first of each value is kept, in that order.
-    assert_eq!(
-        rows("SELECT DISTINCT v FROM t ORDER BY id"),
-        vec![
-            vec![text("a")],
-            vec![text("b")],
-            vec![null()],
-            vec![text("c")]
-        ]
-    );
+fn distinct_with_order_by_on_an_unselected_column_is_refused_by_name() {
+    // The standard refuses this form: rows are compared on their output values, and the sort key
+    // is not one of them.
+    match query_error(&format!("{T}; SELECT DISTINCT v FROM t ORDER BY id")) {
+        ExecError::Bind(Error::Unsupported { construct }) => {
+            assert!(construct.contains("DISTINCT"), "{construct}");
+        }
+        other => panic!("the form should be refused by name, got {other:?}"),
+    }
 }
 
 #[test]
