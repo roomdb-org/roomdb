@@ -211,6 +211,15 @@ impl<F: VfsFile> Pager<F> {
         Ok(())
     }
 
+    /// Cuts the data file to `pages` pages when it is longer than that. Never extends it. The
+    /// same rule as [`Pager::truncate`] applies to the pages cut.
+    pub(crate) fn shrink_to(&mut self, pages: u64) -> Result<()> {
+        if self.file.size()? > pages * self.page_size as u64 {
+            self.truncate(pages)?;
+        }
+        Ok(())
+    }
+
     /// Drops clean pages until the cache fits. Dirty pages stay: they reach the data
     /// file only at a checkpoint, so the data file always holds one checkpoint's state,
     /// which readers rely on (no-steal).

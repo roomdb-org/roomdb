@@ -10,7 +10,7 @@ use crate::user_key::max_user_key_len;
 use crate::{Output, ResultSet};
 use roomdb_common::{Result, Vfs};
 use roomdb_storage::BTree;
-use roomdb_storage::{Isolation, PurgeStats};
+use roomdb_storage::{Isolation, PurgeStats, VacuumStats};
 use std::sync::{Arc, Mutex};
 
 /// A shared handle to an ordered, transactional key-value database.
@@ -192,6 +192,16 @@ impl<V: Vfs> Database<V> {
     /// The writer also purges on its own once undo passes [`Options::undo_purge_bytes`].
     pub fn purge(&self) -> Result<PurgeStats> {
         lock(&self.tree).purge()
+    }
+
+    /// Moves in-use pages from the end of the file into free holes below them, rewrites every
+    /// reference to a moved page, and cuts the file to the pages in use. See [`VacuumStats`].
+    ///
+    /// Refused with `Error::Conflict` while a transaction is open in this process, or while a
+    /// reader in another process is older than the vacuum. The file is cut by a checkpoint, which
+    /// a reader in another process older than that checkpoint holds back.
+    pub fn vacuum(&self) -> Result<VacuumStats> {
+        lock(&self.tree).vacuum()
     }
 
     /// Bytes held by undo pages, which keep superseded versions for readers and rollback.

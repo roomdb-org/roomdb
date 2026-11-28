@@ -6267,3 +6267,447 @@ pub(crate) fn a_stale_mark_never_undoes_writes_before_it() {
     tree.commit(txn).unwrap();
     assert_eq!(tree.entries().unwrap(), base_plus(&[(b"w0", b"kept")]));
 }
+
+mod vacuum {
+    use std::collections::BTreeMap;
+
+    use proptest::prelude::*;
+    use roomdb_common::{Error, Vfs, VfsFile};
+    use roomdb_sim::{CrashMode, SimVfs};
+
+    use super::{PAGE, PATH, model_entries};
+    use crate::BTree;
+
+    /// Cache for the writer. Large enough that no checkpoint runs on its own.
+    const BIG: usize = 1 << 14;
+    /// Cache for readers and for reopened trees.
+    const CACHE: usize = 16;
+    /// Keys loaded by the directed tests.
+    const N: u32 = 600;
+
+    type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    fn key(i: u32) -> Vec<u8> {
+        format!("k{i:06}").into_bytes()
+    }
+
+    fn value(i: u32) -> Vec<u8> {
+        vec![b'v'; 60 + (i as usize % 40)]
+    }
+
+    fn file_len(vfs: &SimVfs) -> u64 {
+        vfs.open(PATH).unwrap().size().unwrap()
+    }
+
+    /// Loads `N` keys, commits, then deletes the middle band and purges, so the leaves that held
+    /// the band are free and sit below the leaves that still hold keys. Returns the tree and the
+    /// rows that remain. Checkpoints, so the file holds the pages.
+    fn holey(vfs: &SimVfs) -> (BTree<SimVfs>, Model) {
+        let mut w = BTree::create(vfs, PATH, PAGE, BIG).unwrap();
+        let t = w.begin().unwrap();
+        for i in 0..N {
+            w.put(t, &key(i), &value(i)).unwrap();
+        }
+        w.commit(t).unwrap();
+        let t = w.begin().unwrap();
+        for i in N / 6..N * 5 / 6 {
+            assert!(w.delete(t, &key(i)).unwrap());
+        }
+        w.commit(t).unwrap();
+        w.purge().unwrap();
+        w.checkpoint().unwrap();
+        let kept = (0..N)
+            .filter(|i| *i < N / 6 || *i >= N * 5 / 6)
+            .map(|i| (key(i), value(i)))
+            .collect();
+        (w, kept)
+    }
+
+    #[test]
+    fn vacuum_is_refused_while_a_transaction_is_open_and_moves_nothing() {
+        let vfs = SimVfs::new();
+        let (mut w, kept) = holey(&vfs);
+        let pages = w.page_count();
+        let t = w.begin().unwrap();
+        w.put(t, b"zz-open", b"open").unwrap();
+        match w.vacuum() {
+            Err(Error::Conflict(_)) => {}
+            other => panic!("expected a conflict while a transaction is open, got {other:?}"),
+        }
+        assert_eq!(w.page_count(), pages, "a refused vacuum moved pages");
+        w.commit(t).unwrap();
+
+        // Once the transaction ends, the same vacuum runs.
+        w.vacuum().unwrap();
+        let mut expect = kept;
+        expect.insert(b"zz-open".to_vec(), b"open".to_vec());
+        assert_eq!(w.entries().unwrap(), model_entries(&expect));
+        w.check().unwrap();
+    }
+
+    #[test]
+    fn holes_in_the_middle_are_filled_and_the_file_shrinks() {
+        let vfs = SimVfs::new();
+        let (mut w, kept) = holey(&vfs);
+        let before_pages = w.page_count();
+        let before_len = file_len(&vfs);
+        assert_eq!(before_len, before_pages * PAGE as u64);
+
+        let stats = w.vacuum().unwrap();
+        assert_eq!(stats.pages_before, before_pages);
+        assert_eq!(stats.pages_after, w.page_count());
+        assert!(
+            stats.pages_moved > 0,
+            "the tail pages should have moved down"
+        );
+        assert!(w.page_count() < before_pages);
+        assert_eq!(file_len(&vfs), w.page_count() * PAGE as u64);
+        assert!(file_len(&vfs) < before_len);
+        assert_eq!(w.entries().unwrap(), model_entries(&kept));
+        w.check().unwrap();
+
+        // The tree keeps working on the compacted file, and survives a reopen.
+        let t = w.begin().unwrap();
+        let mut expect = kept.clone();
+        for i in 0..50u32 {
+            w.put(t, &key(10_000 + i), &value(i)).unwrap();
+            expect.insert(key(10_000 + i), value(i));
+        }
+        w.commit(t).unwrap();
+        w.check().unwrap();
+        drop(w);
+        let mut w = BTree::open(&vfs, PATH, CACHE).unwrap();
+        w.check().unwrap();
+        assert_eq!(w.entries().unwrap(), model_entries(&expect));
+    }
+
+    /// Every key below `N` that the snapshot `s` reads, with its value.
+    fn read_all(r: &mut BTree<SimVfs>, s: u64) -> Model {
+        let mut out = Model::new();
+        for i in 0..N {
+            if let Some(v) = r.get(s, &key(i)).unwrap() {
+                out.insert(key(i), v);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_second_vacuum_moves_nothing_and_changes_nothing() {
+        let vfs = SimVfs::new();
+        let (mut w, _) = holey(&vfs);
+        w.vacuum().unwrap();
+        let len = file_len(&vfs);
+        let again = w.vacuum().unwrap();
+        assert_eq!(again.pages_moved, 0);
+        assert_eq!(again.pages_before, again.pages_after);
+        assert_eq!(file_len(&vfs), len);
+        w.check().unwrap();
+    }
+
+    /// Runs the vacuum with a fault at every mutating operation of it, then crashes with each
+    /// mode. The reopened tree must check out, hold the kept rows, and never be shorter than its
+    /// header claims. A vacuum that finishes must leave the file exactly its header's length.
+    fn crash_at_every_operation_of_a_vacuum(mode: impl Fn(u64) -> CrashMode) {
+        let build = || {
+            let vfs = SimVfs::new();
+            let (w, kept) = holey(&vfs);
+            (vfs, w, kept)
+        };
+
+        // Counting run: how many operations the vacuum takes, checkpoint included.
+        let (vfs, mut w, kept) = build();
+        let start = vfs.mutating_ops();
+        let before = w.page_count();
+        w.vacuum().unwrap();
+        let total = vfs.mutating_ops() - start;
+        assert!(
+            w.page_count() < before,
+            "the counted vacuum must shrink the file"
+        );
+        assert!(total > 0);
+        drop(w);
+        let model = kept;
+
+        for k in 0..total {
+            let (vfs, mut w, _) = build();
+            vfs.fail_after(k);
+            assert!(
+                w.vacuum().is_err(),
+                "k={k}: an injected fault was swallowed"
+            );
+            drop(w);
+            vfs.crash(mode(k));
+            let context = format!("{:?} interrupted at k={k} of {total}", mode(k));
+            let mut w = BTree::open(&vfs, PATH, CACHE)
+                .unwrap_or_else(|e| panic!("{context}: reopen failed: {e:?}"));
+            w.check()
+                .unwrap_or_else(|e| panic!("{context}: check failed: {e:?}"));
+            assert_eq!(
+                w.entries().unwrap(),
+                model_entries(&model),
+                "{context}: entries"
+            );
+            assert!(
+                file_len(&vfs) >= w.page_count() * PAGE as u64,
+                "{context}: the file is shorter than the header claims"
+            );
+        }
+    }
+
+    #[test]
+    fn crash_at_every_operation_of_a_vacuum_recovers() {
+        crash_at_every_operation_of_a_vacuum(|_| CrashMode::DropUnsynced);
+    }
+
+    #[test]
+    fn crash_during_a_vacuum_recovers_after_random_survival() {
+        for seed in 0..3u64 {
+            crash_at_every_operation_of_a_vacuum(move |k| {
+                CrashMode::KeepRandom(seed.wrapping_mul(0x9E37_79B9).wrapping_add(k))
+            });
+        }
+    }
+
+    #[test]
+    fn crash_during_a_vacuum_recovers_after_torn_writes() {
+        for seed in 0..3u64 {
+            crash_at_every_operation_of_a_vacuum(move |k| {
+                CrashMode::Torn(seed.wrapping_mul(0x9E37_79B9).wrapping_add(k))
+            });
+        }
+    }
+
+    /// The value of key `i` at generation `g`. Generations differ in their fill byte.
+    fn gen_value(i: u32, g: u8) -> Vec<u8> {
+        vec![g; 60 + (i as usize % 40)]
+    }
+
+    /// The keys that `holey` keeps: those outside the deleted band.
+    fn kept_range() -> impl Iterator<Item = u32> {
+        (0..N).filter(|i| *i < N / 6 || *i >= N * 5 / 6)
+    }
+
+    /// Undo pages that a reader keeps alive, with their links, move under a vacuum. The chain
+    /// must still read back each superseded version, so the undo pages' `prev` links, the leaves'
+    /// undo pointers and the header's undo tail must all follow the moves.
+    #[test]
+    fn undo_pages_and_their_links_survive_a_vacuum() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, PATH, PAGE, BIG).unwrap();
+        let t = w.begin().unwrap();
+        for i in 0..N {
+            w.put(t, &key(i), &gen_value(i, 0)).unwrap();
+        }
+        w.commit(t).unwrap();
+        let t = w.begin().unwrap();
+        for i in N / 6..N * 5 / 6 {
+            assert!(w.delete(t, &key(i)).unwrap());
+        }
+        w.commit(t).unwrap();
+        // The snapshot sees the band deleted and every kept key at generation 0. Purge keeps the
+        // versions an in-process snapshot can read, so this one keeps generation 0 alive.
+        let s = w.begin_snapshot().unwrap();
+        // Supersede every kept key. The snapshot still needs generation 0, so its undo records stay.
+        let t = w.begin().unwrap();
+        for i in kept_range() {
+            w.put(t, &key(i), &gen_value(i, 1)).unwrap();
+        }
+        w.commit(t).unwrap();
+        // Everyone sees the band deleted, so the purge removes it and frees its leaves below the undo pages.
+        w.purge().unwrap();
+        w.commit(s).unwrap();
+
+        let before = w.page_count();
+        let stats = w.vacuum().unwrap();
+        assert!(stats.pages_moved > 0);
+        assert!(w.page_count() < before);
+        w.check().unwrap();
+        let model: Model = kept_range().map(|i| (key(i), gen_value(i, 1))).collect();
+        assert_eq!(w.entries().unwrap(), model_entries(&model));
+        for i in kept_range() {
+            let chain: Vec<Vec<u8>> = w
+                .version_chain(&key(i))
+                .unwrap()
+                .into_iter()
+                .map(|(_, payload)| payload)
+                .collect();
+            assert_eq!(chain, vec![gen_value(i, 1), gen_value(i, 0)], "key {i}");
+        }
+    }
+
+    /// When the free pages are all below the root, the root moves, and the tree reads back from its new page.
+    #[test]
+    fn the_root_moves_when_a_long_chain_below_it_is_freed() {
+        let vfs = SimVfs::new();
+        let mut w = BTree::create(&vfs, PATH, PAGE, BIG).unwrap();
+        // A value long enough for an overflow chain of about fifty pages, under a key that sorts first.
+        let t = w.begin().unwrap();
+        w.put(t, b"a-long", &vec![7u8; 200_000]).unwrap();
+        w.commit(t).unwrap();
+        let t = w.begin().unwrap();
+        for i in 0..N {
+            w.put(t, &key(i), &value(i)).unwrap();
+        }
+        w.commit(t).unwrap();
+        let t = w.begin().unwrap();
+        assert!(w.delete(t, b"a-long").unwrap());
+        w.commit(t).unwrap();
+        w.purge().unwrap();
+
+        let root = w.eng.header().root;
+        w.vacuum().unwrap();
+        assert_ne!(
+            w.eng.header().root,
+            root,
+            "the root should have moved below the freed chain"
+        );
+        w.check().unwrap();
+        let model: Model = (0..N).map(|i| (key(i), value(i))).collect();
+        assert_eq!(w.entries().unwrap(), model_entries(&model));
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Put { key: u8, len: u16, seed: u8 },
+        Delete { key: u8 },
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            3 => (any::<u8>(), 0u16..400, any::<u8>())
+                .prop_map(|(key, len, seed)| Op::Put { key, len, seed }),
+            // Mostly a large value, so some versions have overflow chains.
+            1 => (any::<u8>(), 1500u16..6000, any::<u8>())
+                .prop_map(|(key, len, seed)| Op::Put { key, len, seed }),
+            2 => any::<u8>().prop_map(|key| Op::Delete { key }),
+        ]
+    }
+
+    fn payload(len: u16, seed: u8) -> Vec<u8> {
+        vec![seed; len as usize]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// Random writes, deletes and updates in batches, then a purge, a checkpoint and a
+        /// vacuum. Every row must read back as the model has it, check must pass, the file must
+        /// not grow, and the free list must be empty, since a vacuum fills every hole below the
+        /// pages in use. A second vacuum then moves nothing, and the tree still takes writes.
+        #[test]
+        fn vacuum_keeps_every_row_and_check_passes(
+            ops in prop::collection::vec(op(), 1..160),
+            batch in 1usize..8,
+        ) {
+            let vfs = SimVfs::new();
+            let mut w = BTree::create(&vfs, PATH, PAGE, BIG).unwrap();
+            let mut model = Model::new();
+            for chunk in ops.chunks(batch) {
+                let t = w.begin().unwrap();
+                let mut pending = model.clone();
+                for op in chunk {
+                    match *op {
+                        Op::Put { key: k, len, seed } => {
+                            let (k, v) = (key(u32::from(k)), payload(len, seed));
+                            w.put(t, &k, &v).unwrap();
+                            pending.insert(k, v);
+                        }
+                        Op::Delete { key: k } => {
+                            let k = key(u32::from(k));
+                            w.delete(t, &k).unwrap();
+                            pending.remove(&k);
+                        }
+                    }
+                }
+                w.commit(t).unwrap();
+                model = pending;
+            }
+            w.purge().unwrap();
+            w.checkpoint().unwrap();
+            let before_pages = w.page_count();
+            let before_len = file_len(&vfs);
+
+            w.vacuum().unwrap();
+            prop_assert_eq!(w.entries().unwrap(), model_entries(&model));
+            w.check().unwrap();
+            prop_assert!(w.page_count() <= before_pages);
+            prop_assert!(file_len(&vfs) <= before_len);
+            prop_assert_eq!(file_len(&vfs), w.page_count() * PAGE as u64);
+            prop_assert!(w.eng.free_list().unwrap().is_empty());
+
+            let again = w.vacuum().unwrap();
+            prop_assert_eq!(again.pages_moved, 0);
+
+            let t = w.begin().unwrap();
+            for i in 0..30u32 {
+                let k = key(1000 + i);
+                let v = payload(300 + i as u16, i as u8);
+                w.put(t, &k, &v).unwrap();
+                model.insert(k, v);
+            }
+            w.commit(t).unwrap();
+            prop_assert_eq!(w.entries().unwrap(), model_entries(&model));
+            w.check().unwrap();
+        }
+    }
+
+    /// A reader in another process that took its snapshot before a write keeps the vacuum out:
+    /// the vacuum is refused, and the file is unchanged. When the reader ends, the vacuum runs.
+    #[test]
+    fn a_reader_older_than_the_log_end_refuses_the_vacuum() {
+        let vfs = SimVfs::new();
+        let (mut w, kept) = holey(&vfs);
+        let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"zz-after", b"after").unwrap();
+        w.commit(t).unwrap();
+        let pages = w.page_count();
+        match w.vacuum() {
+            Err(Error::Conflict(_)) => {}
+            other => panic!("expected a conflict with an older reader, got {other:?}"),
+        }
+        assert_eq!(w.page_count(), pages);
+        // The reader still reads the state it began with.
+        assert_eq!(read_all(&mut r, s), kept);
+        r.commit(s).unwrap();
+        w.vacuum().unwrap();
+        w.check().unwrap();
+    }
+
+    /// A reader whose snapshot is at the log end does not stop the vacuum from moving pages. It
+    /// does hold back the cut, because the checkpoint needs every reader at or past its own log
+    /// end. The reader keeps reading its snapshot throughout, and the next checkpoint after it
+    /// ends cuts the file.
+    #[test]
+    fn a_reader_at_the_log_end_holds_back_the_cut_and_not_the_moves() {
+        let vfs = SimVfs::new();
+        let (mut w, model) = holey(&vfs);
+        // An empty commit publishes the log end. The checkpoint in `holey` publishes before it
+        // appends its own records, so without this the reader would sit below the log end.
+        let t = w.begin().unwrap();
+        w.commit(t).unwrap();
+        let mut r = BTree::open_read_only(&vfs, PATH, CACHE).unwrap();
+        let s = r.begin_snapshot().unwrap();
+        let before_pages = w.page_count();
+        let before_len = file_len(&vfs);
+
+        let stats = w.vacuum().unwrap();
+        assert!(stats.pages_moved > 0);
+        assert!(w.page_count() < before_pages);
+        assert_eq!(
+            file_len(&vfs),
+            before_len,
+            "the cut must wait for the reader"
+        );
+
+        assert_eq!(read_all(&mut r, s), model);
+        assert_eq!(w.entries().unwrap(), model_entries(&model));
+
+        r.commit(s).unwrap();
+        w.checkpoint().unwrap();
+        assert_eq!(file_len(&vfs), w.page_count() * PAGE as u64);
+        w.check().unwrap();
+    }
+}

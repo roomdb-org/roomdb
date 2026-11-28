@@ -22,6 +22,8 @@ mod overflow;
 mod pager;
 mod ssi;
 mod tuple;
+mod vacuum;
+mod vacuum_stats;
 mod wal;
 
 #[cfg(test)]
@@ -59,7 +61,7 @@ mod tuple_header;
 #[cfg(test)]
 mod wslot_tests;
 
-pub use btree::{BTree, Isolation, PurgeStats};
+pub use btree::{BTree, Isolation, PurgeStats, VacuumStats};
 pub use pager::{MAX_PAGE_SIZE, MIN_PAGE_SIZE, PageId};
 pub use range_cursor::RangeCursor;
 pub use statement_mark::StatementMark;
