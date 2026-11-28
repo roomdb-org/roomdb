@@ -332,13 +332,26 @@ fn read_base<F: VfsFile>(file: &F) -> Result<Lsn> {
 
 /// Reads and checks the frame at `offset` in a log file. `lsn` is the record's position, for
 /// messages.
+///
+/// The length is read from the file, so it may be damaged. It is checked against the bytes that
+/// remain after the frame header before the payload buffer is allocated. A length that does not
+/// fit is corruption, the same as a bad checksum.
 fn read_frame_at<F: VfsFile>(file: &F, offset: u64, lsn: Lsn) -> Result<Record> {
+    let size = file.size()?;
+    let Some(payload_at) = offset.checked_add(8).filter(|&at| at <= size) else {
+        return Err(corrupt(format!(
+            "frame header at LSN {lsn} runs past the log"
+        )));
+    };
     let mut head = [0u8; 8];
     file.read_at(&mut head, offset)?;
-    let len = le32(&head[..4]) as usize;
+    let len = u64::from(le32(&head[..4]));
     let crc = le32(&head[4..]);
-    let mut payload = vec![0u8; len];
-    file.read_at(&mut payload, offset + 8)?;
+    if len > size - payload_at {
+        return Err(corrupt(format!("frame at LSN {lsn} runs past the log")));
+    }
+    let mut payload = vec![0u8; len as usize];
+    file.read_at(&mut payload, payload_at)?;
     if crc32c::crc32c(&payload) != crc {
         return Err(corrupt(format!("record at LSN {lsn} fails its checksum")));
     }
@@ -586,3 +599,7 @@ impl<F: VfsFile> Wal<F> {
         HEADER_LEN + (lsn - self.base)
     }
 }
+
+#[cfg(test)]
+#[path = "wal_tests.rs"]
+mod tests;

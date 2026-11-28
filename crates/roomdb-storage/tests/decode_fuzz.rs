@@ -5,7 +5,7 @@
 //! crate's dev-dependencies turn on.
 
 use proptest::prelude::*;
-use roomdb_storage::fuzz_hooks::{decode_page, scan_log, seal_log, seal_page};
+use roomdb_storage::fuzz_hooks::{decode_page, read_records_singly, scan_log, seal_log, seal_page};
 
 const PAGE_SIZES: [usize; 5] = [4096, 8192, 16384, 32768, 65536];
 const PAGE_SEAL: u8 = 0x80;
@@ -36,6 +36,7 @@ fn wal_target(data: &[u8]) {
         seal_log(&mut log);
     }
     let _ = scan_log(&log);
+    let _ = read_records_singly(&log);
 }
 
 /// A page whose header and entry count look like a node, with a random body, at a random
@@ -163,6 +164,22 @@ fn wal_crash_input_with_base_near_max_is_refused() {
     let mut log = WAL_BASE_OVERFLOW[1..].to_vec();
     seal_log(&mut log);
     assert!(scan_log(&log).is_err());
+}
+
+/// The `corrupt-huge-length.bin` seed: a log with no seal, whose first frame claims a length of
+/// 0xFFFF_FFF0 bytes and holds nine. The scan stops at that frame. The single-record read must
+/// refuse the length before it allocates for it.
+#[test]
+fn wal_huge_frame_length_seed_is_refused_without_records() {
+    let mut image = vec![0x00];
+    image.extend_from_slice(b"ROOMWAL1");
+    image.extend_from_slice(&1u64.to_le_bytes());
+    image.resize(1 + 64, 0);
+    image.extend_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+    image.extend_from_slice(&[0; 4]);
+    image.extend_from_slice(&[7, 5, 0, 0, 0, 0, 0, 0, 0]);
+    wal_target(&image);
+    assert_eq!(scan_log(&image[1..]).unwrap(), 0);
 }
 
 #[test]
