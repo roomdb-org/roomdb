@@ -371,6 +371,27 @@ fn table_and_index_ids_come_from_one_counter_and_a_dropped_id_is_not_handed_out_
 }
 
 #[test]
+fn ids_stop_before_the_first_one_whose_key_would_start_with_0x01() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    let last = 0x00FF_FFFF_u32;
+    tree.put(txn, &crate::catalog_key::counter_key(), &last.to_be_bytes())
+        .unwrap();
+    assert_eq!(allocate_id(&mut tree, txn).unwrap(), last);
+    assert_eq!(
+        id_prefix(last)[0],
+        0x00,
+        "the last usable id starts its keys with 0x00"
+    );
+    assert!(matches!(
+        allocate_id(&mut tree, txn),
+        Err(CatalogError::IdsExhausted)
+    ));
+    tree.rollback(txn).unwrap();
+}
+
+#[test]
 fn a_rolled_back_create_does_not_consume_the_counter() {
     let vfs = SimVfs::new();
     let mut tree = new_tree(&vfs);

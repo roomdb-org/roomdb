@@ -12,3 +12,5 @@ All data lives in one database file of equal-size pages (a power of two from 4 t
 | Overflow pages | Values larger than ~2 KiB | Chained overflow pages (built: values above page/4 go to a chain, up to 16 MiB) |
 
 Tuple encoding is a compact row format: a null bitmap, fixed-width columns, then variable-width columns with offsets. MVCC version headers (see Transactions) sit in front of each tuple.
+
+The key-value API stores each user key k as the byte 0x01 followed by k. SQL keys never begin with 0x01. Table and index keys begin with a big-endian u32 id in 1..=0x00FF_FFFF, so their first byte is 0x00, and catalog keys begin with 0xff. The mapping lives in the roomdb crate (user_key.rs). The storage layer and roomdb-sql see only stored keys. Table and index ids stop at 0x00FF_FFFF, so one database can hand out at most 16,777,215 of them.

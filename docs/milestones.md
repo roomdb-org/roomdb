@@ -147,3 +147,4 @@ Built after slice 24, one git-bug ticket each:
 - Opaque facade result types (08b1d8f, slice 44). Output, ResultSet, Value and DataType are facade types with accessors. Output, OutputKind and DataType are non_exhaustive. The roomdb-sql types are unchanged.
 - Facade connection (e5ccfd1, slice 42). Database::connect returns a Connection that runs transaction control and savepoints in SQL text. Session state moved to SessionState in roomdb-sql, and the tree is passed per call. Tests in crates/roomdb/tests/connection.rs.
 - A dropped Connection rolls back its open transaction (98fcc87, slice 45), as a dropped Transaction does. Tests in crates/roomdb/tests/connection.rs cover the released locks, invisible writes, and age expiry.
+- Key-value keys are mapped under 0x01, so they cannot reach SQL rows (5a4dfcf, slice 46). The table and index id limit is lowered to 0x0100_0000, and the file format version is 5.

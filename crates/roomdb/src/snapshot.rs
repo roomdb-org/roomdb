@@ -1,6 +1,7 @@
 use crate::lock;
 use crate::sql_error::SqlError;
 use crate::sql_script;
+use crate::user_key::stored_key;
 use crate::{Output, ResultSet};
 use roomdb_common::{Result, Vfs};
 use roomdb_sql::ast::Statement;
@@ -27,7 +28,7 @@ impl<V: Vfs> std::fmt::Debug for Snapshot<V> {
 impl<V: Vfs> Snapshot<V> {
     /// Returns the value `key` had when the snapshot began.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        lock(&self.tree).get(self.id, key)
+        lock(&self.tree).get(self.id, &stored_key(key))
     }
 
     /// Streams the value `key` had when the snapshot began to `visit`, one chunk at a time. Returns
@@ -35,7 +36,7 @@ impl<V: Vfs> Snapshot<V> {
     /// `visit` returns an error, the stream stops and that error is returned. `visit` runs while the
     /// database is locked, so it must not call into the same database.
     pub fn get_chunks(&self, key: &[u8], visit: impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
-        lock(&self.tree).get_chunks(self.id, key, visit)
+        lock(&self.tree).get_chunks(self.id, &stored_key(key), visit)
     }
 
     /// Runs a script of SELECT statements against the data and the schema committed when the

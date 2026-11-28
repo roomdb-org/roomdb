@@ -1,19 +1,12 @@
 use crate::lock;
 use crate::sql_error::SqlError;
 use crate::sql_script;
+use crate::user_key::{check_user_key_len, max_user_key_len, stored_key};
 use crate::{Output, ResultSet};
-use roomdb_common::{Error, Result, Vfs};
+use roomdb_common::{Result, Vfs};
 use roomdb_storage::BTree;
 use roomdb_storage::TxnId;
 use std::sync::{Arc, Mutex};
-
-/// Refuses a key in the SQL keyspace. The rule is [`roomdb_sql::check_user_key`], so the key-value
-/// writes and the SQL layer share one definition. `Database::put` and `Database::delete` run
-/// through the transaction methods, so they are guarded too.
-fn refuse_reserved(key: &[u8]) -> Result<()> {
-    // check_user_key fails only with CatalogError::ReservedKey, so nothing more is lost here.
-    roomdb_sql::check_user_key(key).map_err(|_| Error::ReservedKey)
-}
 
 /// An open read-write transaction. Commit it to make its changes durable;
 /// otherwise it is rolled back when dropped.
@@ -36,7 +29,7 @@ impl<V: Vfs> Transaction<V> {
     /// The transaction's level decides which other committed version is visible: the snapshot
     /// taken when it began, or for read committed the newest committed value.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        lock(&self.tree).get(self.id, key)
+        lock(&self.tree).get(self.id, &stored_key(key))
     }
 
     /// Streams the value for `key`, as [`Transaction::get`] sees it, to `visit` one chunk at a time.
@@ -45,21 +38,24 @@ impl<V: Vfs> Transaction<V> {
     /// stream stops and that error is returned. `visit` runs while the database is locked, so it
     /// must not call into the same database.
     pub fn get_chunks(&self, key: &[u8], visit: impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
-        lock(&self.tree).get_chunks(self.id, key, visit)
+        lock(&self.tree).get_chunks(self.id, &stored_key(key), visit)
     }
 
-    /// Inserts or replaces `key`. Locks the key until the transaction ends. A key that starts with
-    /// `0xff` is in the SQL keyspace and is refused with [`Error::ReservedKey`], with no change made.
+    /// Inserts or replaces `key`. Locks the key until the transaction ends.
+    ///
+    /// # Errors
+    ///
+    /// [`roomdb_common::Error::KeyTooLarge`] when `key` is longer than
+    /// [`Database::max_key_len`](crate::Database::max_key_len), with no change made.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        refuse_reserved(key)?;
-        lock(&self.tree).put(self.id, key, value)
+        let mut tree = lock(&self.tree);
+        check_user_key_len(key, max_user_key_len(tree.max_key_len()))?;
+        tree.put(self.id, &stored_key(key), value)
     }
 
-    /// Removes `key`. Returns whether it was present. Locks the key until the transaction ends. A
-    /// key that starts with `0xff` is refused with [`Error::ReservedKey`], as for [`Transaction::put`].
+    /// Removes `key`. Returns whether it was present. Locks the key until the transaction ends.
     pub fn delete(&self, key: &[u8]) -> Result<bool> {
-        refuse_reserved(key)?;
-        lock(&self.tree).delete(self.id, key)
+        lock(&self.tree).delete(self.id, &stored_key(key))
     }
 
     /// Runs a script of `;`-separated SQL statements in this transaction, in order, and returns

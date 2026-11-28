@@ -3,10 +3,10 @@
 //! Every catalog key starts with [`CATALOG_PREFIX`], the byte `0xff`. The second byte is a tag:
 //! `b't'` for a table row and `b'i'` for an index row. The name follows.
 //!
-//! No user key may start with `0xff`. The order-preserving encodings in `roomdb_storage::keyenc`
-//! emit `0x00` or `0x01` as the first byte, so their keys never start with `0xff`. Raw keys written
-//! straight to the tree can start with any byte, so the data layer must check them with
-//! [`check_user_key`] before writing.
+//! The key-value API does not write to this space. Its keys are stored with a leading `0x01` byte
+//! (see `roomdb::user_key`), so no key-value key starts with `0xff`. [`check_user_key`] is the SQL
+//! layer's own guard for the keys it builds, and it stays so that a row or catalog write can never
+//! land in the catalog space by mistake.
 
 use crate::catalog_error::{CatalogError, CatalogResult};
 

@@ -17,3 +17,5 @@ A write-ahead log (WAL) with ARIES-style recovery makes commits durable and cras
 3. Undo: roll back losers in reverse LSN order, writing CLRs so a crash during recovery is safe.
 
 **Reading a frame.** Every frame read, including `Wal::read_range`, checks the length field against the bytes left in the log after the eight-byte frame header, before the payload is allocated. A length that does not fit is reported as corruption, as a bad checksum is. The format sets no record size limit beyond the file size.
+
+The file header format version is 5. Version 4 files stored user keys without the 0x01 prefix. They are refused on open, for writers and read-only handles, with "unsupported format version 4, expected 5". There is no migration in v1.
