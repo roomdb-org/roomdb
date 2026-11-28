@@ -26,6 +26,7 @@ fn column(name: &str, data_type: DataType, nullable: bool, primary_key: bool) ->
         data_type,
         nullable,
         primary_key,
+        default: None,
     }
 }
 

@@ -6,8 +6,12 @@
 //!
 //! The model uses statement-end semantics: a referenced key that a statement removes or re-keys is
 //! judged by the state the statement leaves. NO ACTION refuses only when the old key is absent at the
-//! end and a child still references it. CASCADE and SET NULL act on each child of each changed row,
-//! and the children are found before any of the statement's changes.
+//! end and a child still references it. CASCADE, SET NULL and SET DEFAULT act on each child of each
+//! changed row, and the children are found before any of the statement's changes.
+//!
+//! `c.pid` has a random DEFAULT, or none. SET DEFAULT gives the children that default (NULL when
+//! there is none), and the statement fails when the default is a key absent at its end. An INSERT
+//! that names only `c.id` gives `pid` the default, which must reference a parent too.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,6 +25,7 @@ enum Action {
     Refuse,
     Cascade,
     SetNull,
+    SetDefault,
 }
 
 impl Action {
@@ -29,6 +34,7 @@ impl Action {
             Self::Refuse => "NO ACTION",
             Self::Cascade => "CASCADE",
             Self::SetNull => "SET NULL",
+            Self::SetDefault => "SET DEFAULT",
         }
     }
 }
@@ -37,6 +43,8 @@ impl Action {
 enum Step {
     InsertParent(i64),
     InsertChild(i64, Option<i64>),
+    /// INSERT INTO c (id) VALUES (cid): `pid` takes its default.
+    InsertChildDefault(i64),
     DeleteParent(i64),
     DeleteParentsBelow(i64),
     UpdateParent(i64, i64),
@@ -53,6 +61,7 @@ impl Step {
             Self::InsertChild(cid, pid) => {
                 format!("INSERT INTO c VALUES ({cid}, {})", literal(*pid))
             }
+            Self::InsertChildDefault(cid) => format!("INSERT INTO c (id) VALUES ({cid})"),
             Self::DeleteParent(k) => format!("DELETE FROM p WHERE id = {k}"),
             Self::DeleteParentsBelow(bound) => format!("DELETE FROM p WHERE id < {bound}"),
             Self::UpdateParent(old, new) => format!("UPDATE p SET id = {new} WHERE id = {old}"),
@@ -79,6 +88,8 @@ fn literal(value: Option<i64>) -> String {
 struct Model {
     parents: BTreeSet<i64>,
     children: BTreeMap<i64, Option<i64>>,
+    /// The DEFAULT of `c.pid`. `None` means it has none, so the default is NULL.
+    default: Option<i64>,
 }
 
 impl Model {
@@ -121,6 +132,9 @@ impl Model {
                 }
                 self.children.insert(cid, pid);
                 true
+            }
+            Step::InsertChildDefault(cid) => {
+                self.apply(&Step::InsertChild(cid, self.default), on_delete, on_update)
             }
             Step::UpdateChild(cid, pid) => {
                 if !self.children.contains_key(&cid) {
@@ -194,6 +208,19 @@ impl Model {
                     self.children.insert(cid, None);
                 }
             }
+            Action::SetDefault => {
+                if referencing.is_empty() {
+                    // No row is written, so the default is never checked.
+                } else if self
+                    .default
+                    .is_some_and(|d| removed.contains(&d) || !self.parents.contains(&d))
+                {
+                    return false;
+                }
+                for cid in referencing {
+                    self.children.insert(cid, self.default);
+                }
+            }
         }
         for key in removed {
             self.parents.remove(key);
@@ -237,13 +264,21 @@ impl Model {
                     self.children.insert(cid, pid);
                 }
             }
-            Action::SetNull => {
+            Action::SetNull | Action::SetDefault => {
+                let value = if on_update == Action::SetDefault {
+                    self.default
+                } else {
+                    None
+                };
                 let cleared: Vec<i64> = pairs
                     .iter()
                     .flat_map(|&(old, _)| self.referencing(old))
                     .collect();
+                if !cleared.is_empty() && value.is_some_and(|d| !final_keys.contains(&d)) {
+                    return false;
+                }
                 for cid in cleared {
-                    self.children.insert(cid, None);
+                    self.children.insert(cid, value);
                 }
             }
         }
@@ -257,6 +292,7 @@ fn arb_action() -> impl Strategy<Value = Action> {
         Just(Action::Refuse),
         Just(Action::Cascade),
         Just(Action::SetNull),
+        Just(Action::SetDefault),
     ]
 }
 
@@ -272,6 +308,7 @@ fn arb_step() -> impl Strategy<Value = Step> {
     prop_oneof![
         arb_key().prop_map(Step::InsertParent),
         (arb_key(), arb_pid()).prop_map(|(cid, pid)| Step::InsertChild(cid, pid)),
+        arb_key().prop_map(Step::InsertChildDefault),
         arb_key().prop_map(Step::DeleteParent),
         (0i64..9).prop_map(Step::DeleteParentsBelow),
         (arb_key(), arb_key()).prop_map(|(old, new)| Step::UpdateParent(old, new)),
@@ -331,6 +368,7 @@ proptest! {
     fn the_database_matches_the_model_after_every_statement(
         on_delete in arb_action(),
         on_update in arb_action(),
+        default in arb_pid(),
         steps in prop::collection::vec(arb_step(), 1..40),
     ) {
         let vfs = SimVfs::new();
@@ -341,14 +379,18 @@ proptest! {
             &mut tree,
             txn,
             &format!(
-                "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p (id) ON DELETE {} ON UPDATE {})",
+                "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER {} REFERENCES p (id) ON DELETE {} ON UPDATE {})",
+                default.map_or(String::new(), |d| format!("DEFAULT {d}")),
                 on_delete.sql(),
                 on_update.sql()
             ),
         )
         .unwrap();
 
-        let mut model = Model::default();
+        let mut model = Model {
+            default,
+            ..Model::default()
+        };
         for step in &steps {
             let predicted = model.accept(step, on_delete, on_update);
             let result = exec(&mut tree, txn, &step.sql());

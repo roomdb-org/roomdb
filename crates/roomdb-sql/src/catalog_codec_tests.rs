@@ -4,6 +4,7 @@ use crate::bound_constraint::BoundConstraint;
 use crate::bound_expr::BoundExpr;
 use crate::bound_expr_kind::BoundExprKind;
 use crate::bound_foreign_key::BoundForeignKey;
+use crate::value::Value;
 use proptest::prelude::*;
 
 const ALL_TYPES: [DataType; 7] = [
@@ -36,6 +37,7 @@ fn every_column_shape() -> Table {
                     data_type,
                     nullable,
                     primary_key,
+                    default: None,
                 });
             }
         }
@@ -100,6 +102,7 @@ fn each_data_type_round_trips_on_its_own() {
                 data_type,
                 nullable: true,
                 primary_key: false,
+                default: None,
             }],
         };
         let stored = decode_table("t", &table_row(&table)).unwrap();
@@ -116,6 +119,7 @@ fn unicode_names_round_trip() {
             data_type: DataType::Text,
             nullable: true,
             primary_key: false,
+            default: None,
         }],
     };
     let stored = decode_table("表 ñ 🦀", &table_row(&table)).unwrap();
@@ -224,7 +228,7 @@ fn a_version_one_row_is_refused_and_says_which_version_it_has() {
     assert!(is_corrupt(&error));
     let message = error.to_string();
     assert!(message.contains("format version 1"), "{message}");
-    assert!(message.contains("expected 3"), "{message}");
+    assert!(message.contains("expected 4"), "{message}");
 
     let mut index_bytes = index_row(&Index {
         name: "ix".to_owned(),
@@ -247,6 +251,7 @@ fn an_unknown_data_type_code_is_corrupt() {
             data_type: DataType::Integer,
             nullable: true,
             primary_key: false,
+            default: None,
         }],
     };
     let mut bytes = table_row(&table);
@@ -267,6 +272,7 @@ fn an_unknown_column_flag_bit_is_corrupt() {
             data_type: DataType::Integer,
             nullable: true,
             primary_key: false,
+            default: None,
         }],
     };
     let mut bytes = table_row(&table);
@@ -338,13 +344,31 @@ fn arb_data_type() -> impl Strategy<Value = DataType> {
     prop::sample::select(ALL_TYPES.to_vec())
 }
 
+/// A default of the column type, or none. TIMESTAMP and NULL columns have no values, so no default.
+fn arb_default(data_type: DataType) -> BoxedStrategy<Option<Value>> {
+    let value: BoxedStrategy<Value> = match data_type {
+        DataType::Integer => any::<i64>().prop_map(Value::Integer).boxed(),
+        DataType::Real => (-1.0e12f64..1.0e12).prop_map(Value::Real).boxed(),
+        DataType::Text => "\\PC{0,8}".prop_map(Value::Text).boxed(),
+        DataType::Blob => prop::collection::vec(any::<u8>(), 0..8)
+            .prop_map(Value::Blob)
+            .boxed(),
+        DataType::Boolean => any::<bool>().prop_map(Value::Boolean).boxed(),
+        DataType::Timestamp | DataType::Null => return Just(None).boxed(),
+    };
+    prop::option::of(value).boxed()
+}
+
 fn arb_column() -> impl Strategy<Value = Column> {
-    ("\\PC{0,12}", arb_data_type(), any::<bool>(), any::<bool>()).prop_map(
-        |(name, data_type, nullable, primary_key)| Column {
-            name,
-            data_type,
-            nullable,
-            primary_key,
+    ("\\PC{0,12}", arb_data_type(), any::<bool>(), any::<bool>()).prop_flat_map(
+        |(name, data_type, nullable, primary_key)| {
+            arb_default(data_type).prop_map(move |default| Column {
+                name: name.clone(),
+                data_type,
+                nullable,
+                primary_key,
+                default,
+            })
         },
     )
 }
@@ -389,12 +413,14 @@ fn constrained_table() -> StoredTable {
                 data_type: DataType::Integer,
                 nullable: true,
                 primary_key: false,
+                default: None,
             },
             Column {
                 name: "b".to_owned(),
                 data_type: DataType::Integer,
                 nullable: true,
                 primary_key: false,
+                default: None,
             },
         ],
     };
@@ -470,11 +496,11 @@ fn a_version_two_row_is_refused_and_names_its_version() {
     assert!(is_corrupt(&error));
     let message = error.to_string();
     assert!(message.contains("format version 2"), "{message}");
-    assert!(message.contains("expected 3"), "{message}");
+    assert!(message.contains("expected 4"), "{message}");
 }
 
 #[test]
-fn an_unknown_constraint_tag_or_a_stored_set_default_is_corrupt() {
+fn an_unknown_constraint_tag_is_corrupt_and_set_default_round_trips() {
     let stored = constrained_table();
     // Without constraints and references, the row ends with two zero counts. The first constraint's
     // tag follows the constraint count, which is the fourth byte from the end of that bare row.
@@ -488,11 +514,101 @@ fn an_unknown_constraint_tag_or_a_stored_set_default_is_corrupt() {
     bad_tag[tag_at] = 9;
     assert!(is_corrupt(&decode_table("t", &bad_tag).unwrap_err()));
 
-    // SET DEFAULT is refused by the binder, so no row holds it. A row that does is corrupt.
+    // SET DEFAULT is stored since version 4, for ON DELETE and ON UPDATE alike.
     let mut changed = stored;
     if let BoundConstraint::ForeignKey(foreign_key) = &mut changed.constraints[1] {
         foreign_key.on_delete = ReferentialAction::SetDefault;
+        foreign_key.on_update = ReferentialAction::SetDefault;
     }
     let set_default = encode_table_row(&changed);
-    assert!(is_corrupt(&decode_table("t", &set_default).unwrap_err()));
+    assert_eq!(decode_table("t", &set_default).unwrap(), changed);
+}
+
+/// A table with a default on a column of every type that has values, and one column without.
+fn defaulted_table() -> Table {
+    let column = |name: &str, data_type, default| Column {
+        name: name.to_owned(),
+        data_type,
+        nullable: true,
+        primary_key: false,
+        default,
+    };
+    Table {
+        name: "d".to_owned(),
+        columns: vec![
+            column("i", DataType::Integer, Some(Value::Integer(-7))),
+            column("r", DataType::Real, Some(Value::Real(2.5))),
+            column("t", DataType::Text, Some(Value::Text("x y".to_owned()))),
+            column("b", DataType::Blob, Some(Value::Blob(vec![0, 255]))),
+            column("o", DataType::Boolean, Some(Value::Boolean(true))),
+            column("n", DataType::Integer, None),
+        ],
+    }
+}
+
+#[test]
+fn column_defaults_round_trip() {
+    let table = defaulted_table();
+    let decoded = decode_table("d", &table_row(&table)).unwrap();
+    assert_eq!(decoded.table, table);
+}
+
+#[test]
+fn every_truncation_of_a_row_with_defaults_is_corrupt() {
+    let bytes = table_row(&defaulted_table());
+    for cut in 0..bytes.len() {
+        assert!(
+            is_corrupt(&decode_table("d", &bytes[..cut]).unwrap_err()),
+            "cut at {cut} must be corrupt"
+        );
+    }
+}
+
+/// The row of a one-column table whose column is `data_type` and has `default`.
+fn one_default_row(data_type: DataType, default: Value) -> Vec<u8> {
+    table_row(&Table {
+        name: "d".to_owned(),
+        columns: vec![Column {
+            name: "c".to_owned(),
+            data_type,
+            nullable: true,
+            primary_key: false,
+            default: Some(default),
+        }],
+    })
+}
+
+#[test]
+fn a_stored_default_that_does_not_fit_its_column_is_corrupt() {
+    // The binder converts each default to the column type and stores no NULL default, so these
+    // rows were not written by RoomDB.
+    for (data_type, default) in [
+        (DataType::Integer, Value::Text("1".to_owned())),
+        (DataType::Real, Value::Integer(1)),
+        (DataType::Text, Value::Null),
+        (DataType::Timestamp, Value::Integer(0)),
+    ] {
+        let bytes = one_default_row(data_type, default.clone());
+        let error = decode_table("d", &bytes).unwrap_err();
+        assert!(is_corrupt(&error), "{data_type:?} {default:?}");
+        assert!(error.to_string().contains("default"), "{error}");
+    }
+}
+
+#[test]
+fn a_stored_non_finite_real_default_is_corrupt() {
+    let bytes = one_default_row(DataType::Real, Value::Real(f64::INFINITY));
+    assert!(is_corrupt(&decode_table("d", &bytes).unwrap_err()));
+}
+
+#[test]
+fn a_version_three_row_is_refused_and_names_its_version() {
+    // Version 3 rows had no column defaults. They are refused, not read as having none.
+    let mut bytes = table_row(&defaulted_table());
+    bytes[0] = 3;
+    let error = decode_table("d", &bytes).unwrap_err();
+    assert!(is_corrupt(&error));
+    let message = error.to_string();
+    assert!(message.contains("format version 3"), "{message}");
+    assert!(message.contains("expected 4"), "{message}");
 }

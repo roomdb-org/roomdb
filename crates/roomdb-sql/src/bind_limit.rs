@@ -51,7 +51,7 @@ fn invalid_limit(message: String) -> Error {
 
 /// Whether the expression reads a column anywhere in its tree. An aggregate is never a constant, so
 /// it counts as reading one.
-fn has_column(expr: &BoundExpr) -> bool {
+pub(crate) fn has_column(expr: &BoundExpr) -> bool {
     match &expr.kind {
         BoundExprKind::Column { .. } | BoundExprKind::Aggregate { .. } => true,
         BoundExprKind::Literal(_) => false,

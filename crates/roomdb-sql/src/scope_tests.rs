@@ -15,6 +15,7 @@ fn relation(qualifier: &str, columns: &[&str]) -> BoundRelation {
                     data_type: DataType::Integer,
                     nullable: true,
                     primary_key: false,
+                    default: None,
                 })
                 .collect(),
         },

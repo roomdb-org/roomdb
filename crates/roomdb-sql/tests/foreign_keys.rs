@@ -1,7 +1,7 @@
 //! FOREIGN KEY, CHECK and UNIQUE table constraints through the executor. Each check runs at the end
 //! of the statement that writes the rows, so a statement that breaks a constraint is rolled back to
 //! its start, and the transaction stays usable. The tests cover the actions (NO ACTION, RESTRICT,
-//! CASCADE, SET NULL), the statement-end rule for keys that change and come back, self references,
+//! CASCADE, SET NULL, SET DEFAULT), the statement-end rule for keys that change and come back, self references,
 //! the refusals at CREATE TABLE and DROP, and a crash and reopen.
 
 use roomdb_sim::{CrashMode, SimVfs};
@@ -485,25 +485,6 @@ fn a_foreign_key_to_a_column_that_is_not_unique_is_refused_by_name() {
 }
 
 #[test]
-fn set_default_is_refused_by_name_at_create_table() {
-    let vfs = SimVfs::new();
-    let mut tree = new_tree(&vfs);
-    let txn = tree.begin().unwrap();
-    ok(&mut tree, txn, "CREATE TABLE p (id INTEGER PRIMARY KEY)");
-    let error = refused(
-        &mut tree,
-        txn,
-        "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p (id) ON DELETE SET DEFAULT)",
-    );
-    match error {
-        ExecError::Bind(Error::Unsupported { construct }) => {
-            assert!(construct.contains("SET DEFAULT"), "{construct}");
-        }
-        other => panic!("expected an unsupported SET DEFAULT, got {other:?}"),
-    }
-}
-
-#[test]
 fn a_check_may_name_only_its_own_columns() {
     let vfs = SimVfs::new();
     let mut tree = new_tree(&vfs);
@@ -626,6 +607,370 @@ fn a_unique_index_that_a_foreign_key_references_cannot_be_dropped() {
             ExecError::Catalog(CatalogError::Sql(Error::IndexInUse { .. }))
         ),
         "{error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// SET DEFAULT
+// ---------------------------------------------------------------------------
+
+/// Parent `p` with keys 0, 1 and 2, and child `c` whose `pid` has `DEFAULT {default}` and
+/// references `p.id` with the given actions. Children 10 and 11 reference 1, and 12 references 2.
+fn set_default_tables(default: &str, on_delete: &str, on_update: &str) -> (SimVfs, BTree<SimVfs>) {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    ok(&mut tree, txn, "CREATE TABLE p (id INTEGER PRIMARY KEY)");
+    ok(
+        &mut tree,
+        txn,
+        &format!(
+            "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER DEFAULT {default} REFERENCES p (id) ON DELETE {on_delete} ON UPDATE {on_update})"
+        ),
+    );
+    ok(&mut tree, txn, "INSERT INTO p VALUES (0), (1), (2)");
+    ok(
+        &mut tree,
+        txn,
+        "INSERT INTO c VALUES (10, 1), (11, 1), (12, 2)",
+    );
+    tree.commit(txn).unwrap();
+    (vfs, tree)
+}
+
+fn child_rows(tree: &mut BTree<SimVfs>, txn: TxnId) -> Vec<Vec<Value>> {
+    rows(tree, txn, "SELECT id, pid FROM c ORDER BY id")
+}
+
+#[test]
+fn delete_set_default_gives_the_children_the_column_default() {
+    let (_vfs, mut tree) = set_default_tables("0", "SET DEFAULT", "NO ACTION");
+    let txn = tree.begin().unwrap();
+    ok(&mut tree, txn, "DELETE FROM p WHERE id = 1");
+    assert_eq!(
+        child_rows(&mut tree, txn),
+        vec![
+            vec![int(10), int(0)],
+            vec![int(11), int(0)],
+            vec![int(12), int(2)],
+        ]
+    );
+}
+
+#[test]
+fn update_set_default_gives_the_children_of_a_changed_key_the_default() {
+    let (_vfs, mut tree) = set_default_tables("0", "NO ACTION", "SET DEFAULT");
+    let txn = tree.begin().unwrap();
+    ok(&mut tree, txn, "UPDATE p SET id = 7 WHERE id = 2");
+    assert_eq!(
+        child_rows(&mut tree, txn),
+        vec![
+            vec![int(10), int(1)],
+            vec![int(11), int(1)],
+            vec![int(12), int(0)],
+        ]
+    );
+    // A row of p whose key does not change leaves its children alone.
+    ok(&mut tree, txn, "UPDATE p SET id = id WHERE id = 1");
+    assert_eq!(child_rows(&mut tree, txn)[0], vec![int(10), int(1)]);
+}
+
+#[test]
+fn set_default_on_a_column_with_no_default_sets_null() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    ok(&mut tree, txn, "CREATE TABLE p (id INTEGER PRIMARY KEY)");
+    ok(
+        &mut tree,
+        txn,
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p (id) ON DELETE SET DEFAULT ON UPDATE SET DEFAULT)",
+    );
+    ok(&mut tree, txn, "INSERT INTO p VALUES (1), (2)");
+    ok(&mut tree, txn, "INSERT INTO c VALUES (10, 1), (11, 2)");
+    ok(&mut tree, txn, "DELETE FROM p WHERE id = 1");
+    ok(&mut tree, txn, "UPDATE p SET id = 5 WHERE id = 2");
+    assert_eq!(
+        child_rows(&mut tree, txn),
+        vec![vec![int(10), Value::Null], vec![int(11), Value::Null]]
+    );
+}
+
+#[test]
+fn a_default_that_references_a_missing_parent_fails_and_rolls_back() {
+    // The default 9 is no key of p. The children set to it would dangle.
+    let (_vfs, mut tree) = set_default_tables("9", "SET DEFAULT", "SET DEFAULT");
+    let txn = tree.begin().unwrap();
+    for sql in [
+        "DELETE FROM p WHERE id = 1",
+        "UPDATE p SET id = 7 WHERE id = 1",
+    ] {
+        let error = refused(&mut tree, txn, sql);
+        assert!(is_missing_parent(&error), "`{sql}`: {error:?}");
+        assert_eq!(
+            rows(&mut tree, txn, "SELECT id FROM p ORDER BY id"),
+            vec![vec![int(0)], vec![int(1)], vec![int(2)]]
+        );
+        assert_eq!(
+            child_rows(&mut tree, txn),
+            vec![
+                vec![int(10), int(1)],
+                vec![int(11), int(1)],
+                vec![int(12), int(2)],
+            ]
+        );
+    }
+    // A parent with no children is no reason to check the default.
+    ok(&mut tree, txn, "DELETE FROM p WHERE id = 0");
+    // Once the default's key exists, the same delete succeeds.
+    ok(&mut tree, txn, "INSERT INTO p VALUES (9)");
+    ok(&mut tree, txn, "DELETE FROM p WHERE id = 1");
+    assert_eq!(child_rows(&mut tree, txn)[0], vec![int(10), int(9)]);
+    tree.commit(txn).unwrap();
+}
+
+#[test]
+fn a_default_equal_to_the_deleted_key_still_references_it_and_fails() {
+    let (_vfs, mut tree) = set_default_tables("1", "SET DEFAULT", "SET DEFAULT");
+    let txn = tree.begin().unwrap();
+    let error = refused(&mut tree, txn, "DELETE FROM p WHERE id = 1");
+    assert!(is_missing_parent(&error), "{error:?}");
+    let error = refused(&mut tree, txn, "UPDATE p SET id = 7 WHERE id = 1");
+    assert!(is_missing_parent(&error), "{error:?}");
+    assert_eq!(rows(&mut tree, txn, "SELECT id FROM p").len(), 3);
+    assert_eq!(child_rows(&mut tree, txn)[1], vec![int(11), int(1)]);
+    // Deleting the default's key along with another parent fails the same way.
+    let error = refused(&mut tree, txn, "DELETE FROM p WHERE id >= 1");
+    assert!(is_missing_parent(&error), "{error:?}");
+    // A key that changes and comes back in one statement is present at its end.
+    ok(&mut tree, txn, "UPDATE p SET id = 3 - id WHERE id >= 1");
+    assert_eq!(
+        rows(&mut tree, txn, "SELECT id FROM p ORDER BY id"),
+        vec![vec![int(0)], vec![int(1)], vec![int(2)]]
+    );
+    assert_eq!(
+        child_rows(&mut tree, txn),
+        vec![
+            vec![int(10), int(1)],
+            vec![int(11), int(1)],
+            vec![int(12), int(1)],
+        ]
+    );
+}
+
+#[test]
+fn a_default_on_another_key_deleted_in_the_same_statement_fails() {
+    // Deleting 1 and 2 sets the children of 1 to 2, which the statement also deletes.
+    let (_vfs, mut tree) = set_default_tables("2", "SET DEFAULT", "NO ACTION");
+    let txn = tree.begin().unwrap();
+    let error = refused(&mut tree, txn, "DELETE FROM p WHERE id >= 1");
+    assert!(is_missing_parent(&error), "{error:?}");
+    assert_eq!(rows(&mut tree, txn, "SELECT id FROM p").len(), 3);
+}
+
+#[test]
+fn set_default_into_a_not_null_column_with_no_default_is_refused() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    ok(&mut tree, txn, "CREATE TABLE p (id INTEGER PRIMARY KEY)");
+    ok(
+        &mut tree,
+        txn,
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL REFERENCES p (id) ON DELETE SET DEFAULT)",
+    );
+    ok(&mut tree, txn, "INSERT INTO p VALUES (1)");
+    ok(&mut tree, txn, "INSERT INTO c VALUES (10, 1)");
+    let error = refused(&mut tree, txn, "DELETE FROM p WHERE id = 1");
+    assert!(
+        matches!(error, ExecError::Row(RowError::NotNull { .. })),
+        "{error:?}"
+    );
+    assert_eq!(child_rows(&mut tree, txn), vec![vec![int(10), int(1)]]);
+}
+
+#[test]
+fn set_default_that_duplicates_a_unique_value_is_refused() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    ok(&mut tree, txn, "CREATE TABLE p (id INTEGER PRIMARY KEY)");
+    ok(
+        &mut tree,
+        txn,
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER UNIQUE DEFAULT 0 REFERENCES p (id) ON DELETE SET DEFAULT)",
+    );
+    ok(&mut tree, txn, "INSERT INTO p VALUES (0), (1), (2)");
+    ok(&mut tree, txn, "INSERT INTO c VALUES (10, 1), (11, 2)");
+    // One child may take the default.
+    ok(&mut tree, txn, "DELETE FROM p WHERE id = 1");
+    let error = refused(&mut tree, txn, "DELETE FROM p WHERE id = 2");
+    assert!(
+        matches!(error, ExecError::Row(RowError::DuplicateUnique { .. })),
+        "{error:?}"
+    );
+    assert_eq!(
+        child_rows(&mut tree, txn),
+        vec![vec![int(10), int(0)], vec![int(11), int(2)]]
+    );
+}
+
+#[test]
+fn set_default_that_breaks_a_check_is_refused() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    ok(&mut tree, txn, "CREATE TABLE p (id INTEGER PRIMARY KEY)");
+    ok(
+        &mut tree,
+        txn,
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER DEFAULT 0 REFERENCES p (id) ON UPDATE SET DEFAULT, CHECK (pid > 0))",
+    );
+    ok(&mut tree, txn, "INSERT INTO p VALUES (0), (1)");
+    ok(&mut tree, txn, "INSERT INTO c VALUES (10, 1)");
+    let error = refused(&mut tree, txn, "UPDATE p SET id = 4 WHERE id = 1");
+    assert!(
+        matches!(error, ExecError::Row(RowError::CheckViolation { .. })),
+        "{error:?}"
+    );
+    assert_eq!(child_rows(&mut tree, txn), vec![vec![int(10), int(1)]]);
+}
+
+#[test]
+fn set_default_on_a_two_column_foreign_key_sets_each_column_default() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    ok(
+        &mut tree,
+        txn,
+        "CREATE TABLE p (a INTEGER, b TEXT, PRIMARY KEY (a, b))",
+    );
+    // x has a default and y has none, so the default key is (0, NULL), which a NULL satisfies.
+    // u and v both have defaults, so their default key (0, 'z') must exist.
+    ok(
+        &mut tree,
+        txn,
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, x INTEGER DEFAULT 0, y TEXT, u INTEGER DEFAULT 0, v TEXT DEFAULT 'z', \
+         FOREIGN KEY (x, y) REFERENCES p (a, b) ON DELETE SET DEFAULT, \
+         FOREIGN KEY (u, v) REFERENCES p (a, b) ON DELETE SET DEFAULT)",
+    );
+    ok(
+        &mut tree,
+        txn,
+        "INSERT INTO p VALUES (0, 'z'), (1, 'k'), (2, 'k')",
+    );
+    ok(
+        &mut tree,
+        txn,
+        "INSERT INTO c VALUES (10, 1, 'k', 2, 'k'), (11, 2, 'k', 1, 'k')",
+    );
+    ok(&mut tree, txn, "DELETE FROM p WHERE a = 1");
+    assert_eq!(
+        rows(&mut tree, txn, "SELECT id, x, y, u, v FROM c ORDER BY id"),
+        vec![
+            vec![int(10), int(0), Value::Null, int(2), text("k")],
+            vec![int(11), int(2), text("k"), int(0), text("z")],
+        ]
+    );
+    // Without (0, 'z'), the default of (u, v) dangles.
+    let error = refused(&mut tree, txn, "DELETE FROM p WHERE a <> 2");
+    assert!(is_missing_parent(&error), "{error:?}");
+    assert_eq!(rows(&mut tree, txn, "SELECT a FROM p").len(), 2);
+}
+
+#[test]
+fn set_default_runs_after_a_cascade_delete_from_a_grandparent() {
+    // Deleting g cascades to p, and deleting p sets the children in c to their default.
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    ok(&mut tree, txn, "CREATE TABLE g (id INTEGER PRIMARY KEY)");
+    ok(
+        &mut tree,
+        txn,
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, gid INTEGER REFERENCES g (id) ON DELETE CASCADE)",
+    );
+    ok(
+        &mut tree,
+        txn,
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER DEFAULT 0 REFERENCES p (id) ON DELETE SET DEFAULT)",
+    );
+    ok(&mut tree, txn, "INSERT INTO g VALUES (1), (2)");
+    ok(
+        &mut tree,
+        txn,
+        "INSERT INTO p VALUES (0, 2), (5, 1), (6, 1)",
+    );
+    ok(
+        &mut tree,
+        txn,
+        "INSERT INTO c VALUES (10, 5), (11, 6), (12, 0)",
+    );
+    ok(&mut tree, txn, "DELETE FROM g WHERE id = 1");
+    assert_eq!(rows(&mut tree, txn, "SELECT id FROM p"), vec![vec![int(0)]]);
+    assert_eq!(
+        child_rows(&mut tree, txn),
+        vec![
+            vec![int(10), int(0)],
+            vec![int(11), int(0)],
+            vec![int(12), int(0)],
+        ]
+    );
+    // Deleting g 2 removes p 0, the default itself, so the statement fails as a whole.
+    let error = refused(&mut tree, txn, "DELETE FROM g WHERE id = 2");
+    assert!(is_missing_parent(&error), "{error:?}");
+    assert_eq!(rows(&mut tree, txn, "SELECT id FROM g").len(), 1);
+    assert_eq!(rows(&mut tree, txn, "SELECT id FROM p").len(), 1);
+}
+
+#[test]
+fn a_set_default_write_feeds_the_next_cascade() {
+    // c.pid is a unique key that d references with ON UPDATE CASCADE. Re-keying p sets c.pid to
+    // its default, and d follows c to the new value.
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    ok(&mut tree, txn, "CREATE TABLE p (id INTEGER PRIMARY KEY)");
+    ok(
+        &mut tree,
+        txn,
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER UNIQUE DEFAULT 0 REFERENCES p (id) ON UPDATE SET DEFAULT)",
+    );
+    ok(
+        &mut tree,
+        txn,
+        "CREATE TABLE d (id INTEGER PRIMARY KEY, cpid INTEGER REFERENCES c (pid) ON UPDATE CASCADE)",
+    );
+    ok(&mut tree, txn, "INSERT INTO p VALUES (0), (1)");
+    ok(&mut tree, txn, "INSERT INTO c VALUES (10, 1)");
+    ok(&mut tree, txn, "INSERT INTO d VALUES (20, 1)");
+    ok(&mut tree, txn, "UPDATE p SET id = 8 WHERE id = 1");
+    assert_eq!(child_rows(&mut tree, txn), vec![vec![int(10), int(0)]]);
+    assert_eq!(
+        rows(&mut tree, txn, "SELECT id, cpid FROM d"),
+        vec![vec![int(20), int(0)]]
+    );
+}
+
+#[test]
+fn set_default_survives_a_crash_and_reopen() {
+    let (vfs, tree) = set_default_tables("0", "SET DEFAULT", "SET DEFAULT");
+    drop(tree);
+    vfs.crash(CrashMode::DropUnsynced);
+    let mut tree = BTree::open(&vfs, PATH, CACHE).unwrap();
+    let txn = tree.begin().unwrap();
+    ok(&mut tree, txn, "DELETE FROM p WHERE id = 1");
+    ok(&mut tree, txn, "UPDATE p SET id = 3 WHERE id = 2");
+    ok(&mut tree, txn, "INSERT INTO c (id) VALUES (13)");
+    assert_eq!(
+        child_rows(&mut tree, txn),
+        vec![
+            vec![int(10), int(0)],
+            vec![int(11), int(0)],
+            vec![int(12), int(0)],
+            vec![int(13), int(0)],
+        ]
     );
 }
 

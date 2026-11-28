@@ -7,6 +7,7 @@ fn column(name: &str, data_type: DataType, nullable: bool) -> Column {
         data_type,
         nullable,
         primary_key: false,
+        default: None,
     }
 }
 

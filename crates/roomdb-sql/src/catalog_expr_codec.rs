@@ -11,6 +11,7 @@ use crate::bound_when::BoundWhen;
 use crate::catalog_codec::{data_type_code, data_type_from_code, put_count, put_string};
 use crate::catalog_error::{CatalogError, CatalogResult};
 use crate::catalog_reader::CatalogReader;
+use crate::value::Value;
 
 /// The deepest CHECK expression that the binder accepts, counted in levels of operators and
 /// operands below the root (a column or literal has depth 0). The binder refuses a deeper CHECK at
@@ -245,6 +246,31 @@ fn flag(reader: &mut CatalogReader<'_>, what: &str) -> CatalogResult<bool> {
     }
 }
 
+/// Appends the encoding of a column DEFAULT value. It uses the literal codes of an expression.
+pub(crate) fn encode_value(out: &mut Vec<u8>, value: &Value) {
+    let literal = match value {
+        Value::Null => Literal::Null,
+        Value::Integer(value) => Literal::Integer(*value),
+        Value::Real(value) => Literal::Real(*value),
+        Value::Text(value) => Literal::Text(value.clone()),
+        Value::Blob(value) => Literal::Blob(value.clone()),
+        Value::Boolean(value) => Literal::Boolean(*value),
+    };
+    encode_literal(out, &literal);
+}
+
+/// Reads a column DEFAULT value written by [`encode_value`].
+pub(crate) fn decode_value(reader: &mut CatalogReader<'_>) -> CatalogResult<Value> {
+    Ok(match decode_literal(reader)? {
+        Literal::Null => Value::Null,
+        Literal::Integer(value) => Value::Integer(value),
+        Literal::Real(value) => Value::Real(value),
+        Literal::Text(value) => Value::Text(value),
+        Literal::Blob(value) => Value::Blob(value),
+        Literal::Boolean(value) => Value::Boolean(value),
+    })
+}
+
 fn encode_literal(out: &mut Vec<u8>, literal: &Literal) {
     match literal {
         Literal::Integer(value) => {
@@ -278,7 +304,7 @@ fn decode_literal(reader: &mut CatalogReader<'_>) -> CatalogResult<Literal> {
         LIT_REAL => {
             let value = f64::from_bits(reader.u64()?);
             if !value.is_finite() {
-                return Err(CatalogError::corrupt("CHECK literal is not a finite REAL"));
+                return Err(CatalogError::corrupt("stored literal is not a finite REAL"));
             }
             Literal::Real(value)
         }
@@ -292,7 +318,7 @@ fn decode_literal(reader: &mut CatalogReader<'_>) -> CatalogResult<Literal> {
         LIT_NULL => Literal::Null,
         code => {
             return Err(CatalogError::corrupt(format!(
-                "CHECK literal has unknown code {code}"
+                "stored literal has unknown code {code}"
             )));
         }
     })

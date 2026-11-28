@@ -20,10 +20,12 @@ fn create_table_lowers_columns_in_order() {
                 ColumnDef {
                     name: "id".into(),
                     data_type: DataType::Integer,
+                    default: None,
                 },
                 ColumnDef {
                     name: "name".into(),
                     data_type: DataType::Text,
+                    default: None,
                 },
             ],
             constraints: vec![],
@@ -360,6 +362,7 @@ fn identifiers_fold_unquoted_and_keep_quoted_case() {
             columns: vec![ColumnDef {
                 name: "id".into(),
                 data_type: DataType::Integer,
+                default: None,
             }],
             constraints: vec![],
         })

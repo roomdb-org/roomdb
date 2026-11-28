@@ -59,7 +59,6 @@ pub(crate) fn encode_constraint(out: &mut Vec<u8>, constraint: &BoundConstraint)
 /// # Errors
 ///
 /// `Corrupt` for an unknown tag or action code, a bad flag, a damaged expression, or a short row.
-/// `SET DEFAULT` is never stored, so its code is also corrupt.
 pub(crate) fn decode_constraint(reader: &mut CatalogReader<'_>) -> CatalogResult<BoundConstraint> {
     match reader.u8()? {
         TAG_UNIQUE => Ok(BoundConstraint::Unique {
@@ -136,6 +135,7 @@ fn action_from_code(code: u8) -> CatalogResult<ReferentialAction> {
         ACTION_RESTRICT => ReferentialAction::Restrict,
         ACTION_CASCADE => ReferentialAction::Cascade,
         ACTION_SET_NULL => ReferentialAction::SetNull,
+        ACTION_SET_DEFAULT => ReferentialAction::SetDefault,
         _ => {
             return Err(CatalogError::corrupt(format!(
                 "foreign key has unknown referential action code {code}"

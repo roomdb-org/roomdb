@@ -45,6 +45,7 @@ fn index_over(types: &[DataType]) -> RowIndex {
                 data_type,
                 nullable: true,
                 primary_key: false,
+                default: None,
             })
             .collect(),
         positions: (0..types.len()).collect(),

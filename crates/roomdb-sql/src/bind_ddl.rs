@@ -2,11 +2,12 @@
 //! catalog. The catalog itself is not changed here: that belongs to the transactional catalog.
 
 use crate::ast::{
-    Constraint, CreateIndex, CreateTable, DropIndex, DropTable, ForeignKey, ReferentialAction,
+    Constraint, CreateIndex, CreateTable, DataType, DropIndex, DropTable, Expr, ForeignKey,
 };
 use crate::bind_expr::bind_expr;
+use crate::bind_limit::has_column;
 use crate::bind_support::{lookup_table, resolve_columns, single_table_scope, unsupported};
-use crate::bind_types::{mismatch, require_boolean};
+use crate::bind_types::{assignable, mismatch, require_boolean};
 use crate::bound_constraint::BoundConstraint;
 use crate::bound_create_index::BoundCreateIndex;
 use crate::bound_create_table::BoundCreateTable;
@@ -17,9 +18,11 @@ use crate::catalog::Catalog;
 use crate::catalog_expr_codec::{MAX_DEPTH, depth_of};
 use crate::column::Column;
 use crate::error::{Error, Result};
+use crate::eval::eval;
 use crate::foreign_key_lookup::same_columns;
 use crate::index::Index;
 use crate::table::Table;
+use crate::value::Value;
 
 pub(crate) fn bind_create_table(
     create: &CreateTable,
@@ -44,6 +47,7 @@ pub(crate) fn bind_create_table(
             data_type: definition.data_type,
             nullable: true,
             primary_key: false,
+            default: None,
         });
     }
     let mut table = Table {
@@ -73,6 +77,13 @@ pub(crate) fn bind_create_table(
                 table.columns[position].nullable = false;
             }
             _ => {}
+        }
+    }
+
+    // Defaults come after NOT NULL and PRIMARY KEY, so a NULL default of a NOT NULL column is seen.
+    for (position, definition) in create.columns.iter().enumerate() {
+        if let Some(expr) = &definition.default {
+            table.columns[position].default = bind_default(&table, position, expr)?;
         }
     }
 
@@ -134,6 +145,58 @@ pub(crate) fn bind_create_table(
     })
 }
 
+/// Binds and folds the DEFAULT of column `position`. The expression must be a constant: it may not
+/// read a column or hold an aggregate. Its type must be one that an INSERT could write to the
+/// column, and the folded value is converted to the column type, so INTEGER widens to REAL. A NULL
+/// default is stored as no default, and a NOT NULL column refuses it. An evaluation error, such as
+/// overflow or division by zero, fails the definition.
+fn bind_default(table: &Table, position: usize, expr: &Expr) -> Result<Option<Value>> {
+    let column = &table.columns[position];
+    let scope = single_table_scope(table)?;
+    let bound = bind_expr(&scope, expr)?;
+    if has_column(&bound) {
+        return Err(unsupported(&format!(
+            "DEFAULT of column `{}` that is not a constant",
+            column.name
+        )));
+    }
+    if !assignable(bound.data_type, column.data_type) {
+        return Err(mismatch(
+            &format!("DEFAULT of column `{}`", column.name),
+            column.data_type,
+            bound.data_type,
+        ));
+    }
+    let value = eval(&bound, &[]).map_err(|error| Error::InvalidDefinition {
+        message: format!("DEFAULT of column `{}`: {error}", column.name),
+    })?;
+    let value = match (column.data_type, value) {
+        (_, Value::Null) => {
+            if !column.nullable {
+                return Err(Error::InvalidDefinition {
+                    message: format!(
+                        "column `{}` is NOT NULL and cannot have DEFAULT NULL",
+                        column.name
+                    ),
+                });
+            }
+            return Ok(None);
+        }
+        (DataType::Real, Value::Integer(integer)) => Value::Real(integer as f64),
+        (_, value) => value,
+    };
+    // The folded value is checked as well as the bound type, so a stored default always has a type
+    // the column accepts.
+    if !assignable(value.data_type(), column.data_type) {
+        return Err(mismatch(
+            &format!("DEFAULT of column `{}`", column.name),
+            column.data_type,
+            value.data_type(),
+        ));
+    }
+    Ok(Some(value))
+}
+
 /// Binds a foreign key of the table being created. A self-reference is resolved against that
 /// table, not the catalog, and may reference a unique constraint of the same statement.
 ///
@@ -147,17 +210,6 @@ fn bind_foreign_key(
     implicit_indexes: &mut Vec<Index>,
     already_exists: bool,
 ) -> Result<BoundForeignKey> {
-    for (action, clause) in [
-        (foreign_key.on_delete, "ON DELETE"),
-        (foreign_key.on_update, "ON UPDATE"),
-    ] {
-        if action == ReferentialAction::SetDefault {
-            return Err(unsupported(&format!(
-                "{clause} SET DEFAULT in a foreign key of `{}`",
-                table.name
-            )));
-        }
-    }
     let columns = resolve_columns(table, &foreign_key.columns)?;
     let is_self = foreign_key.ref_table == table.name;
     let parent = if is_self {
