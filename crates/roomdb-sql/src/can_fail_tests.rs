@@ -198,14 +198,44 @@ fn a_cast_to_the_same_type_and_a_cast_of_null_cannot_fail() {
     )));
 }
 
-#[test]
-fn a_cast_that_changes_the_type_can_fail() {
-    let text = BoundExpr {
-        kind: BoundExprKind::Literal(Literal::Text("5".to_owned())),
+fn text(s: &str) -> BoundExpr {
+    BoundExpr {
+        kind: BoundExprKind::Literal(Literal::Text(s.to_owned())),
         data_type: DataType::Text,
-    };
-    assert!(can_fail(&cast(text, DataType::Integer)));
-    assert!(can_fail(&cast(int(1), DataType::Text)));
+    }
+}
+
+#[test]
+fn a_cast_of_a_column_that_changes_the_type_can_fail() {
+    assert!(can_fail(&cast(
+        column(0, DataType::Text),
+        DataType::Integer
+    )));
+    assert!(can_fail(&cast(
+        column(0, DataType::Timestamp),
+        DataType::Text
+    )));
+    assert!(can_fail(&cast(
+        column(0, DataType::Text),
+        DataType::Timestamp
+    )));
+}
+
+#[test]
+fn a_constant_cast_that_fails_can_fail() {
+    assert!(can_fail(&cast(text("x"), DataType::Integer)));
+    assert!(can_fail(&cast(text("x"), DataType::Timestamp)));
+}
+
+#[test]
+fn a_constant_cast_that_evaluates_cannot_fail() {
+    assert!(!can_fail(&cast(text("5"), DataType::Integer)));
+    assert!(!can_fail(&cast(int(1), DataType::Text)));
+    assert!(!can_fail(&cast(text("2024-01-15"), DataType::Timestamp)));
+    assert!(!can_fail(&cast(
+        cast(text("2024-01-15"), DataType::Timestamp),
+        DataType::Text
+    )));
 }
 
 #[test]

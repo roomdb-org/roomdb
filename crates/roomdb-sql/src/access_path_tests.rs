@@ -293,21 +293,87 @@ fn an_equality_prefix_then_a_range_on_the_next_column() {
     );
 }
 
-/// A TIMESTAMP constant is not folded, since a literal has no TIMESTAMP form, so the WHERE still
-/// holds a CAST that changes the type of its text. `can_fail` cannot show that CAST total, so the
-/// gate refuses the range and the read is a full scan. The index t_ts is not used until a
-/// TIMESTAMP constant folds to a literal, or `can_fail` learns that a constant CAST cannot fail.
+/// A TIMESTAMP constant is a CAST of its text. It has one value on every row and evaluates without
+/// error, so `can_fail` shows it total, and the gate allows the key range of the index t_ts.
 #[test]
-fn a_timestamp_range_is_a_full_scan_because_its_cast_can_fail() {
+fn a_timestamp_range_uses_the_key_range() {
+    let day = |text: &str| Value::Timestamp(crate::parse_timestamp(text).unwrap());
     assert_eq!(
         single_read("SELECT * FROM t WHERE ts >= TIMESTAMP '2024-01-15'"),
-        (AccessPath::FullScan, 20)
+        (
+            index(
+                "t_ts",
+                vec![range(Included(vec![day("2024-01-15")]), Unbounded)]
+            ),
+            6
+        )
     );
-    // The gate covers the whole WHERE, so the CAST also stops the index on a = 3 from narrowing.
+    assert_eq!(
+        single_read(
+            "SELECT * FROM t WHERE TIMESTAMP '2024-01-05' <= ts AND ts <= CAST('2024-01-08' AS TIMESTAMP)"
+        ),
+        (
+            index(
+                "t_ts",
+                vec![range(
+                    Included(vec![day("2024-01-05")]),
+                    Included(vec![day("2024-01-08")])
+                )]
+            ),
+            4
+        )
+    );
+    // The gate covers the whole WHERE, and the index on a is the better path for a = 3.
     assert_eq!(
         single_read("SELECT * FROM t WHERE a = 3 AND ts >= TIMESTAMP '2024-01-15'"),
-        (AccessPath::FullScan, 20)
+        (index("t_a", vec![KeyRange::equal(vec![int(3)])]), 4)
     );
+}
+
+/// A constant CAST that fails is still fallible, so the statement is a full scan and raises the
+/// error a full scan raises. A TIMESTAMP literal that is not a timestamp fails when it is parsed.
+#[test]
+fn a_failing_timestamp_constant_keeps_its_error_and_its_full_scan() {
+    let (_vfs, mut tree) = fixture();
+    for (sql, error) in [
+        (
+            "SELECT * FROM t WHERE ts >= CAST('x' AS TIMESTAMP)",
+            "Eval(InvalidCast { message: \"cannot cast \\\"x\\\" to TIMESTAMP\" })",
+        ),
+        (
+            "SELECT * FROM t WHERE a = 3 AND ts >= CAST('x' AS TIMESTAMP)",
+            "Eval(InvalidCast { message: \"cannot cast \\\"x\\\" to TIMESTAMP\" })",
+        ),
+    ] {
+        let (result, log) = traced(&mut tree, sql);
+        let err = result.expect_err(sql);
+        assert_eq!(format!("{err:?}"), error, "{sql}");
+        assert_eq!(log.len(), 1, "{sql}: {log:?}");
+        assert_eq!(log[0].1, AccessPath::FullScan, "{sql}");
+    }
+    let parse_error = crate::parse("SELECT * FROM t WHERE ts >= TIMESTAMP 'not a date'")
+        .expect_err("a literal that is not a timestamp fails to parse");
+    assert_eq!(
+        format!("{parse_error:?}"),
+        "InvalidLiteral(\"TIMESTAMP \\\"not a date\\\" is not a timestamp in the form YYYY-MM-DD [HH:MM:SS[.ffffff]]\")"
+    );
+}
+
+/// A CAST of a column does not change: its value differs by row, so it can fail on some row, and
+/// the range is refused.
+#[test]
+fn a_cast_of_a_column_to_timestamp_is_still_a_full_scan() {
+    let (_vfs, mut tree) = fixture();
+    for sql in [
+        "SELECT * FROM t WHERE ts >= CAST(s AS TIMESTAMP)",
+        "SELECT * FROM t WHERE id = 3 AND ts >= CAST(s AS TIMESTAMP)",
+        "SELECT * FROM t WHERE ts >= TIMESTAMP '2024-01-15' AND CAST(ts AS TEXT) >= '2024-01-15'",
+    ] {
+        let (_result, log) = traced(&mut tree, sql);
+        assert_eq!(log.len(), 1, "{sql}: {log:?}");
+        assert_eq!(log[0].1, AccessPath::FullScan, "{sql}");
+        assert_eq!(log[0].2, 20, "{sql}");
+    }
 }
 
 #[test]
@@ -568,12 +634,13 @@ fn a_fallible_where_conjunct_stops_updates_and_deletes_narrowing() {
 // with full scans, and the outputs must be equal, errors included.
 
 const MODEL_SCHEMA: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, r REAL, s TEXT, \
-     u INTEGER, f BOOLEAN); \
+     u INTEGER, f BOOLEAN, ts TIMESTAMP); \
      CREATE INDEX t_a ON t (a); \
      CREATE INDEX t_sr ON t (s, r); \
      CREATE INDEX t_ra ON t (r, a); \
      CREATE UNIQUE INDEX t_u ON t (u); \
      CREATE INDEX t_f ON t (f); \
+     CREATE INDEX t_ts ON t (ts); \
      CREATE TABLE p (k1 INTEGER, k2 TEXT, v INTEGER, PRIMARY KEY (k1, k2)); \
      CREATE INDEX p_v ON p (v)";
 
@@ -657,6 +724,36 @@ fn atom(column: String, constant: BoxedStrategy<String>) -> BoxedStrategy<String
     prop_oneof![4 => forward, 2 => backward, 2 => between, 2 => in_list, 1 => is_null].boxed()
 }
 
+/// TIMESTAMP constants: literals, CASTs of text that evaluate, and NULL. Each is a day or an hour
+/// after the epoch, so they fall inside the range of the model's rows.
+fn timestamp_constant() -> BoxedStrategy<String> {
+    prop_oneof![
+        5 => prop::sample::select(&[
+            "TIMESTAMP '1970-01-05'",
+            "TIMESTAMP '1969-12-31 12:00:00'",
+            "TIMESTAMP '1970-01-10 01:00:00.000001'",
+            "CAST('1970-01-03' AS TIMESTAMP)",
+            "TIMESTAMP '1970-01-01 02:00:00'",
+            "CAST('1970-01-08 00:00:00.5' AS TIMESTAMP)",
+        ][..])
+        .prop_map(str::to_owned),
+        1 => Just("NULL".to_owned()),
+    ]
+    .boxed()
+}
+
+/// A TIMESTAMP that can fail on some row, or a constant CAST that fails: a cast of text that is
+/// not a timestamp, or a cast of a column.
+fn timestamp_failing_atom() -> BoxedStrategy<String> {
+    prop_oneof![
+        2 => Just("t.ts >= CAST('x' AS TIMESTAMP)".to_owned()),
+        1 => Just("CAST('x' AS TIMESTAMP) <= t.ts".to_owned()),
+        2 => Just("t.ts = CAST(t.s AS TIMESTAMP)".to_owned()),
+        1 => Just("CAST(t.s AS TIMESTAMP) < TIMESTAMP '1970-01-03'".to_owned()),
+    ]
+    .boxed()
+}
+
 fn atom_on(table: &'static str) -> BoxedStrategy<String> {
     let simple = if table == "t" {
         prop_oneof![
@@ -666,6 +763,7 @@ fn atom_on(table: &'static str) -> BoxedStrategy<String> {
             2 => atom("t.u".to_owned(), numeric_constant()),
             3 => atom("t.s".to_owned(), text_constant()),
             1 => atom("t.f".to_owned(), bool_constant()),
+            2 => atom("t.ts".to_owned(), timestamp_constant()),
         ]
         .boxed()
     } else {
@@ -749,7 +847,7 @@ fn model_setup(
                 } else {
                     "NULL".to_owned()
                 };
-                format!("({id}, {a}, {r}, {s}, {u}, {f})")
+                format!("({id}, {a}, {r}, {s}, {u}, {f}, {})", model_timestamp(*id))
             })
             .collect();
         script.push_str(&format!("; INSERT INTO t VALUES {}", rows.join(", ")));
@@ -762,6 +860,16 @@ fn model_setup(
         script.push_str(&format!("; INSERT INTO p VALUES {}", rows.join(", ")));
     }
     script
+}
+
+/// The TIMESTAMP of row `id` of `t`: a day and up to two hours after the epoch, and NULL for every
+/// sixth id.
+fn model_timestamp(id: i64) -> String {
+    if id.rem_euclid(6) == 5 {
+        return "NULL".to_owned();
+    }
+    let micros = id * 86_400_000_000 + id.rem_euclid(3) * 3_600_000_000;
+    format!("TIMESTAMP '{}'", crate::format_timestamp(micros))
 }
 
 /// Runs `statements` on a database built from `t` and `p`, once with access paths and once with full
@@ -861,8 +969,41 @@ fn fallible_statement() -> impl Strategy<Value = String> {
     ]
 }
 
+/// A predicate on `t` with a TIMESTAMP atom, and sometimes a failing atom as well.
+fn timestamp_predicate() -> impl Strategy<Value = String> {
+    (
+        predicate("t"),
+        atom("t.ts".to_owned(), timestamp_constant()),
+        prop::option::weighted(0.3, timestamp_failing_atom()),
+    )
+        .prop_map(|(p, ts, failing)| match failing {
+            Some(f) => format!("{p} AND {f} AND {ts}"),
+            None => format!("{p} AND {ts}"),
+        })
+}
+
+fn timestamp_statement() -> impl Strategy<Value = String> {
+    prop_oneof![
+        4 => timestamp_predicate().prop_map(|w| format!("SELECT * FROM t WHERE {w}")),
+        1 => (timestamp_predicate(), predicate("p")).prop_map(|(wt, on)| format!(
+            "SELECT t.id, p.k2 FROM t JOIN p ON p.k1 = t.a AND {on} WHERE {wt}"
+        )),
+        2 => timestamp_predicate().prop_map(|w| format!("UPDATE t SET a = a + 1 WHERE {w}")),
+        2 => timestamp_predicate().prop_map(|w| format!("DELETE FROM t WHERE {w}")),
+    ]
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn timestamp_ranges_give_the_results_and_errors_of_full_scans(
+        t in prop::collection::btree_map(-3i64..20, model_row(), 0..20),
+        p in prop::collection::btree_map((-2i64..4, 0usize..4), nullable(INTS), 0..12),
+        statements in prop::collection::vec(timestamp_statement(), 1..8),
+    ) {
+        paths_match_scans(&t, &p, &statements)?;
+    }
 
     #[test]
     fn access_paths_give_the_results_of_full_scans(
