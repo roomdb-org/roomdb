@@ -330,13 +330,14 @@ fn read_base<F: VfsFile>(file: &F) -> Result<Lsn> {
     Ok(le64(&header[8..16]))
 }
 
-/// Reads and checks the frame at `offset` in a log file. `lsn` is the record's position, for
-/// messages.
+/// Reads the length and checksum of the frame at `offset` in a log file, and checks that the
+/// frame header and the payload it names lie within the file. `lsn` is the record's position,
+/// for messages. Callers allocate the payload only after this check passes.
 ///
 /// The length is read from the file, so it may be damaged. It is checked against the bytes that
-/// remain after the frame header before the payload buffer is allocated. A length that does not
-/// fit is corruption, the same as a bad checksum.
-fn read_frame_at<F: VfsFile>(file: &F, offset: u64, lsn: Lsn) -> Result<Record> {
+/// remain after the frame header. A header that does not fit, or a length that does not fit, is
+/// corruption, the same as a bad checksum.
+fn read_frame_head<F: VfsFile>(file: &F, offset: u64, lsn: Lsn) -> Result<(u64, u32)> {
     let size = file.size()?;
     let Some(payload_at) = offset.checked_add(8).filter(|&at| at <= size) else {
         return Err(corrupt(format!(
@@ -350,8 +351,15 @@ fn read_frame_at<F: VfsFile>(file: &F, offset: u64, lsn: Lsn) -> Result<Record> 
     if len > size - payload_at {
         return Err(corrupt(format!("frame at LSN {lsn} runs past the log")));
     }
+    Ok((len, crc))
+}
+
+/// Reads and checks the frame at `offset` in a log file. `lsn` is the record's position, for
+/// messages. The length is checked by `read_frame_head` before the payload buffer is allocated.
+fn read_frame_at<F: VfsFile>(file: &F, offset: u64, lsn: Lsn) -> Result<Record> {
+    let (len, crc) = read_frame_head(file, offset, lsn)?;
     let mut payload = vec![0u8; len as usize];
-    file.read_at(&mut payload, payload_at)?;
+    file.read_at(&mut payload, offset + 8)?;
     if crc32c::crc32c(&payload) != crc {
         return Err(corrupt(format!("record at LSN {lsn} fails its checksum")));
     }
@@ -523,16 +531,14 @@ impl<F: VfsFile> Wal<F> {
 
     /// Reads the records whose LSNs lie in `from..until`, in order. `from` must be a
     /// frame boundary and `until` must be the end of complete frames, so a frame that
-    /// does not fit or fails its checksum is corruption.
+    /// does not fit or fails its checksum is corruption. Each frame's length is checked
+    /// against the file size by `read_frame_head` before its payload is allocated.
     pub(crate) fn read_range(&self, from: Lsn, until: Lsn) -> Result<Vec<(Lsn, Record)>> {
         let mut records = Vec::new();
         let mut lsn = from.max(self.base);
         while lsn < until {
             let offset = self.offset_of(lsn);
-            let mut head = [0u8; 8];
-            self.file().read_at(&mut head, offset)?;
-            let len = le32(&head[..4]) as u64;
-            let crc = le32(&head[4..]);
+            let (len, crc) = read_frame_head(self.file(), offset, lsn)?;
             if len == 0 || lsn + 8 + len > until {
                 return Err(corrupt(format!("frame at LSN {lsn} runs past the log")));
             }
