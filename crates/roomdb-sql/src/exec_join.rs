@@ -7,13 +7,23 @@
 //! column's position in the joined row. After that, the single-table steps of SELECT (WHERE,
 //! grouping, HAVING, ORDER BY, DISTINCT, OFFSET, LIMIT, the select list) run unchanged.
 //!
-//! Every table of the FROM clause is scanned once, through the transaction, before any row is
-//! joined. A table is scanned even when the rows before it are empty, so a serializable
-//! transaction records a read of every table the query names.
+//! Every table of the FROM clause is read once, through the transaction, before any row is
+//! joined. A table is read even when the rows before it are empty, so a serializable transaction
+//! records a read of every table the query names.
+//!
+//! Each read may be narrowed to key ranges (see `access_path.rs`), by these conjuncts only:
+//!
+//! - The base table: the conjuncts of WHERE.
+//! - A table joined by INNER JOIN: the conjuncts of WHERE and of its own ON. A joined row that
+//!   fails either is never kept, and the table's columns in a kept row are never NULL padding.
+//! - A table joined by LEFT JOIN: none. A WHERE conjunct on it also sees the NULL padding of a left
+//!   row with no match, so narrowing its read would change which left rows are padded. Its ON could
+//!   narrow it, but that is not done.
 
 use roomdb_common::Vfs;
 use roomdb_storage::{BTree, TxnId};
 
+use crate::access_path::conjuncts;
 use crate::ast::JoinKind;
 use crate::bound_aggregate::BoundAggregate;
 use crate::bound_expr::BoundExpr;
@@ -26,7 +36,7 @@ use crate::bound_select_item::BoundSelectItem;
 use crate::bound_when::BoundWhen;
 use crate::eval::{eval, is_true};
 use crate::exec_error::ExecResult;
-use crate::row_ops::scan_table;
+use crate::table_reads::TableReads;
 use crate::value::Value;
 
 /// The position in a joined row of each relation's first column, in FROM order.
@@ -47,18 +57,37 @@ pub(crate) fn offsets(from: &BoundFrom) -> Vec<usize> {
 /// An INNER join keeps each pair of rows whose ON is TRUE. A LEFT join does the same, and keeps a
 /// left row that no right row matches once, with NULL in every column of the joined table.
 ///
-/// `on` conditions are rewritten here, so the caller passes `from` as the binder made it.
+/// `on` conditions are rewritten here, so the caller passes `from` as the binder made it. `filter`
+/// is the WHERE of the query, also as the binder made it. It only narrows the reads: the caller
+/// still applies it to the joined rows.
 pub(crate) fn join_rows<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,
     from: &BoundFrom,
+    filter: Option<&BoundExpr>,
+    reads: &mut TableReads,
 ) -> ExecResult<Vec<Vec<Value>>> {
     let offsets = offsets(from);
-    let mut rows = scan_table(tree, txn, &from.base.table.name)?;
-    // Scan every joined table first, so each one is read even when no row reaches it.
+    let where_conjuncts = conjuncts(filter);
+    let mut rows = reads.read(tree, txn, &from.base.table.name, 0, &where_conjuncts)?;
+    // Read every joined table first, so each one is read even when no row reaches it.
     let mut right_tables = Vec::with_capacity(from.joins.len());
-    for join in &from.joins {
-        right_tables.push(scan_table(tree, txn, &join.relation.table.name)?);
+    for (position, join) in from.joins.iter().enumerate() {
+        let narrowing: Vec<&BoundExpr> = match join.kind {
+            JoinKind::Inner => where_conjuncts
+                .iter()
+                .copied()
+                .chain(conjuncts(Some(&join.on)))
+                .collect(),
+            JoinKind::Left => Vec::new(),
+        };
+        right_tables.push(reads.read(
+            tree,
+            txn,
+            &join.relation.table.name,
+            position + 1,
+            &narrowing,
+        )?);
     }
     for (join, right_rows) in from.joins.iter().zip(&right_tables) {
         let on = flatten_expr(&join.on, &offsets);

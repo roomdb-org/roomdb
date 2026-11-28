@@ -16,6 +16,7 @@ use crate::output::Output;
 use crate::row_error::RowError;
 use crate::statement_check::StatementCheck;
 use crate::stored_catalog::StoredCatalog;
+use crate::table_reads::TableReads;
 
 /// Runs one parsed statement inside transaction `txn` of `tree`.
 ///
@@ -79,9 +80,19 @@ use crate::stored_catalog::StoredCatalog;
 /// A SELECT runs INNER JOIN and LEFT [OUTER] JOIN with an ON condition, any number of them, left to
 /// right, as a nested-loop join (see `exec_join.rs`). A LEFT join keeps a left row that matches no
 /// right row once, with NULL in every column of the joined table. Every table of the FROM clause
-/// is scanned once through the transaction, so a serializable transaction records a read of each.
+/// is read once through the transaction, so a serializable transaction records a read of each.
 /// The parser refuses RIGHT, FULL, CROSS and NATURAL joins and USING by name. UPDATE and DELETE
 /// take one table.
+///
+/// # Access paths
+///
+/// Each read of a table by SELECT, UPDATE or DELETE covers only the key ranges of its primary key
+/// or of one of its indexes that the conjuncts of WHERE allow (`col = c`, `<`, `<=`, `>`, `>=`,
+/// `BETWEEN`, `IN` and `IS NULL`, with `c` a constant), or the whole table when they allow no
+/// narrower read. The choice is in `access_path.rs`. The whole WHERE is still evaluated on every
+/// row read, so the result is the same, except that a run-time error WHERE would raise only on a
+/// row outside the ranges is not raised. A serializable transaction records only the ranges and
+/// rows it read.
 ///
 /// # Errors
 ///
@@ -96,8 +107,21 @@ pub fn execute<V: Vfs>(
     txn: TxnId,
     statement: &Statement,
 ) -> ExecResult<Output> {
+    execute_with(tree, txn, statement, &mut TableReads::new())
+}
+
+/// [`execute`], with the table reads of the statement made through `reads`. Tests pass reads that
+/// scan every table, or look at the paths the reads took.
+pub(crate) fn execute_with<V: Vfs>(
+    tree: &mut BTree<V>,
+    txn: TxnId,
+    statement: &Statement,
+    reads: &mut TableReads,
+) -> ExecResult<Output> {
     match bind_statement(tree, txn, statement)? {
-        BoundStatement::Select(select) => exec_select::select(tree, txn, &select).map(Output::Rows),
+        BoundStatement::Select(select) => {
+            exec_select::select(tree, txn, &select, reads).map(Output::Rows)
+        }
         BoundStatement::Insert(insert) => atomically(tree, txn, |tree| {
             let mut changes = Vec::new();
             let affected = exec_insert::insert(tree, txn, &insert, &mut changes)?;
@@ -107,14 +131,14 @@ pub fn execute<V: Vfs>(
         .map(Output::Affected),
         BoundStatement::Update(update) => atomically(tree, txn, |tree| {
             let mut changes = Vec::new();
-            let affected = exec_update::update(tree, txn, &update, &mut changes)?;
+            let affected = exec_update::update(tree, txn, &update, &mut changes, reads)?;
             StatementCheck::run(tree, txn, changes)?;
             Ok(affected)
         })
         .map(Output::Affected),
         BoundStatement::Delete(delete) => atomically(tree, txn, |tree| {
             let mut changes = Vec::new();
-            let affected = exec_delete::delete(tree, txn, &delete, &mut changes)?;
+            let affected = exec_delete::delete(tree, txn, &delete, &mut changes, reads)?;
             StatementCheck::run(tree, txn, changes)?;
             Ok(affected)
         })

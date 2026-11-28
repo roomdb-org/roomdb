@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+mod access_path;
 mod accumulator;
 mod assignment;
 pub mod ast;
@@ -106,11 +107,13 @@ mod insert;
 mod join;
 mod key_codec;
 mod key_event;
+mod key_range;
 mod key_space;
 mod order_by_item;
 mod output;
 mod parse;
 mod position;
+mod range_scan;
 mod result_set;
 mod room_db_dialect;
 mod row_change;
@@ -133,6 +136,7 @@ mod stored_catalog;
 mod stored_index;
 mod stored_table;
 mod table;
+mod table_reads;
 mod table_ref;
 mod timestamp;
 mod update;

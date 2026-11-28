@@ -9,6 +9,7 @@ use crate::exec_scan::{matching_rows, primary_key_of};
 use crate::row_change::RowChange;
 use crate::row_error::RowError;
 use crate::row_ops::delete_row;
+use crate::table_reads::TableReads;
 
 /// Runs a DELETE inside `txn` and returns the number of rows it removed. Each removed row is added to
 /// `changes`.
@@ -22,9 +23,10 @@ pub(crate) fn delete<V: Vfs>(
     txn: TxnId,
     delete: &BoundDelete,
     changes: &mut Vec<RowChange>,
+    reads: &mut TableReads,
 ) -> ExecResult<u64> {
     let table = &delete.table;
-    let matched = matching_rows(tree, txn, table, delete.filter.as_ref())?;
+    let matched = matching_rows(tree, txn, table, delete.filter.as_ref(), reads)?;
 
     for row in &matched {
         let key = primary_key_of(table, row);
