@@ -12,7 +12,7 @@ ACID claims are only as good as the crash and concurrency tests behind them, so 
 | SQL correctness | `sqllogictest` suites in `crates/roomdb-sql/tests/slt`: thirteen suites, including joins, plus three negative suites that check the runner fails on a wrong result | Query results match expectations |
 | Fuzzing | SQL and storage decoders. cargo-fuzz targets in `fuzz/` (outside the workspace, nightly): `parse` and `bind` for `roomdb-sql`; `page` and `wal` for `roomdb-storage`, which expose their decoders through the `fuzzing` feature. Committed seeds are in `fuzz/seeds/`, and generated corpus is ignored, and `fuzz/README.md` has the run commands. Each target ran 60 s with no panic after the fixes. Stable proptest forms run in every `cargo test`: `crates/roomdb-sql/tests/parser_fuzz.rs` and `crates/roomdb-storage/tests/decode_fuzz.rs`. Fixed: a damaged WAL header base LSN overflowed during recovery and is now refused as corrupt. The wal target also reads each record one at a time through `Wal::read` and `Wal::record_in`, and checks them against the recovery scan. Deep-nesting tests (`tests/deep_from_nesting.rs`) run in debug and release. A regression test for a depth that aborts a debug build fails as a crash, so a missing check shows as SIGBUS. Boundary tests pin the limit at depth 10 and 11, and guard tests check that expression parentheses are not counted. Not run: runs longer than 60 s, and the file header and control file decoders. | No panics on corrupt or hostile input |
 
-CI (.github/workflows/ci.yml) has never run. Once verified, it will run unit, property and `sqllogictest` on every push; crash and isolation suites run nightly with fixed seeds logged for replay.
+CI (.github/workflows/ci.yml) has never run. Once verified, it will run unit, property and `sqllogictest` on every pull request into `main`; crash and isolation suites run nightly with fixed seeds logged for replay.
 
 ## Deterministic simulation testing (DST)
 
@@ -35,4 +35,4 @@ RoomDB is built for DST from M1: every source of nondeterminism goes through a t
 
 **Tooling**: a small in-house simulator, since the core is synchronous and async-runtime simulators (madsim, turmoil) don't fit. Latch-level code inside the buffer pool and B+tree runs under real threads, so it stays covered by `loom` and `shuttle` instead.
 
-CI runs a fixed seed set on every push and thousands of random seeds nightly; each roadmap gate is measured under the simulator.
+CI runs a fixed seed set on every pull request into `main` and thousands of random seeds nightly; each roadmap gate is measured under the simulator.
