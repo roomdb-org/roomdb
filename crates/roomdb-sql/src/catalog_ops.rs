@@ -38,9 +38,10 @@ use crate::stored_index::StoredIndex;
 use crate::stored_table::StoredTable;
 use crate::table::Table;
 
-/// The first id that is not handed out. Keys start with the 4-byte big-endian id, so an id at or
-/// above `0xFF00_0000` would start with the catalog byte `0xFF`.
-const ID_LIMIT: u32 = 0xFF00_0000;
+/// The first id that is not handed out. Keys start with the 4-byte big-endian id, so the first byte
+/// of a key is `0x00` for every id below this limit. An id at or above `0x0100_0000` would start
+/// with `0x01`, the first byte of a key-value user key, and `0xFF` would start the catalog.
+const ID_LIMIT: u32 = 0x0100_0000;
 
 /// Creates the table `table` in transaction `txn`, with no constraints. Returns `Ok(true)` when the
 /// row was written.

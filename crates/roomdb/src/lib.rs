@@ -83,4 +83,5 @@ mod snapshot;
 mod sql_error;
 mod sql_script;
 mod transaction;
+mod user_key;
 mod value;

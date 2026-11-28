@@ -34,7 +34,7 @@ pub(crate) use crate::read_state::ReadState;
 use crate::wal::{Lsn, Record, TxnId, Wal};
 
 const MAGIC: &[u8; 8] = b"ROOMDB01";
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 const CHECKSUM_CRC32C: u8 = 1;
 const TYPE_HEADER: u8 = 0xF0;
 /// Writer id of a version committed before every open and future snapshot. Purge
@@ -1158,7 +1158,19 @@ fn probe_page_size<F: VfsFile>(file: &F) -> Result<usize> {
     if &probe[16..24] != MAGIC {
         return Err(corrupt("bad magic: not a RoomDB file"));
     }
+    check_format_version(u32_at(&probe, 24))?;
     check_page_size(u32_at(&probe, 28))
+}
+
+/// Refuses a file whose header names another format version. Both open paths run this before any
+/// checksum is read, so a file from an older format gets this message and not a checksum error.
+fn check_format_version(version: u32) -> Result<()> {
+    if version != FORMAT_VERSION {
+        return Err(corrupt(format!(
+            "unsupported format version {version}, expected {FORMAT_VERSION}"
+        )));
+    }
+    Ok(())
 }
 
 fn encode_header(header: &Header) -> Vec<u8> {
@@ -1184,10 +1196,7 @@ fn decode_header(image: &[u8]) -> Result<Header> {
     if &image[16..24] != MAGIC {
         return Err(corrupt("header magic is wrong"));
     }
-    let version = u32_at(image, 24);
-    if version != FORMAT_VERSION {
-        return Err(corrupt(format!("unsupported format version {version}")));
-    }
+    check_format_version(u32_at(image, 24))?;
     if image[32] != CHECKSUM_CRC32C || image[0] != TYPE_HEADER {
         return Err(corrupt("header has an unknown type or checksum"));
     }

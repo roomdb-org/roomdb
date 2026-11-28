@@ -6,6 +6,7 @@ use crate::lock;
 use crate::options::Options;
 use crate::sql_error::SqlError;
 use crate::sql_script;
+use crate::user_key::max_user_key_len;
 use crate::{Output, ResultSet};
 use roomdb_common::{Result, Vfs};
 use roomdb_storage::BTree;
@@ -206,9 +207,10 @@ impl<V: Vfs> Database<V> {
         lock(&self.tree).undo_over_alert()
     }
 
-    /// Largest key accepted, in bytes.
+    /// Largest user key accepted, in bytes. The stored key adds one byte for the user-key prefix,
+    /// so this is one less than the tree's own limit.
     pub fn max_key_len(&self) -> usize {
-        lock(&self.tree).max_key_len()
+        max_user_key_len(lock(&self.tree).max_key_len())
     }
 
     /// Largest value accepted, in bytes.
