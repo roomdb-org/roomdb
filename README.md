@@ -25,7 +25,7 @@ RoomDB v1 is a library. You link it into your program, and there is no server.
 roomdb = { git = "https://github.com/roomdb-org/roomdb" }
 ```
 
-Until the repository has a default branch, add `branch = "m3-mvcc"` to that line.
+Database files conventionally end in `.roomdb`. The library accepts any path, so the extension is a convention, not a requirement.
 
 ## Quick start
 
@@ -40,7 +40,7 @@ use roomdb::{Database, Options, OsVfs, Result, Vfs};
 
 fn main() -> Result<()> {
     let vfs = OsVfs;
-    let db = Database::create(&vfs, "app.room", Options::default())?;
+    let db = Database::create(&vfs, "app.roomdb", Options::default())?;
 
     db.execute("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?;
     db.execute("INSERT INTO people VALUES (1, 'Ada'), (2, 'Grace')")?;

@@ -36,7 +36,7 @@ fn commits_from_several_threads_share_log_syncs_and_survive_a_reopen() {
     let dir = TempDir::new().expect("temporary directory");
     let path = dir
         .path()
-        .join("group.room")
+        .join("group.roomdb")
         .to_str()
         .expect("temporary path is UTF-8")
         .to_owned();

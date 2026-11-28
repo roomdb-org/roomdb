@@ -1502,7 +1502,7 @@ mod write_lease {
     #[test]
     fn two_real_handles_on_one_lock_file_conflict_then_release() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.room");
+        let path = dir.path().join("db.roomdb");
         let p = path.to_str().unwrap();
         let vfs = crate::os_vfs::OsVfs;
         let first = BTree::create(&vfs, p, PAGE, 8).unwrap();

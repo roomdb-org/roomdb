@@ -34,7 +34,7 @@ const MAX_ATTEMPTS: u32 = 1_000_000;
 
 fn db_path(dir: &TempDir) -> String {
     dir.path()
-        .join("threads.room")
+        .join("threads.roomdb")
         .to_str()
         .expect("temporary path is UTF-8")
         .to_owned()

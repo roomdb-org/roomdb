@@ -33,7 +33,7 @@
 //!
 //! # let dir = std::env::temp_dir().join(format!("roomdb-doc-{}", std::process::id()));
 //! # std::fs::create_dir_all(&dir).unwrap();
-//! # let path = dir.join("doc.room").to_str().unwrap().to_owned();
+//! # let path = dir.join("doc.roomdb").to_str().unwrap().to_owned();
 //! let vfs = OsVfs;
 //! let db = Database::create(&vfs, &path, Options::default()).unwrap();
 //! let tx = db.begin().unwrap();
