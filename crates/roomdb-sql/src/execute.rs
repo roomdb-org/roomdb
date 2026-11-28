@@ -76,7 +76,12 @@ use crate::stored_catalog::StoredCatalog;
 ///
 /// # Joins
 ///
-/// The binder accepts joins, and the executor refuses them with an unsupported-construct error.
+/// A SELECT runs INNER JOIN and LEFT [OUTER] JOIN with an ON condition, any number of them, left to
+/// right, as a nested-loop join (see `exec_join.rs`). A LEFT join keeps a left row that matches no
+/// right row once, with NULL in every column of the joined table. Every table of the FROM clause
+/// is scanned once through the transaction, so a serializable transaction records a read of each.
+/// The parser refuses RIGHT, FULL, CROSS and NATURAL joins and USING by name. UPDATE and DELETE
+/// take one table.
 ///
 /// # Errors
 ///

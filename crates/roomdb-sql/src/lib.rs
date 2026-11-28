@@ -89,6 +89,7 @@ mod exec_delete;
 mod exec_error;
 mod exec_group;
 mod exec_insert;
+mod exec_join;
 mod exec_scan;
 mod exec_select;
 mod exec_update;
