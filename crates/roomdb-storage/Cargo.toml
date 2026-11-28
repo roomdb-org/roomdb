@@ -15,6 +15,7 @@ roomdb-common = { version = "0.1.0", path = "../roomdb-common" }
 roomdb-sim = { path = "../roomdb-sim", optional = true }
 
 [dev-dependencies]
+loom = { workspace = true }
 proptest = { workspace = true }
 roomdb-sim = { path = "../roomdb-sim" }
 roomdb-storage = { path = ".", features = ["fuzzing"] }
