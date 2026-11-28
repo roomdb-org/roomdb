@@ -4,21 +4,26 @@
 use roomdb_common::Vfs;
 use roomdb_storage::{BTree, TxnId};
 
+use crate::access_path::conjuncts;
 use crate::bound_expr::BoundExpr;
 use crate::eval::{eval, is_true};
 use crate::exec_error::ExecResult;
-use crate::row_ops::scan_table;
 use crate::table::Table;
+use crate::table_reads::TableReads;
 use crate::value::Value;
 
 /// The rows of `table` that `filter` keeps, in primary key order. No filter keeps every row.
+///
+/// The table is read along the access path the conjuncts of `filter` allow (see `access_path.rs`),
+/// and `filter` is then evaluated on every row read.
 pub(crate) fn matching_rows<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,
     table: &Table,
     filter: Option<&BoundExpr>,
+    reads: &mut TableReads,
 ) -> ExecResult<Vec<Vec<Value>>> {
-    let rows = scan_table(tree, txn, &table.name)?;
+    let rows = reads.read(tree, txn, &table.name, 0, &conjuncts(filter))?;
     let mut matched = Vec::new();
     for row in rows {
         let keep = match filter {

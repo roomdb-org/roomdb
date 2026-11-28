@@ -11,6 +11,7 @@ use crate::row_change::RowChange;
 use crate::row_error::RowError;
 use crate::row_ops::{delete_row, insert_row};
 use crate::row_schema::RowSchema;
+use crate::table_reads::TableReads;
 use crate::value::Value;
 
 /// Runs an UPDATE inside `txn` and returns the number of rows it updated. Each old and new row pair
@@ -35,10 +36,11 @@ pub(crate) fn update<V: Vfs>(
     txn: TxnId,
     update: &BoundUpdate,
     changes: &mut Vec<RowChange>,
+    reads: &mut TableReads,
 ) -> ExecResult<u64> {
     let table = &update.table;
     let schema = RowSchema::load(tree, txn, &table.name)?;
-    let matched = matching_rows(tree, txn, table, update.filter.as_ref())?;
+    let matched = matching_rows(tree, txn, table, update.filter.as_ref(), reads)?;
 
     let mut pairs: Vec<(Vec<Value>, Vec<Value>, Vec<Value>)> = Vec::with_capacity(matched.len());
     for old in &matched {

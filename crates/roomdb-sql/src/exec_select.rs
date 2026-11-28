@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use roomdb_common::Vfs;
 use roomdb_storage::{BTree, TxnId};
 
+use crate::access_path::conjuncts;
 use crate::bound_expr::BoundExpr;
 use crate::bound_order_by_item::BoundOrderByItem;
 use crate::bound_select::BoundSelect;
@@ -16,13 +17,14 @@ use crate::exec_group::group_rows;
 use crate::exec_join::{flatten_select, join_rows, offsets};
 use crate::key_codec::encode_key_values;
 use crate::result_set::ResultSet;
-use crate::row_ops::scan_table;
+use crate::table_reads::TableReads;
 use crate::value::Value;
 
 /// Runs a SELECT inside `txn`.
 ///
-/// The steps are: scan the base table in primary key order and join each joined table to it (see
-/// `exec_join.rs`), or use one empty row when there is no FROM. Keep the rows whose WHERE is TRUE.
+/// The steps are: read the base table in primary key order and join each joined table to it (see
+/// `exec_join.rs`). A read covers only the key ranges that the conjuncts of WHERE allow, when they
+/// allow fewer than the whole table (see `access_path.rs`), or use one empty row when there is no FROM. Keep the rows whose WHERE is TRUE.
 /// A grouped query then groups them, and each group is one row of keys and aggregates. For each row, keep it if HAVING is TRUE, then evaluate the ORDER BY
 /// keys and the select list. Sort the rows with a stable sort on the keys. DISTINCT drops a row
 /// whose select list equals an earlier row's, so it keeps the first occurrence. Then OFFSET skips
@@ -36,16 +38,20 @@ pub(crate) fn select<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,
     select: &BoundSelect,
+    reads: &mut TableReads,
 ) -> ExecResult<ResultSet> {
     let flattened;
     let (select, input) = match &select.from {
         None => (select, vec![Vec::new()]),
         Some(from) if from.joins.is_empty() => {
-            (select, scan_table(tree, txn, &from.base.table.name)?)
+            let narrowing = conjuncts(select.filter.as_ref());
+            let rows = reads.read(tree, txn, &from.base.table.name, 0, &narrowing)?;
+            (select, rows)
         }
         Some(from) => {
+            let rows = join_rows(tree, txn, from, select.filter.as_ref(), reads)?;
             flattened = flatten_select(select, &offsets(from));
-            (&flattened, join_rows(tree, txn, from)?)
+            (&flattened, rows)
         }
     };
     let filtered = filter_rows(input, select.filter.as_ref())?;
