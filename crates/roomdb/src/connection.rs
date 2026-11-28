@@ -58,12 +58,12 @@ use crate::sql_script;
 ///
 /// # Dropping
 ///
-/// Dropping a connection does not end its open transaction. Nothing rolls it back, and the
-/// transaction keeps its locks: a write from another handle to a row it has written fails with a
-/// conflict. It ends when the database is reopened, which rolls back uncommitted transactions. The
-/// writer also expires it once it is older than [`crate::Options::max_transaction_age`]. The writer
-/// checks for expiry on later calls to the database, so the expiry is not immediate. Commit or roll
-/// back before dropping a connection.
+/// Dropping a connection rolls back its open transaction, as dropping a [`crate::Transaction`]
+/// does. Its writes are discarded and its keys are released, so another handle can write them at
+/// once. Dropping a connection with no open transaction does nothing. The rollback's error cannot
+/// be reported from drop, so it is ignored. A transaction that the writer already expired for age
+/// (see [`crate::Options::max_transaction_age`]) is released the same way. Commit or roll back
+/// explicitly to see the result or any error.
 pub struct Connection<V: Vfs> {
     tree: Arc<Mutex<BTree<V>>>,
     state: SessionState,
@@ -132,6 +132,20 @@ impl<V: Vfs> Connection<V> {
                 Ok(ResultSet::from_sql(rows))
             }
             _ => Err(SqlError::not_a_query()),
+        }
+    }
+}
+
+impl<V: Vfs> Drop for Connection<V> {
+    fn drop(&mut self) {
+        if !self.state.in_transaction() {
+            return;
+        }
+        // ROLLBACK runs through the same session path as ROLLBACK in SQL text, which ends in the
+        // storage rollback that Transaction's drop calls. The text is a constant, so it parses.
+        // An error cannot be reported from drop and is ignored.
+        if let Ok(rollback) = sql_script::parse("ROLLBACK") {
+            let _ = self.state.run_script(&mut *lock(&self.tree), &rollback);
         }
     }
 }

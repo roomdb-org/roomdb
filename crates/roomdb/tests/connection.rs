@@ -2,6 +2,8 @@
 //! levels, conflicts, drops and a crash. Every test drives the database through `roomdb` alone, on
 //! a simulated file system.
 
+use std::time::Duration;
+
 use roomdb::{Connection, Database, Options, Output, SqlErrorKind, Value};
 use roomdb_sim::{CrashMode, SimVfs};
 
@@ -377,32 +379,163 @@ fn a_doomed_connection_transaction_fails_with_a_retryable_conflict_and_retries_c
 }
 
 #[test]
-fn dropping_a_connection_keeps_its_transaction_open_until_reopen() {
-    let (vfs, db) = seeded();
+fn dropping_a_connection_releases_the_locks_of_its_open_transaction() {
+    let (_vfs, db) = seeded();
     {
         let mut conn = db.connect();
         conn.execute("BEGIN; UPDATE t SET v = 'b' WHERE id = 1")
             .unwrap();
+        let err = db.execute("UPDATE t SET v = 'c' WHERE id = 1").unwrap_err();
+        assert!(err.is_conflict(), "row 1 is held while open: {err}");
     }
-    // The dropped transaction wrote nothing visible, and it still holds row 1.
+    db.execute("UPDATE t SET v = 'c' WHERE id = 1").unwrap();
+    assert_eq!(
+        int_column(db.query("SELECT id FROM t WHERE v = 'c'").unwrap().rows()),
+        vec![1],
+        "the write goes through without reopening the database"
+    );
+}
+
+#[test]
+fn a_dropped_connections_uncommitted_writes_are_not_visible_to_another_handle() {
+    let (_vfs, db) = seeded();
+    {
+        let mut conn = db.connect();
+        conn.execute("BEGIN; INSERT INTO t VALUES (3, 'a'); UPDATE t SET v = 'b' WHERE id = 1")
+            .unwrap();
+        assert_eq!(seen_ids(&mut conn), vec![1, 2, 3]);
+    }
+    assert_eq!(committed_ids(&db), vec![1, 2], "the insert is discarded");
     assert_eq!(
         int_column(
             db.query("SELECT id FROM t WHERE v = '1' ORDER BY id")
                 .unwrap()
                 .rows()
         ),
-        vec![1, 2]
+        vec![1, 2],
+        "the update is discarded"
     );
-    let err = db.execute("UPDATE t SET v = 'c' WHERE id = 1").unwrap_err();
-    assert!(err.is_conflict(), "row 1 is still held: {err}");
+    db.execute("INSERT INTO t VALUES (3, 'x')").unwrap();
+    assert_eq!(
+        committed_ids(&db),
+        vec![1, 2, 3],
+        "the key the dropped transaction inserted is free"
+    );
+}
+
+#[test]
+fn dropping_a_connection_after_commit_or_with_no_transaction_keeps_the_data() {
+    let (vfs, db) = seeded();
+    {
+        let mut conn = db.connect();
+        conn.execute("BEGIN; INSERT INTO t VALUES (3, 'a'); COMMIT")
+            .unwrap();
+    }
+    drop(db.connect());
+    assert_eq!(committed_ids(&db), vec![1, 2, 3]);
 
     drop(db);
     let db = Database::open(&vfs, "db", Options::default()).unwrap();
-    assert_eq!(committed_ids(&db), vec![1, 2]);
+    assert_eq!(
+        committed_ids(&db),
+        vec![1, 2, 3],
+        "the committed rows survive a reopen"
+    );
+}
+
+#[test]
+fn a_read_only_handle_takes_a_snapshot_once_the_dropped_connection_has_ended_its_transaction() {
+    let (vfs, db) = seeded();
+    // A second handle on the same files stands for another process.
+    let reader = Database::open_read_only(&vfs, "db", Options::default()).unwrap();
+    {
+        let mut conn = db.connect();
+        conn.execute("BEGIN; UPDATE t SET v = 'b' WHERE id = 1")
+            .unwrap();
+        let err = reader.query("SELECT id FROM t").unwrap_err();
+        assert!(
+            err.is_conflict(),
+            "the open writer refuses the reader: {err}"
+        );
+    }
+    let snapshot = reader.snapshot().unwrap();
+    assert_eq!(
+        int_column(
+            snapshot
+                .query("SELECT id FROM t ORDER BY id")
+                .unwrap()
+                .rows()
+        ),
+        vec![1, 2]
+    );
+    snapshot.end().unwrap();
+    assert_eq!(
+        int_column(reader.query("SELECT id FROM t ORDER BY id").unwrap().rows()),
+        vec![1, 2]
+    );
+}
+
+#[test]
+fn dropping_a_connection_after_the_writer_expired_its_transaction_releases_it() {
+    let vfs = SimVfs::new();
+    let options = Options {
+        max_transaction_age: Duration::from_secs(1),
+        ..Options::default()
+    };
+    let db = Database::create(&vfs, "db", options).unwrap();
+    db.execute(&format!(
+        "{SCHEMA}; INSERT INTO t VALUES (1, '1'), (2, '1')"
+    ))
+    .unwrap();
+    let mut conn = db.connect();
+    conn.execute("BEGIN; UPDATE t SET v = 'b' WHERE id = 1")
+        .unwrap();
+
+    vfs.advance_clock(2_000_000_000);
+    // A write from another handle runs the writer's age check, which expires the transaction.
+    db.execute("UPDATE t SET v = 'c' WHERE id = 2").unwrap();
+    let err = conn.query("SELECT id FROM t").unwrap_err();
+    assert!(
+        err.to_string().contains("older than the age limit"),
+        "the owner learns of the expiry on its next call: {err}"
+    );
+    drop(conn);
+
+    assert_eq!(
+        int_column(db.query("SELECT id FROM t WHERE v = '1'").unwrap().rows()),
+        vec![1],
+        "the expired transaction's write is undone"
+    );
+    db.execute("UPDATE t SET v = 'd' WHERE id = 1").unwrap();
+    assert_eq!(
+        int_column(db.query("SELECT id FROM t WHERE v = 'd'").unwrap().rows()),
+        vec![1]
+    );
+}
+
+#[test]
+fn dropping_a_connection_past_its_transaction_age_without_another_call_releases_it() {
+    let vfs = SimVfs::new();
+    let options = Options {
+        max_transaction_age: Duration::from_secs(1),
+        ..Options::default()
+    };
+    let db = Database::create(&vfs, "db", options).unwrap();
+    db.execute(&format!(
+        "{SCHEMA}; INSERT INTO t VALUES (1, '1'), (2, '1')"
+    ))
+    .unwrap();
+    {
+        let mut conn = db.connect();
+        conn.execute("BEGIN; UPDATE t SET v = 'b' WHERE id = 1")
+            .unwrap();
+        vfs.advance_clock(2_000_000_000);
+    }
     db.execute("UPDATE t SET v = 'c' WHERE id = 1").unwrap();
     assert_eq!(
         int_column(db.query("SELECT id FROM t WHERE v = 'c'").unwrap().rows()),
-        vec![1]
+        vec![1],
+        "the dropped transaction, past its age, does not block the write"
     );
 }
 
