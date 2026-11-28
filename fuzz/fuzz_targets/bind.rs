@@ -4,7 +4,7 @@
 //! The catalog is the one in `crates/roomdb-sql/tests/parser_fuzz.rs`: `users`, `orders`, `tags`
 //! and `events`, with a plain, a unique and a composite index. The `Catalog` trait has no foreign
 //! key accessor, so foreign keys are exercised by `CREATE TABLE ... REFERENCES` input bound
-//! against these parents (the corpus has such statements).
+//! against these parents (the seeds have such statements).
 
 #![no_main]
 
