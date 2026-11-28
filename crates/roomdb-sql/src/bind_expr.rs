@@ -5,8 +5,9 @@ use crate::bind_aggregate::bind_aggregate;
 use crate::bind_case::bind_case;
 use crate::bind_cast::bind_cast;
 use crate::bind_predicate::{bind_between, bind_in};
-use crate::bind_support::unsupported;
-use crate::bind_types::{arithmetic_type, common_type, mismatch, require_boolean, require_numeric};
+use crate::bind_types::{
+    arithmetic_type, common_type, mismatch, require_boolean, require_integer, require_numeric,
+};
 use crate::bound_expr::BoundExpr;
 use crate::bound_expr_kind::BoundExprKind;
 use crate::error::Result;
@@ -158,7 +159,11 @@ fn bind_binary(scope: &Scope, op: BinaryOp, left: &Expr, right: &Expr) -> Result
             require_numeric(&right, symbol)?;
             arithmetic_type(left.data_type, right.data_type)
         }
-        BinaryOp::Mod => return Err(unsupported("operator %")),
+        BinaryOp::Mod => {
+            require_integer(&left, symbol)?;
+            require_integer(&right, symbol)?;
+            arithmetic_type(left.data_type, right.data_type)
+        }
     };
     Ok(BoundExpr {
         kind: BoundExprKind::Binary {

@@ -132,7 +132,7 @@ Not built in M4. Each item has a git-bug ticket, labelled m4:
 - A planner. Every read scans the whole table in primary key order and then filters, and no read uses an index (0a0740f). Predicate pushdown and constant folding are also not built (3743134).
 - A Connection type, for BEGIN, COMMIT and savepoints in SQL text through the facade. Session owns a BTree by value, and the facade shares one behind a mutex. No ticket yet.
 - Refusing key-value writes into the SQL keyspace, and opaque facade result types. No ticket yet.
-- The TIMESTAMP type (cc95fc0), the % operator (e1a5559), and the SET DEFAULT foreign key action (da6cb0b).
+- The TIMESTAMP type (cc95fc0), and the SET DEFAULT foreign key action (da6cb0b).
 - Parser fuzzing (7db1f59).
 
 Built after slice 24, one git-bug ticket each:
@@ -140,3 +140,4 @@ Built after slice 24, one git-bug ticket each:
 - SET TRANSACTION ISOLATION LEVEL (c997979, slice 30). It is allowed before the first statement of an explicit transaction and fails after one. It is refused outside a transaction. See query-layer.md.
 - CAST to and from BLOB (78a5ec7, slice 29). TEXT to BLOB gives UTF-8 bytes. BLOB to TEXT works only for valid UTF-8 and otherwise fails at run time. BLOB to BLOB is the identity. BLOB with INTEGER, REAL or BOOLEAN is refused by name.
 - SQL through the roomdb facade (06e04dc, slice 26). Database, Transaction, Snapshot and ReadOnly each have execute and query, with SqlError. See query-layer.md, Facade.
+- The % operator (e1a5559, slice 28). It takes INTEGER operands, and its result is the truncated remainder. Modulo by zero is a division-by-zero error. See query-layer.md.

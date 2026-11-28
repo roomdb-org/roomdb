@@ -815,12 +815,49 @@ fn limit_division_by_zero_and_overflow_are_refused() {
 }
 
 #[test]
-fn modulo_is_refused_by_name() {
+fn modulo_of_integers_is_integer() {
+    let select = select_of(bind_ok(
+        "SELECT age % 3, age % 0, NULL % age, age % NULL, NULL % NULL, age * 2 % 3 FROM users",
+    ));
+    let types: Vec<DataType> = select
+        .projection
+        .iter()
+        .map(|item| item.expr.data_type)
+        .collect();
     assert_eq!(
-        bind_err("SELECT age % 2 FROM users"),
-        Error::Unsupported {
-            construct: "operator %".to_owned()
-        }
+        types,
+        vec![
+            DataType::Integer,
+            DataType::Integer,
+            DataType::Integer,
+            DataType::Integer,
+            DataType::Null,
+            DataType::Integer
+        ]
+    );
+}
+
+#[test]
+fn modulo_takes_integer_operands_only() {
+    assert_eq!(
+        bind_err("SELECT score % 2 FROM users"),
+        mismatch("%", "INTEGER", "REAL")
+    );
+    assert_eq!(
+        bind_err("SELECT age % 2.0 FROM users"),
+        mismatch("%", "INTEGER", "REAL")
+    );
+    assert_eq!(
+        bind_err("SELECT 7.5 % age FROM users"),
+        mismatch("%", "INTEGER", "REAL")
+    );
+    assert_eq!(
+        bind_err("SELECT name % 2 FROM users"),
+        mismatch("%", "INTEGER", "TEXT")
+    );
+    assert_eq!(
+        bind_err("SELECT age % TRUE FROM users"),
+        mismatch("%", "INTEGER", "BOOLEAN")
     );
 }
 
