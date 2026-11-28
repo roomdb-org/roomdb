@@ -17,7 +17,8 @@ pub enum SessionError {
     /// BEGIN was given while a transaction is already open. The open transaction is unchanged.
     #[error("a transaction is already open; COMMIT or ROLLBACK it first")]
     TransactionAlreadyOpen,
-    /// COMMIT, ROLLBACK, SAVEPOINT, RELEASE or ROLLBACK TO was given with no transaction open.
+    /// COMMIT, ROLLBACK, SAVEPOINT, RELEASE, ROLLBACK TO or SET TRANSACTION was given with no
+    /// transaction open.
     #[error("no transaction is open")]
     NoTransaction,
     /// RELEASE or ROLLBACK TO named a savepoint that is not open in the transaction.
@@ -26,10 +27,12 @@ pub enum SessionError {
         /// The name as written.
         name: String,
     },
-    /// SET TRANSACTION was given. The isolation level is fixed when the transaction begins, so it
-    /// must be named in BEGIN instead.
-    #[error("SET TRANSACTION is not supported; name the isolation level in BEGIN")]
-    SetTransactionUnsupported,
+    /// SET TRANSACTION was given after a statement had run in the open transaction. The level is
+    /// unchanged, and the transaction stays open and usable.
+    #[error(
+        "SET TRANSACTION must come before any other statement in the transaction; the isolation level is unchanged"
+    )]
+    SetTransactionTooLate,
     /// The executor refused or failed a statement. See [`ExecError`]. A conflict that dooms the
     /// transaction is one of these, and then the transaction must be rolled back.
     #[error(transparent)]
@@ -51,7 +54,7 @@ impl SessionError {
             Self::TransactionAlreadyOpen
             | Self::NoTransaction
             | Self::SavepointNotFound { .. }
-            | Self::SetTransactionUnsupported => false,
+            | Self::SetTransactionTooLate => false,
         }
     }
 }

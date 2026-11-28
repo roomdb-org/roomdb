@@ -2,13 +2,15 @@
 
 v1 supports a pragmatic SQL subset, executed by a Volcano-style iterator pipeline. Vectorized execution can come later without changing the planner interface. As built, the executor is not a pipeline: each statement reads its rows into memory, then filters, groups, sorts and projects them in turn.
 
-The M4 status in milestones.md lists what is built. Parts of the subset below are not built yet: joins, TIMESTAMP, SET TRANSACTION, the SET DEFAULT foreign key action, and the planner.
+The M4 status in milestones.md lists what is built. Parts of the subset below are not built yet: joins, TIMESTAMP, the SET DEFAULT foreign key action, and the planner.
 
 **SQL subset (v1)**
 
 - DDL: `CREATE/DROP TABLE`, `CREATE/DROP INDEX`, constraints (PK, UNIQUE, NOT NULL, FK, CHECK).
 - DML: `INSERT`, `UPDATE`, `DELETE`, `SELECT` with `WHERE`, `JOIN` (inner/left), `GROUP BY`, `ORDER BY`, `LIMIT`, aggregates.
-- Transactions: `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT, SET TRANSACTION ISOLATION LEVEL. REPEATABLE READ and READ UNCOMMITTED are refused by name`.
+- Transactions: `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `SET TRANSACTION ISOLATION LEVEL`. REPEATABLE READ and READ UNCOMMITTED are refused by name.
+
+**SET TRANSACTION** (M4 slice 30). `SET TRANSACTION ISOLATION LEVEL {SERIALIZABLE | SNAPSHOT | READ COMMITTED}` sets the level of the open explicit transaction. It is allowed only before the transaction's first statement, and it overrides a level named in BEGIN. When several are given, the last one wins. After any statement it fails with `SetTransactionTooLate`, even if that statement failed, and a SAVEPOINT counts as a statement. That error does not doom the transaction, which stays open at its level. Outside an explicit transaction it fails with `NoTransaction`, since RoomDB has no warnings. The session begins a new storage transaction at the new level and rolls back the one BEGIN started, which has done nothing. So the snapshot and the age-limit clock start at the SET TRANSACTION.
 - Types: `INTEGER` (i64), `REAL` (f64), `TEXT`, `BLOB`, `BOOLEAN`, `TIMESTAMP`, `NULL`.
 
 **Pipeline**

@@ -27,6 +27,12 @@ use crate::session_output::SessionOutput;
 /// - BEGIN opens an explicit transaction, at the isolation level it names or serializable by
 ///   default. At most one is open. A second BEGIN fails with
 ///   [`crate::SessionError::TransactionAlreadyOpen`] and changes nothing.
+/// - SET TRANSACTION ISOLATION LEVEL sets the level of the open explicit transaction, overriding
+///   the level BEGIN named, but only before the transaction's first statement. A later one wins over
+///   an earlier one. After a statement (a query, DML, DDL or SAVEPOINT) has run in the transaction,
+///   it fails with [`crate::SessionError::SetTransactionTooLate`] and leaves the transaction open,
+///   usable and at its level. Outside an explicit transaction it fails with
+///   [`crate::SessionError::NoTransaction`]. See `session_control.rs`.
 /// - A statement that fails inside an explicit transaction is rolled back to its own start, as the
 ///   executor does. The transaction stays open and usable, and the error is returned.
 /// - A statement that dooms the transaction, which is a conflict with a write made after BEGIN, also
@@ -44,6 +50,9 @@ pub struct Session<V: Vfs> {
     pub(crate) tree: BTree<V>,
     pub(crate) txn: Option<TxnId>,
     pub(crate) savepoints: SavepointStack,
+    /// Whether a statement has run in the open explicit transaction since BEGIN. SET TRANSACTION is
+    /// refused once it has. A statement that failed counts, since it may have read.
+    pub(crate) statement_run: bool,
 }
 
 impl<V: Vfs> std::fmt::Debug for Session<V> {
@@ -62,6 +71,7 @@ impl<V: Vfs> Session<V> {
             tree,
             txn: None,
             savepoints: SavepointStack::default(),
+            statement_run: false,
         }
     }
 
@@ -79,10 +89,11 @@ impl<V: Vfs> Session<V> {
     /// # Errors
     ///
     /// - [`crate::SessionError::TransactionAlreadyOpen`] for BEGIN inside a transaction.
-    /// - [`crate::SessionError::NoTransaction`] for COMMIT, ROLLBACK, SAVEPOINT, RELEASE or ROLLBACK
-    ///   TO with no transaction open.
+    /// - [`crate::SessionError::NoTransaction`] for COMMIT, ROLLBACK, SAVEPOINT, RELEASE, ROLLBACK
+    ///   TO or SET TRANSACTION with no transaction open.
     /// - [`crate::SessionError::SavepointNotFound`] for RELEASE or ROLLBACK TO a name that is not open.
-    /// - [`crate::SessionError::SetTransactionUnsupported`] for SET TRANSACTION.
+    /// - [`crate::SessionError::SetTransactionTooLate`] for SET TRANSACTION after a statement has run
+    ///   in the transaction.
     /// - [`crate::SessionError::Exec`] for a statement the executor refused or failed.
     /// - [`crate::SessionError::Storage`] for a storage failure on a transaction call.
     pub fn execute(&mut self, statement: &Statement) -> SessionResult<SessionOutput> {
@@ -116,11 +127,14 @@ impl<V: Vfs> Session<V> {
     /// Runs a statement that the executor runs: in the open transaction, or in autocommit.
     pub(crate) fn run_statement(&mut self, statement: &Statement) -> SessionResult<SessionOutput> {
         match self.txn {
-            Some(txn) => Ok(SessionOutput::Statement(crate::execute::execute(
-                &mut self.tree,
-                txn,
-                statement,
-            )?)),
+            Some(txn) => {
+                self.statement_run = true;
+                Ok(SessionOutput::Statement(crate::execute::execute(
+                    &mut self.tree,
+                    txn,
+                    statement,
+                )?))
+            }
             None => self.autocommit(statement),
         }
     }

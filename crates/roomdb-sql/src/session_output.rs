@@ -17,6 +17,8 @@ pub enum SessionOutput {
     Savepoint,
     /// RELEASE dropped a savepoint and kept the work done after it.
     Released,
+    /// SET TRANSACTION set the isolation level of the open transaction.
+    TransactionSet,
     /// ROLLBACK TO undid the work done after a savepoint. The savepoint stays open, and so does the
     /// transaction.
     RolledBackTo,

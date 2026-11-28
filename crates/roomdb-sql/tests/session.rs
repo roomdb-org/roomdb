@@ -319,14 +319,104 @@ fn commit_and_rollback_without_a_transaction_are_errors() {
 }
 
 #[test]
-fn set_transaction_is_refused_by_name() {
+fn set_transaction_outside_a_transaction_is_refused() {
     let (_vfs, mut session) = fresh();
+    for sql in [
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET TRANSACTION ISOLATION LEVEL SNAPSHOT",
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+    ] {
+        assert!(
+            matches!(try_run(&mut session, sql), Err(SessionError::NoTransaction)),
+            "`{sql}`"
+        );
+        assert!(
+            !session.in_transaction(),
+            "`{sql}` must not open a transaction"
+        );
+    }
+    run(&mut session, "INSERT INTO t VALUES (1, 'a')");
+    assert_eq!(ids(&mut session), vec![1]);
+}
+
+#[test]
+fn set_transaction_before_the_first_statement_keeps_the_transaction_open() {
+    let (vfs, mut session) = fresh();
     run(&mut session, "BEGIN");
+    for sql in [
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "SET TRANSACTION ISOLATION LEVEL SNAPSHOT",
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+    ] {
+        assert_eq!(
+            run(&mut session, sql),
+            SessionOutput::TransactionSet,
+            "`{sql}`"
+        );
+        assert!(session.in_transaction());
+    }
+    run(&mut session, "INSERT INTO t VALUES (1, 'a')");
+    run(&mut session, "COMMIT");
+    let mut later = reopen(&vfs, session);
+    assert_eq!(ids(&mut later), vec![1]);
+}
+
+#[test]
+fn set_transaction_after_a_statement_is_refused_and_the_transaction_stays_usable() {
+    let (vfs, mut session) = fresh();
+    run(&mut session, "BEGIN");
+    run(&mut session, "INSERT INTO t VALUES (1, 'a')");
     assert!(matches!(
         try_run(&mut session, "SET TRANSACTION ISOLATION LEVEL SNAPSHOT"),
-        Err(SessionError::SetTransactionUnsupported)
+        Err(SessionError::SetTransactionTooLate)
     ));
     assert!(session.in_transaction());
+    run(&mut session, "INSERT INTO t VALUES (2, 'b')");
+    run(&mut session, "COMMIT");
+    let mut later = reopen(&vfs, session);
+    assert_eq!(ids(&mut later), vec![1, 2]);
+}
+
+#[test]
+fn set_transaction_after_a_savepoint_is_refused() {
+    let (_vfs, mut session) = fresh();
+    run(&mut session, "BEGIN");
+    run(&mut session, "SAVEPOINT sp");
+    let refused = try_run(&mut session, "SET TRANSACTION ISOLATION LEVEL SNAPSHOT").unwrap_err();
+    assert!(
+        matches!(refused, SessionError::SetTransactionTooLate),
+        "{refused:?}"
+    );
+    assert!(!refused.is_conflict());
+    run(&mut session, "INSERT INTO t VALUES (1, 'a')");
+    run(&mut session, "ROLLBACK TO sp");
+    assert_eq!(run(&mut session, "COMMIT"), SessionOutput::Committed);
+    assert!(ids(&mut session).is_empty());
+}
+
+#[test]
+fn set_transaction_after_a_failed_statement_is_refused() {
+    let (_vfs, mut session) = fresh();
+    run(&mut session, "BEGIN");
+    assert!(try_run(&mut session, "SELECT id FROM missing").is_err());
+    assert!(matches!(
+        try_run(&mut session, "SET TRANSACTION ISOLATION LEVEL SNAPSHOT"),
+        Err(SessionError::SetTransactionTooLate)
+    ));
+    run(&mut session, "ROLLBACK");
+}
+
+#[test]
+fn set_transaction_is_allowed_again_in_the_next_transaction() {
+    let (_vfs, mut session) = fresh();
+    run(&mut session, "BEGIN");
+    run(&mut session, "SELECT id FROM t");
+    run(&mut session, "COMMIT");
+    run(&mut session, "BEGIN");
+    assert_eq!(
+        run(&mut session, "SET TRANSACTION ISOLATION LEVEL SNAPSHOT"),
+        SessionOutput::TransactionSet
+    );
     run(&mut session, "ROLLBACK");
 }
 
