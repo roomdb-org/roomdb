@@ -2,7 +2,7 @@
 
 v1 supports a pragmatic SQL subset, executed by a Volcano-style iterator pipeline. Vectorized execution can come later without changing the planner interface. As built, the executor is not a pipeline: each statement reads its rows into memory, then filters, groups, sorts and projects them in turn.
 
-The M4 status in milestones.md lists what is built. Parts of the subset below are not built yet: joins, the SET DEFAULT foreign key action, and the planner.
+The M4 status in milestones.md lists what is built. Parts of the subset below are not built yet: the SET DEFAULT foreign key action, and the planner.
 
 **SQL subset (v1)**
 
@@ -38,5 +38,14 @@ Known limits: `Output`, `ResultSet`, `Value` and `DataType` are re-exported from
 2. Bind: resolve names and types against the catalog. Built.
 3. Plan: logical plan, rule-based rewrites (predicate pushdown, constant folding), then index selection. Not built: every read scans the whole table in primary key order, then filters.
 4. Execute: physical operators (SeqScan, IndexScan, Filter, Project, NestedLoopJoin, HashJoin, Sort, HashAggregate, Insert/Update/Delete) pulled via `next()`.
+
+**Joins** (M4 slice 25). INNER and LEFT [OUTER] joins with ON run as a nested-loop join, and any number can appear in one query.
+
+- **Order of evaluation:** joins apply left to right. Each ON sees the tables before it and the joined table.
+- **Row shape:** a joined row is the base table's columns followed by each joined table's, in FROM order. LEFT pads an unmatched row with NULL. WHERE, grouping, aggregates, DISTINCT, ORDER BY, OFFSET and LIMIT then run on the joined rows.
+- **Reads:** every table in FROM is scanned once through the transaction before any row is joined, even when no row reaches it. So a serializable transaction records a read of each.
+- **Row order:** without ORDER BY, rows come in the base table's primary key order, then each joined table's.
+- **Not supported:** RIGHT, FULL, CROSS, NATURAL and USING are refused by name, and UPDATE and DELETE take one table.
+- **No HashJoin:** equality of key encodings is not SQL `=`. INTEGER 1 and REAL 1.0 can encode differently, and NULL never matches, so a hash join needs its own equality rule.
 
 **Catalog**: system tables (`rdb_tables`, `rdb_columns`, `rdb_indexes`) stored as ordinary B+trees, so DDL is transactional too. As built, there are no separate system trees. Catalog rows live in the data tree under keys that start with the reserved byte `0xff`, with a tag byte for tables and indexes (`catalog_key.rs`). They are read and written through the transaction like any other key, so DDL is transactional, and a snapshot sees the catalog as it was when it began. Table rows and index entries are key ranges in the same tree, each under a 4-byte id prefix.

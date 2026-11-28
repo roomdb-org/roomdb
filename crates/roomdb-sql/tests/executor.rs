@@ -187,11 +187,6 @@ fn cases() -> Vec<(&'static str, String, Vec<Want>)> {
             vec![Want::Ddl, Want::Error("CHECK constraint"), Want::Rows(&["k"], vec![])],
         ),
         (
-            "join_is_refused",
-            "CREATE TABLE a (id INTEGER PRIMARY KEY); CREATE TABLE b (id INTEGER PRIMARY KEY); SELECT a.id FROM a JOIN b ON a.id = b.id".to_owned(),
-            vec![Want::Ddl, Want::Ddl, Want::Error("JOIN")],
-        ),
-        (
             "transaction_control_is_refused",
             "BEGIN".to_owned(),
             vec![Want::Error("transaction control")],

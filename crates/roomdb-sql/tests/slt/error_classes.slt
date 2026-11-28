@@ -18,7 +18,7 @@ query error (42601)
 SELEC id FROM things
 
 query error (0A000)
-SELECT things.id FROM things JOIN things AS other ON things.id = other.id
+SELECT things.id FROM things RIGHT JOIN things AS other ON things.id = other.id
 
 query error (0A000)
 SELECT label FROM things WHERE label LIKE 'o%'

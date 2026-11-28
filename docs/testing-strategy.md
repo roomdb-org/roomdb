@@ -9,7 +9,7 @@ ACID claims are only as good as the crash and concurrency tests behind them, so 
 | Concurrency | `loom` on latches and the lock manager (not built: the tree has no latch code yet) | No data races or lost wakeups |
 | Crash | Deterministic simulator (below): drops unsynced writes, tears pages, injects I/O errors, replays from a seed | Atomicity and durability after crash + recovery |
 | Isolation | Elle-style history checker over randomized concurrent workloads (built as a test-only checker for the M3 gate, over histories in one process; histories that span processes are not checked) | Claimed isolation level holds; no write skew under serializable |
-| SQL correctness | `sqllogictest` suites in `crates/roomdb-sql/tests/slt`: nine suites for single-table SQL, plus three negative suites that check the runner fails on a wrong result. No join suites, since joins are not built | Query results match expectations |
+| SQL correctness | `sqllogictest` suites in `crates/roomdb-sql/tests/slt`: thirteen suites, including joins, plus three negative suites that check the runner fails on a wrong result | Query results match expectations |
 | Fuzzing | `cargo-fuzz` on the parser, page decoder and WAL reader (not built yet) | No panics on corrupt or hostile input |
 
 CI (.github/workflows/ci.yml) has never run. Once verified, it will run unit, property and `sqllogictest` on every push; crash and isolation suites run nightly with fixed seeds logged for replay.

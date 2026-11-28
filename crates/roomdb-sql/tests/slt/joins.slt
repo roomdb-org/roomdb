@@ -1,0 +1,200 @@
+# INNER and LEFT joins: ON predicates, NULL keys, NULL padding, several joins, self-joins with
+# aliases, and joins under WHERE, GROUP BY, HAVING, aggregates, DISTINCT, ORDER BY, OFFSET and
+# LIMIT. Joins other than INNER and LEFT are refused by name, and UPDATE and DELETE take one table.
+
+statement ok
+CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL, country TEXT)
+
+statement ok
+CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER, title TEXT NOT NULL, pages INTEGER)
+
+statement ok
+CREATE TABLE reviews (id INTEGER PRIMARY KEY, book_id INTEGER, stars INTEGER)
+
+statement count 4
+INSERT INTO authors VALUES (1, 'ada', 'uk'), (2, 'bo', 'se'), (3, 'cy', NULL), (4, 'di', 'uk')
+
+statement count 5
+INSERT INTO books VALUES (10, 1, 'engines', 300), (11, 1, 'notes', 120), (12, 2, 'ships', 200), (13, NULL, 'anon', 50), (14, 9, 'orphan', 80)
+
+statement count 4
+INSERT INTO reviews VALUES (100, 10, 5), (101, 10, 3), (102, 12, 4), (103, 99, 1)
+
+# Inner join, in the order of the base table, then of the joined table.
+query TT
+SELECT a.name, b.title FROM authors a JOIN books b ON b.author_id = a.id
+----
+ada engines
+ada notes
+bo ships
+
+query TT
+SELECT a.name, b.title FROM authors a INNER JOIN books b ON b.author_id = a.id ORDER BY b.title
+----
+ada engines
+ada notes
+bo ships
+
+# Left join pads an author with no book.
+query TT
+SELECT a.name, b.title FROM authors a LEFT JOIN books b ON b.author_id = a.id
+----
+ada engines
+ada notes
+bo ships
+cy NULL
+di NULL
+
+query TT
+SELECT a.name, b.title FROM authors a LEFT OUTER JOIN books b ON b.author_id = a.id ORDER BY a.name DESC, b.title
+----
+di NULL
+cy NULL
+bo ships
+ada engines
+ada notes
+
+# A NULL key matches nothing, so book 13 joins no author.
+query T
+SELECT b.title FROM books b LEFT JOIN authors a ON a.id = b.author_id WHERE a.id IS NULL
+----
+anon
+orphan
+
+# A condition in ON limits the matches but keeps the left row. In WHERE it drops the row.
+query TT
+SELECT a.name, b.title FROM authors a LEFT JOIN books b ON b.author_id = a.id AND b.pages > 150
+----
+ada engines
+bo ships
+cy NULL
+di NULL
+
+query TT
+SELECT a.name, b.title FROM authors a LEFT JOIN books b ON b.author_id = a.id WHERE b.pages > 150
+----
+ada engines
+bo ships
+
+# A non-equality ON.
+query TT
+SELECT x.title, y.title FROM books x JOIN books y ON x.pages > y.pages * 3
+----
+engines anon
+engines orphan
+ships anon
+
+# Three tables.
+query TTI
+SELECT a.name, b.title, r.stars FROM authors a JOIN books b ON b.author_id = a.id JOIN reviews r ON r.book_id = b.id ORDER BY r.stars DESC
+----
+ada engines 5
+bo ships 4
+ada engines 3
+
+query TTI
+SELECT a.name, b.title, r.stars FROM authors a LEFT JOIN books b ON b.author_id = a.id LEFT JOIN reviews r ON r.book_id = b.id
+----
+ada engines 5
+ada engines 3
+ada notes NULL
+bo ships 4
+cy NULL NULL
+di NULL NULL
+
+# An inner join after a left join drops the padded rows.
+query TI
+SELECT a.name, r.stars FROM authors a LEFT JOIN books b ON b.author_id = a.id JOIN reviews r ON r.book_id = b.id
+----
+ada 5
+ada 3
+bo 4
+
+# A self-join needs aliases.
+query TT
+SELECT x.name, y.name FROM authors x JOIN authors y ON x.country = y.country AND x.id < y.id
+----
+ada di
+
+statement error (42712)
+SELECT 1 FROM authors JOIN authors ON TRUE
+
+# An unqualified name must be in one relation only.
+query TI
+SELECT name, pages FROM authors JOIN books ON author_id = authors.id WHERE pages < 200
+----
+ada 120
+
+statement error (42702)
+SELECT id FROM authors JOIN books ON author_id = authors.id
+
+# The star expands every relation, in FROM order.
+query ITTITTI
+SELECT * FROM authors a JOIN books b ON b.author_id = a.id WHERE b.id = 12
+----
+2 bo se 12 2 ships 200
+
+query IT
+SELECT b.*, a.name FROM authors a JOIN books b ON b.author_id = a.id WHERE b.id = 11
+----
+11 1 notes 120 ada
+
+# Grouping and aggregates over a join.
+query TII
+SELECT a.name, COUNT(b.id), SUM(b.pages) FROM authors a LEFT JOIN books b ON b.author_id = a.id GROUP BY a.name
+----
+ada 2 420
+bo 1 200
+cy 0 NULL
+di 0 NULL
+
+query TI
+SELECT a.country, COUNT(*) FROM authors a JOIN books b ON b.author_id = a.id GROUP BY a.country HAVING COUNT(*) > 1
+----
+uk 2
+
+query IR
+SELECT COUNT(r.id), AVG(r.stars) FROM books b JOIN reviews r ON r.book_id = b.id
+----
+3 4.000
+
+query T
+SELECT DISTINCT a.name FROM authors a JOIN books b ON b.author_id = a.id ORDER BY a.name
+----
+ada
+bo
+
+query TT
+SELECT a.name, b.title FROM authors a LEFT JOIN books b ON b.author_id = a.id ORDER BY a.id DESC, b.id LIMIT 2 OFFSET 2
+----
+bo ships
+ada engines
+
+# Rows written earlier in the transaction are joined.
+statement count 1
+INSERT INTO books VALUES (15, 3, 'poems', 40)
+
+query TT
+SELECT a.name, b.title FROM authors a JOIN books b ON b.author_id = a.id WHERE a.id = 3
+----
+cy poems
+
+# Joins other than INNER and LEFT are refused.
+statement error (0A000)
+SELECT 1 FROM authors a RIGHT JOIN books b ON b.author_id = a.id
+
+statement error (0A000)
+SELECT 1 FROM authors a FULL JOIN books b ON b.author_id = a.id
+
+statement error (0A000)
+SELECT 1 FROM authors a CROSS JOIN books b
+
+statement error (0A000)
+SELECT 1 FROM authors NATURAL JOIN books
+
+statement error (0A000)
+SELECT 1 FROM authors a JOIN books b USING (id)
+
+# UPDATE and DELETE take one table.
+statement error (0A000)
+DELETE FROM authors a JOIN books b ON b.author_id = a.id

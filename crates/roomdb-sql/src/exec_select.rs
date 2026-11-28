@@ -1,5 +1,5 @@
 //! SELECT: the scan, WHERE, grouping, HAVING, ORDER BY, DISTINCT, OFFSET, LIMIT and the select list,
-//! over one table or over no table.
+//! over one table, over joined tables (see `exec_join.rs`), or over no table.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -10,10 +10,10 @@ use roomdb_storage::{BTree, TxnId};
 use crate::bound_expr::BoundExpr;
 use crate::bound_order_by_item::BoundOrderByItem;
 use crate::bound_select::BoundSelect;
-use crate::error::Error;
 use crate::eval::{eval, is_true};
 use crate::exec_error::ExecResult;
 use crate::exec_group::group_rows;
+use crate::exec_join::{flatten_select, join_rows, offsets};
 use crate::key_codec::encode_key_values;
 use crate::result_set::ResultSet;
 use crate::row_ops::scan_table;
@@ -21,31 +21,31 @@ use crate::value::Value;
 
 /// Runs a SELECT inside `txn`.
 ///
-/// The steps are: scan the base table in primary key order, or use one empty row when there is no
-/// FROM. Keep the rows whose WHERE is TRUE. A grouped query then groups them, and each group is one
-/// row of keys and aggregates. For each row, keep it if HAVING is TRUE, then evaluate the ORDER BY
+/// The steps are: scan the base table in primary key order and join each joined table to it (see
+/// `exec_join.rs`), or use one empty row when there is no FROM. Keep the rows whose WHERE is TRUE.
+/// A grouped query then groups them, and each group is one row of keys and aggregates. For each row, keep it if HAVING is TRUE, then evaluate the ORDER BY
 /// keys and the select list. Sort the rows with a stable sort on the keys. DISTINCT drops a row
 /// whose select list equals an earlier row's, so it keeps the first occurrence. Then OFFSET skips
 /// rows, and LIMIT keeps the next ones.
 ///
 /// ORDER BY sorts NULL first in ascending order, and a descending item reverses its whole order,
 /// so NULL comes last. Rows that tie on every key keep their order before the sort. Without ORDER BY
-/// that order is the primary key order, or the group order for a grouped query.
+/// that order is the primary key order (of the base table, then of each joined table), or the group
+/// order for a grouped query.
 pub(crate) fn select<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,
     select: &BoundSelect,
 ) -> ExecResult<ResultSet> {
-    let input = match &select.from {
-        None => vec![Vec::new()],
+    let flattened;
+    let (select, input) = match &select.from {
+        None => (select, vec![Vec::new()]),
+        Some(from) if from.joins.is_empty() => {
+            (select, scan_table(tree, txn, &from.base.table.name)?)
+        }
         Some(from) => {
-            if !from.joins.is_empty() {
-                return Err(Error::Unsupported {
-                    construct: "JOIN".to_owned(),
-                }
-                .into());
-            }
-            scan_table(tree, txn, &from.base.table.name)?
+            flattened = flatten_select(select, &offsets(from));
+            (&flattened, join_rows(tree, txn, from)?)
         }
     };
     let filtered = filter_rows(input, select.filter.as_ref())?;

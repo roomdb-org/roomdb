@@ -119,16 +119,15 @@ Tested: the power-loss harness writes overflow-sized values, about 60 per crash 
 
 **M4 status (2026-11-28, after slice 21).** Phase 1, the parser in roomdb-sql, is built. Phase 2 is built: the binder, a transactional catalog stored in the data tree, and range iteration over the storage B+tree with serializable range reads and phantom tracking in the SSI tracker. Phase 3 is partly built:
 
-- A single-table executor for SELECT, INSERT, UPDATE, DELETE, CREATE and DROP. Each statement is atomic and is rolled back to a mark when it fails.
+- An executor for SELECT (one table, or INNER and LEFT joins as a nested-loop join), INSERT, UPDATE, DELETE, CREATE and DROP. Each statement is atomic and is rolled back to a mark when it fails.
 - Row storage and secondary indexes. Unique index keys enforce uniqueness at every isolation level.
 - Constraints checked at statement end: primary key, UNIQUE, NOT NULL, CHECK and foreign keys, with NO ACTION, RESTRICT, CASCADE and SET NULL.
 - SELECT with WHERE, IN, BETWEEN, CASE, CAST, aggregates, GROUP BY, HAVING, DISTINCT, ORDER BY, OFFSET and LIMIT.
 - A Session type with BEGIN (naming the isolation level), COMMIT, ROLLBACK and savepoints.
-- A sqllogictest gate for single-table SQL: nine suites, plus three negative suites that check the runner fails on a wrong result.
+- A sqllogictest gate: thirteen suites, including joins, timestamp, modulo and BLOB casts, plus three negative suites that check the runner fails on a wrong result.
 
 Not built in M4. Each item has a git-bug ticket, labelled m4:
 
-- Joins. The binder accepts them and the executor refuses them (80de53b).
 - A planner. Every read scans the whole table in primary key order and then filters, and no read uses an index (0a0740f). Predicate pushdown and constant folding are also not built (3743134).
 - A Connection type, for BEGIN, COMMIT and savepoints in SQL text through the facade. Session owns a BTree by value, and the facade shares one behind a mutex. No ticket yet.
 - Refusing key-value writes into the SQL keyspace, and opaque facade result types. No ticket yet.
@@ -142,3 +141,4 @@ Built after slice 24, one git-bug ticket each:
 - SQL through the roomdb facade (06e04dc, slice 26). Database, Transaction, Snapshot and ReadOnly each have execute and query, with SqlError. See query-layer.md, Facade.
 - The % operator (e1a5559, slice 28). It takes INTEGER operands, and its result is the truncated remainder. Modulo by zero is a division-by-zero error. See query-layer.md.
 - The TIMESTAMP type (cc95fc0, slice 27). It stores microseconds since the Unix epoch in UTC, for years 0001 to 9999, and casts to and from TEXT. It works in keys, indexes, comparison and literals. See query-layer.md.
+- INNER and LEFT joins (80de53b, slice 25), as a nested-loop join. See query-layer.md, Joins.
