@@ -30,7 +30,7 @@ The M4 status in milestones.md lists what is built.
 - Transaction control in SQL text (BEGIN, COMMIT, ROLLBACK, SAVEPOINT, SET TRANSACTION) is refused with `SqlErrorKind::TransactionControl`. Use `begin_with`, `commit` and `rollback`. There is no `Connection` type yet, so SQL savepoints are not reachable through the facade.
 - `SqlError::is_conflict` marks retryable conflicts. `statement_index` names the failed statement.
 
-Known limits: `Output`, `ResultSet`, `Value` and `DataType` are re-exported from roomdb-sql as plain enums and a struct with public fields, not opaque handles, so a new variant breaks an exhaustive match in user code. Key-value `put` and `delete` share one keyspace with SQL. SQL uses keys that start with `0xff` for the catalog, and 4-byte id prefixes for tables and indexes. A key-value write to those keys can corrupt SQL data, and nothing refuses it yet.
+Known limits: `Output`, `ResultSet`, `Value` and `DataType` are re-exported from roomdb-sql as plain enums and a struct with public fields, not opaque handles, so a new variant breaks an exhaustive match in user code. Key-value `put` and `delete` share one keyspace with SQL. A key that starts with `0xff` is refused with `Error::ReservedKey`, so key-value writes cannot reach the catalog. Table and index rows sit under 4-byte id prefixes that ordinary keys can also produce, so a key-value write can still reach a table's rows. That is not refused yet (see the open ticket on id-prefix collisions).
 
 **Column DEFAULT and SET DEFAULT** (M4 slice 31).
 

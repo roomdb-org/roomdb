@@ -65,3 +65,18 @@ proptest! {
         prop_assert!(check_user_key(&key).is_ok());
     }
 }
+
+proptest! {
+    /// The rule is the first byte alone: `check_user_key` refuses exactly the keys that start with
+    /// the reserved byte, whatever the rest of the key holds.
+    #[test]
+    fn check_user_key_refuses_exactly_the_keys_that_start_with_the_reserved_byte(
+        key in proptest::collection::vec(any::<u8>(), 0..32),
+    ) {
+        let reserved = key.first() == Some(&CATALOG_PREFIX);
+        prop_assert_eq!(check_user_key(&key).is_err(), reserved);
+        if reserved {
+            prop_assert!(matches!(check_user_key(&key), Err(CatalogError::ReservedKey)));
+        }
+    }
+}

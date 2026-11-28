@@ -1,11 +1,19 @@
 use crate::lock;
 use crate::sql_error::SqlError;
 use crate::sql_script;
-use roomdb_common::{Result, Vfs};
+use roomdb_common::{Error, Result, Vfs};
 use roomdb_sql::{Output, ResultSet};
 use roomdb_storage::BTree;
 use roomdb_storage::TxnId;
 use std::sync::{Arc, Mutex};
+
+/// Refuses a key in the SQL keyspace. The rule is [`roomdb_sql::check_user_key`], so the key-value
+/// writes and the SQL layer share one definition. `Database::put` and `Database::delete` run
+/// through the transaction methods, so they are guarded too.
+fn refuse_reserved(key: &[u8]) -> Result<()> {
+    // check_user_key fails only with CatalogError::ReservedKey, so nothing more is lost here.
+    roomdb_sql::check_user_key(key).map_err(|_| Error::ReservedKey)
+}
 
 /// An open read-write transaction. Commit it to make its changes durable;
 /// otherwise it is rolled back when dropped.
@@ -40,13 +48,17 @@ impl<V: Vfs> Transaction<V> {
         lock(&self.tree).get_chunks(self.id, key, visit)
     }
 
-    /// Inserts or replaces `key`. Locks the key until the transaction ends.
+    /// Inserts or replaces `key`. Locks the key until the transaction ends. A key that starts with
+    /// `0xff` is in the SQL keyspace and is refused with [`Error::ReservedKey`], with no change made.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        refuse_reserved(key)?;
         lock(&self.tree).put(self.id, key, value)
     }
 
-    /// Removes `key`. Returns whether it was present. Locks the key until the transaction ends.
+    /// Removes `key`. Returns whether it was present. Locks the key until the transaction ends. A
+    /// key that starts with `0xff` is refused with [`Error::ReservedKey`], as for [`Transaction::put`].
     pub fn delete(&self, key: &[u8]) -> Result<bool> {
+        refuse_reserved(key)?;
         lock(&self.tree).delete(self.id, key)
     }
 

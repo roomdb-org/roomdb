@@ -76,6 +76,11 @@ pub enum Error {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// A key-value write used a key in the SQL keyspace. A key that starts with `0xff` belongs to
+    /// the SQL catalog, and a key-value write to it would corrupt SQL data, so it is refused.
+    #[error("key starts with byte 0xff, which is reserved for the SQL catalog")]
+    ReservedKey,
+
     /// The operation is not implemented yet for this backend.
     #[error("not supported yet: {0}")]
     Unsupported(&'static str),
