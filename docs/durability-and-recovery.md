@@ -16,4 +16,4 @@ A write-ahead log (WAL) with ARIES-style recovery makes commits durable and cras
 2. Redo: replay every record whose LSN is newer than the page LSN, restoring the state at crash time.
 3. Undo: roll back losers in reverse LSN order, writing CLRs so a crash during recovery is safe.
 
-**Reading a frame.** Every frame read checks the length field against the bytes left in the log after the eight-byte frame header, before the payload is allocated. A length that does not fit is reported as corruption, as a bad checksum is. The format sets no record size limit beyond the file size. Known gap: `Wal::read_range` reads without a file-size check; its allocation is bounded by the durable span, not by the file.
+**Reading a frame.** Every frame read, including `Wal::read_range`, checks the length field against the bytes left in the log after the eight-byte frame header, before the payload is allocated. A length that does not fit is reported as corruption, as a bad checksum is. The format sets no record size limit beyond the file size.
