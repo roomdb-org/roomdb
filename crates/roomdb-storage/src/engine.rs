@@ -56,6 +56,14 @@ thread_local! {
     static FAIL_AFTER_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AFTER_LOG_REFRESH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static LOG_READ_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of attempts at reading the log for a snapshot start on this thread, so far. Tests
+/// take the difference across one start.
+#[cfg(test)]
+pub(crate) fn log_read_attempts() -> usize {
+    LOG_READ_ATTEMPTS.with(|n| n.get())
 }
 
 /// Tests make the next snapshot run `hook` once: after the snapshot has refreshed its view of
@@ -302,6 +310,8 @@ impl<F: VfsFile> Engine<F> {
     /// rewritten under the read, so the error is real.
     fn read_log_records(&mut self, at: Lsn) -> Result<Vec<(Lsn, Record)>> {
         for _ in 0..SNAPSHOT_ATTEMPTS {
+            #[cfg(test)]
+            LOG_READ_ATTEMPTS.with(|n| n.set(n.get() + 1));
             let before = self.ctl.current()?;
             let read = self.refresh_and_read(at);
             if self.ctl.current()? == before {

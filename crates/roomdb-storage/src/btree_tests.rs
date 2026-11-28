@@ -2042,6 +2042,80 @@ mod read_expiry {
         r.rollback(s).unwrap();
     }
 
+    /// The snapshot start retries when the log moves under it. Inside the start, the hook expires
+    /// the reader's pin and checkpoints twice, so the second copy overwrites the file the start was
+    /// reading. The start must retry, and a snapshot taken afterwards must show every commit, so
+    /// the state the retry built is whole.
+    #[test]
+    fn a_snapshot_start_retries_when_a_copy_overwrites_the_file_it_reads() {
+        let (vfs, w, mut r, limit) = setup();
+        let writer = Rc::new(RefCell::new(w));
+        {
+            let mut w = writer.borrow_mut();
+            let t = w.begin().unwrap();
+            w.put(t, b"j", b"fresh").unwrap();
+            w.commit(t).unwrap();
+        }
+
+        let ran = Rc::new(Cell::new(false));
+        {
+            let writer = Rc::clone(&writer);
+            let ran = Rc::clone(&ran);
+            let vfs = vfs.clone();
+            crate::engine::after_next_log_refresh(Box::new(move || {
+                let mut w = writer.borrow_mut();
+                vfs.advance_clock(2 * limit);
+                for round in 0..2u8 {
+                    let t = w.begin().unwrap();
+                    w.put(t, format!("f{round}").as_bytes(), b"fresh").unwrap();
+                    w.commit(t).unwrap();
+                    w.checkpoint().unwrap();
+                }
+                ran.set(true);
+            }));
+        }
+
+        let before = crate::engine::log_read_attempts();
+        let s = r.begin_snapshot().unwrap();
+        assert!(
+            ran.get(),
+            "the hook did not run inside the snapshot's start"
+        );
+        let attempts = crate::engine::log_read_attempts() - before;
+        assert!(
+            attempts >= 2,
+            "the start read the log {attempts} time(s); the retry did not run"
+        );
+        r.rollback(s).unwrap();
+
+        let s2 = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s2, b"k").unwrap(), Some(b"old".to_vec()));
+        assert_eq!(r.get(s2, b"j").unwrap(), Some(b"fresh".to_vec()));
+        assert_eq!(r.get(s2, b"f0").unwrap(), Some(b"fresh".to_vec()));
+        assert_eq!(r.get(s2, b"f1").unwrap(), Some(b"fresh".to_vec()));
+        r.commit(s2).unwrap();
+    }
+
+    /// A reader holds a snapshot, and the writer expires its pin and checkpoints. A new snapshot on
+    /// the same handle must take a fresh pin. It must not reuse the expired one, which the writer
+    /// no longer honours.
+    #[test]
+    fn a_new_snapshot_does_not_reuse_an_expired_pin() {
+        let (vfs, mut w, mut r, limit) = setup();
+        let old = r.begin_snapshot().unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"k", b"new").unwrap();
+        w.commit(t).unwrap();
+        vfs.advance_clock(2 * limit);
+        w.checkpoint().unwrap();
+
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s, b"k").unwrap(), Some(b"new".to_vec()));
+        r.commit(s).unwrap();
+        assert!(matches!(r.get(old, b"k"), Err(Error::SnapshotTooOld)));
+        r.rollback(old).unwrap();
+    }
+
     /// The writer expires the snapshot after the pre-check, before the read.
     #[test]
     fn expiry_between_the_pre_check_and_the_read_is_snapshot_too_old() {
@@ -7064,5 +7138,44 @@ proptest! {
                 }
             }
         }
+    }
+}
+
+/// Creating a database over a coordination file that an old database left behind. The old
+/// data-written word is high, and the new database's safe LSN is low.
+mod create_reset {
+    use super::*;
+
+    #[test]
+    fn create_zeroes_a_data_written_word_an_old_database_left_behind() {
+        let vfs = SimVfs::new();
+        let mut old = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t = old.begin().unwrap();
+        for i in 0..200u32 {
+            old.put(t, &i.to_be_bytes(), &[b'x'; 64]).unwrap();
+        }
+        old.commit(t).unwrap();
+        // Flushes pages up to the log end, so the data-written word is set high.
+        old.checkpoint().unwrap();
+        drop(old);
+
+        // Every file goes except the coordination file, which the new database attaches to.
+        for name in [
+            PATH.to_owned(),
+            format!("{PATH}-wal"),
+            format!("{PATH}-wal-b"),
+            format!("{PATH}-ctl"),
+            format!("{PATH}-lock"),
+        ] {
+            vfs.remove(&name).unwrap();
+        }
+        vfs.sync_dir(".").unwrap();
+
+        let _fresh = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let mut r = BTree::open_read_only(&vfs, PATH, 8).unwrap();
+        let s = r
+            .begin_snapshot()
+            .expect("a stale data-written word refused the first pin of a new database");
+        r.commit(s).unwrap();
     }
 }
