@@ -68,6 +68,14 @@ pub(crate) fn require_numeric(expr: &BoundExpr, context: &str) -> Result<()> {
     }
 }
 
+/// Requires INTEGER or NULL. `%` takes these only.
+pub(crate) fn require_integer(expr: &BoundExpr, context: &str) -> Result<()> {
+    match expr.data_type {
+        DataType::Integer | DataType::Null => Ok(()),
+        found => Err(mismatch(context, DataType::Integer, found)),
+    }
+}
+
 /// The type of arithmetic on two operands that have passed [`require_numeric`]. NULL on both
 /// sides gives NULL, REAL when either side is REAL, and INTEGER otherwise.
 pub(crate) fn arithmetic_type(left: DataType, right: DataType) -> DataType {

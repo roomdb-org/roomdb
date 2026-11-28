@@ -1,0 +1,94 @@
+# The % operator: INTEGER operands only, a truncated remainder whose sign follows the dividend,
+# modulo by zero as division by zero, NULL before the zero test, and the precedence of * and /.
+
+statement ok
+CREATE TABLE pairs (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, r REAL)
+
+statement count 7
+INSERT INTO pairs VALUES (1, 7, 3, 1.5), (2, 7, -3, 1.5), (3, -7, 3, 1.5), (4, -7, -3, 1.5), (5, 6, 3, 1.5), (6, NULL, 0, NULL), (7, 0, NULL, NULL)
+
+query II
+SELECT id, a % b FROM pairs ORDER BY id
+----
+1 1
+2 1
+3 -1
+4 -1
+5 0
+6 NULL
+7 NULL
+
+query I
+SELECT id FROM pairs WHERE a % 2 = 1 ORDER BY id
+----
+1
+2
+
+query I
+SELECT 2 + 7 % 3 * 2
+----
+4
+
+query I
+SELECT 7 * 5 % 3
+----
+2
+
+query I
+SELECT 7 % 5 / 2
+----
+1
+
+query I
+SELECT -7 % 3
+----
+-1
+
+query I
+SELECT NULL % 0
+----
+NULL
+
+query error (22012)
+SELECT a % 0 FROM pairs WHERE id = 1
+
+query error (22012)
+SELECT 0 % 0
+
+query error (42804)
+SELECT a % r FROM pairs WHERE id = 1
+
+query error (42804)
+SELECT 7 % 2.0
+
+query error (42804)
+SELECT 7.5 % 2
+
+statement ok
+CREATE TABLE extremes (id INTEGER PRIMARY KEY, i INTEGER)
+
+statement count 2
+INSERT INTO extremes VALUES (1, -9223372036854775807 - 1), (2, 9223372036854775807)
+
+query II
+SELECT id, i % -1 FROM extremes ORDER BY id
+----
+1 0
+2 0
+
+query II
+SELECT id, i % 10 FROM extremes ORDER BY id
+----
+1 -8
+2 7
+
+query error (22003)
+SELECT i / -1 FROM extremes WHERE id = 1
+
+statement count 1
+UPDATE pairs SET a = a % 4 WHERE id = 1
+
+query II
+SELECT id, a FROM pairs WHERE id = 1
+----
+1 3

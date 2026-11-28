@@ -10,7 +10,8 @@ pub enum EvalError {
         /// The operator as written in SQL: `+`, `-`, `*` or `/`, and `-` for negation.
         operator: &'static str,
     },
-    /// The right operand of `/` is zero. This applies to INTEGER and REAL operands alike.
+    /// The right operand of `/` or `%` is zero. For `/` this applies to INTEGER and REAL operands
+    /// alike.
     #[error("division by zero")]
     DivisionByZero,
     /// A REAL result of an operator is infinite or NaN.

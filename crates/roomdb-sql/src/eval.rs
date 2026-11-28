@@ -150,10 +150,9 @@ fn binary(op: BinaryOp, left: &Value, right: &Value) -> Result<Value, EvalError>
         BinaryOp::LtEq => comparison(left, right, Ordering::is_le),
         BinaryOp::Gt => comparison(left, right, Ordering::is_gt),
         BinaryOp::GtEq => comparison(left, right, Ordering::is_ge),
-        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
             arithmetic(op, left, right)
         }
-        BinaryOp::Mod => Err(EvalError::Unsupported { operator: "%" }),
     }
 }
 
@@ -247,6 +246,14 @@ fn integer(op: BinaryOp, a: i64, b: i64) -> Result<i64, EvalError> {
             // Rust's integer division truncates toward zero. MIN / -1 has no result in i64.
             a.checked_div(b)
         }
+        BinaryOp::Mod => {
+            if b == 0 {
+                return Err(EvalError::DivisionByZero);
+            }
+            // Rust's `%` truncates, so the sign follows the dividend. MIN % -1 is 0, which
+            // wrapping_rem gives where checked_rem would report overflow.
+            Some(a.wrapping_rem(b))
+        }
         _ => return Err(EvalError::Unsupported { operator }),
     };
     result.ok_or(EvalError::IntegerOverflow { operator })
@@ -264,6 +271,8 @@ fn real(op: BinaryOp, a: f64, b: f64) -> Result<Value, EvalError> {
             }
             a / b
         }
+        // `%` takes INTEGER operands only, and the binder refuses a REAL one.
+        BinaryOp::Mod => return Err(EvalError::TypeMismatch { operator }),
         _ => return Err(EvalError::Unsupported { operator }),
     };
     if !result.is_finite() {

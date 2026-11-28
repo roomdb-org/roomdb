@@ -494,9 +494,97 @@ fn unary_minus_and_plus() {
 }
 
 #[test]
-fn modulo_is_unsupported() {
-    let err = value(&bin(BinaryOp::Mod, int(5), int(2))).unwrap_err();
-    assert_eq!(err, EvalError::Unsupported { operator: "%" });
+fn modulo_sign_follows_the_dividend() {
+    let rem = |a, b| ok(&bin(BinaryOp::Mod, int(a), int(b)));
+    assert_eq!(rem(7, 3), Value::Integer(1));
+    assert_eq!(rem(7, -3), Value::Integer(1));
+    assert_eq!(rem(-7, 3), Value::Integer(-1));
+    assert_eq!(rem(-7, -3), Value::Integer(-1));
+    assert_eq!(rem(6, 3), Value::Integer(0));
+    assert_eq!(rem(-6, 3), Value::Integer(0));
+    assert_eq!(rem(2, 5), Value::Integer(2));
+    assert_eq!(rem(0, -5), Value::Integer(0));
+}
+
+#[test]
+fn modulo_at_the_integer_limits() {
+    let rem = |a, b| ok(&bin(BinaryOp::Mod, int(a), int(b)));
+    // MIN / -1 overflows, but MIN % -1 has the result 0.
+    assert_eq!(rem(i64::MIN, -1), Value::Integer(0));
+    assert_eq!(rem(i64::MIN, 1), Value::Integer(0));
+    assert_eq!(rem(i64::MIN, i64::MAX), Value::Integer(-1));
+    assert_eq!(rem(i64::MAX, i64::MIN), Value::Integer(i64::MAX));
+    assert_eq!(rem(i64::MIN, i64::MIN), Value::Integer(0));
+    assert_eq!(rem(i64::MIN, 10), Value::Integer(-8));
+}
+
+#[test]
+fn modulo_by_zero_is_division_by_zero() {
+    for dividend in [0, 1, -1, i64::MIN, i64::MAX] {
+        assert_eq!(
+            value(&bin(BinaryOp::Mod, int(dividend), int(0))).unwrap_err(),
+            EvalError::DivisionByZero,
+            "{dividend} % 0"
+        );
+    }
+}
+
+#[test]
+fn modulo_with_null_is_null_before_the_zero_test() {
+    let rem = |a, b| ok(&bin(BinaryOp::Mod, a, b));
+    assert_eq!(rem(null(), int(0)), Value::Null);
+    assert_eq!(rem(null(), int(3)), Value::Null);
+    assert_eq!(rem(int(3), null()), Value::Null);
+    assert_eq!(rem(int(0), null()), Value::Null);
+    assert_eq!(rem(null(), null()), Value::Null);
+}
+
+#[test]
+fn modulo_refuses_a_real_operand() {
+    // The binder refuses these. Evaluated unbound, they are a type mismatch, never a REAL result.
+    for (left, right) in [
+        (real(7.0), int(2)),
+        (int(7), real(2.0)),
+        (real(7.0), real(2.0)),
+        (int(7), real(0.0)),
+    ] {
+        assert_eq!(
+            value(&bin(BinaryOp::Mod, left, right)).unwrap_err(),
+            EvalError::TypeMismatch { operator: "%" }
+        );
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn modulo_matches_truncated_remainder(
+        a in proptest::prelude::any::<i64>(),
+        b in proptest::prelude::any::<i64>(),
+    ) {
+        let got = value(&bin(BinaryOp::Mod, int(a), int(b)));
+        if b == 0 {
+            proptest::prop_assert_eq!(got, Err(EvalError::DivisionByZero));
+        } else {
+            // The reference works in i128, where MIN % -1 does not overflow: a - b * trunc(a / b).
+            let (a, b) = (i128::from(a), i128::from(b));
+            let reference = a - b * (a / b);
+            proptest::prop_assert!(reference.abs() < b.abs());
+            proptest::prop_assert!(reference == 0 || (reference < 0) == (a < 0));
+            let reference = i64::try_from(reference).unwrap();
+            proptest::prop_assert_eq!(got, Ok(Value::Integer(reference)));
+        }
+    }
+
+    #[test]
+    fn modulo_matches_on_small_operands(a in -20i64..=20, b in -6i64..=6) {
+        // Small ranges hit zero divisors, exact multiples and negative signs often.
+        let got = value(&bin(BinaryOp::Mod, int(a), int(b)));
+        if b == 0 {
+            proptest::prop_assert_eq!(got, Err(EvalError::DivisionByZero));
+        } else {
+            proptest::prop_assert_eq!(got, Ok(Value::Integer(a - b * (a / b))));
+        }
+    }
 }
 
 #[test]
