@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, ubuntu-26.04, ubuntu-26.04-arm]
     steps:
       - uses: actions/checkout@v4
 
@@ -36,3 +36,23 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --no-fail-fast
+
+  # Memory-ordering mutants on the coordination region, on x86 and arm64 Linux only. The script
+  # restores coord.rs on exit and fails on any survivor that is not allow-listed with a reason.
+  memory-order:
+    name: memory-order mutants (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, ubuntu-26.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same toolchain install as the check job: the runner's rustup reads rust-toolchain.toml.
+      - name: Install the pinned toolchain
+        run: cargo --version
+
+      - name: Memory-ordering mutants on coord.rs
+        run: bash .github/scripts/memory-order-mutants.sh
