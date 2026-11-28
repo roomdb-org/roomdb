@@ -11,7 +11,8 @@
 //! - BOOLEAN is `1` for true and `0` for false. Its column type is `I`, as for an integer.
 //! - TEXT is its characters. An empty TEXT is `(empty)`, because the crate normalizes whitespace
 //!   and an empty value would otherwise vanish from its line.
-//! - BLOB is lowercase hex. No shipped script reads a BLOB.
+//! - BLOB is lowercase hex, and an empty BLOB is `(empty)`, as for TEXT. `blob_cast.slt` reads
+//!   BLOB values.
 //!
 //! A column's type letter is taken from its values: any REAL makes it `R`, any INTEGER or BOOLEAN
 //! makes it `I`, any TEXT makes it `T`, and a column with only NULL or BLOB values is `?`.
@@ -29,6 +30,7 @@ pub fn render_value(value: &Value) -> String {
         Value::Boolean(false) => "0".to_owned(),
         Value::Text(text) if text.is_empty() => "(empty)".to_owned(),
         Value::Text(text) => text.clone(),
+        Value::Blob(bytes) if bytes.is_empty() => "(empty)".to_owned(),
         Value::Blob(bytes) => bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
     }
 }

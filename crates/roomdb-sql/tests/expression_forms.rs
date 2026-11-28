@@ -4,6 +4,7 @@
 mod common;
 
 use common::run::{boolean, int, null, query, query_error, real, scalar, text};
+use proptest::prelude::*;
 use roomdb_sql::{Error, ExecError, Value};
 
 const T: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, s TEXT); \
@@ -392,13 +393,119 @@ fn text_to_boolean_accepts_true_false_and_one_zero_in_any_case() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// CAST to and from BLOB
+// ---------------------------------------------------------------------------
+
+fn blob(bytes: &[u8]) -> Value {
+    Value::Blob(bytes.to_vec())
+}
+
 #[test]
-fn cast_from_blob_is_refused_by_name() {
-    let error = query_error("SELECT CAST(X'00' AS INTEGER)");
+fn text_to_blob_gives_the_utf8_bytes() {
+    assert_eq!(scalar("CAST('ab' AS BLOB)"), blob(b"ab"));
+    assert_eq!(scalar("CAST('\u{e9}' AS BLOB)"), blob(&[0xc3, 0xa9]));
+    assert_eq!(scalar("CAST('' AS BLOB)"), blob(&[]));
+}
+
+#[test]
+fn blob_to_text_decodes_valid_utf8() {
+    assert_eq!(scalar("CAST(X'6162' AS TEXT)"), text("ab"));
+    assert_eq!(scalar("CAST(X'C3A9' AS TEXT)"), text("\u{e9}"));
+    assert_eq!(scalar("CAST(X'' AS TEXT)"), text(""));
+}
+
+#[test]
+fn blob_to_text_fails_at_run_time_on_invalid_utf8() {
+    for literal in ["X'FF'", "X'6180'", "X'E282'", "X'C0AF'"] {
+        let error = query_error(&format!("SELECT CAST({literal} AS TEXT)"));
+        assert!(
+            matches!(&error, ExecError::Eval(roomdb_sql::EvalError::InvalidCast { message })
+                if message.contains("not valid UTF-8")),
+            "{literal}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn blob_to_blob_is_the_identity_and_null_to_blob_is_null() {
+    assert_eq!(scalar("CAST(X'00FF' AS BLOB)"), blob(&[0x00, 0xff]));
+    assert_eq!(scalar("CAST(X'' AS BLOB)"), blob(&[]));
+    assert_eq!(scalar("CAST(NULL AS BLOB)"), null());
+}
+
+#[test]
+fn text_to_blob_to_text_round_trips_through_a_blob_column() {
+    let rows = query(
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, v BLOB); \
+         INSERT INTO b VALUES (1, CAST('h\u{e9}llo' AS BLOB)), (2, NULL); \
+         SELECT v, CAST(v AS TEXT) FROM b ORDER BY id",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![blob("h\u{e9}llo".as_bytes()), text("h\u{e9}llo")],
+            vec![null(), null()],
+        ]
+    );
+}
+
+#[test]
+fn blob_with_a_number_or_boolean_is_refused_by_name() {
+    let cases = [
+        ("CAST(X'00' AS INTEGER)", "CAST from BLOB to INTEGER"),
+        ("CAST(X'00' AS REAL)", "CAST from BLOB to REAL"),
+        ("CAST(X'00' AS BOOLEAN)", "CAST from BLOB to BOOLEAN"),
+        ("CAST(1 AS BLOB)", "CAST from INTEGER to BLOB"),
+        ("CAST(1.5 AS BLOB)", "CAST from REAL to BLOB"),
+        ("CAST(TRUE AS BLOB)", "CAST from BOOLEAN to BLOB"),
+    ];
+    for (expr, expected) in cases {
+        let error = query_error(&format!("SELECT {expr}"));
+        assert!(
+            matches!(&error, ExecError::Bind(Error::Unsupported { construct }) if construct == expected),
+            "{expr}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_blob_cast_of_a_column_is_refused_before_any_row() {
+    let error = query_error(&format!(
+        "{T}; SELECT CAST(CAST(s AS BLOB) AS INTEGER) FROM t"
+    ));
     assert!(
-        matches!(&error, ExecError::Bind(Error::Unsupported { construct }) if construct == "CAST from BLOB"),
+        matches!(&error, ExecError::Bind(Error::Unsupported { construct }) if construct == "CAST from BLOB to INTEGER"),
         "{error:?}"
     );
+}
+
+#[test]
+fn cast_to_null_stays_refused() {
+    let error = roomdb_sql::parse("SELECT CAST(1 AS NULL)").unwrap_err();
+    assert!(
+        matches!(&error, Error::Unsupported { construct } if construct == "CAST to NULL"),
+        "{error:?}"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Any string without NUL survives TEXT to BLOB to TEXT through SQL. A quote is doubled in the
+    /// literal.
+    #[test]
+    fn text_to_blob_to_text_round_trips_in_sql(source in "[^\u{0}]{0,12}") {
+        let literal = source.replace('\'', "''");
+        prop_assert_eq!(
+            scalar(&format!("CAST(CAST('{literal}' AS BLOB) AS TEXT)")),
+            text(&source)
+        );
+        prop_assert_eq!(
+            scalar(&format!("CAST('{literal}' AS BLOB)")),
+            blob(source.as_bytes())
+        );
+    }
 }
 
 #[test]
