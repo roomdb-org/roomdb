@@ -117,7 +117,7 @@ Tested: the power-loss harness writes overflow-sized values, about 60 per crash 
 
 **Decisions on 2026-11-27.** Keep no-wait conflicts, with no deadlock detection in v1. Keep the documented mixed-level limit. Build range reads with the SQL layer, in M4 phase 2. Remove the unused TransactionActive error. Reclaim space in the middle of the file later, with a vacuum command. Accept one page of undo overrun. Build overflow pages now and group commit later.
 
-**M4 status (2026-11-28, after slice 21).** Phase 1, the parser in roomdb-sql, is built. Phase 2 is built: the binder, a transactional catalog stored in the data tree, and range iteration over the storage B+tree with serializable range reads and phantom tracking in the SSI tracker. Phase 3 is partly built:
+**M4 status (2026-11-28, after slice 41).** Phase 1, the parser in roomdb-sql, is built. Phase 2 is built: the binder, a transactional catalog stored in the data tree, and range iteration over the storage B+tree with serializable range reads and phantom tracking in the SSI tracker. Phase 3 is partly built:
 
 - An executor for SELECT (one table, or INNER and LEFT joins as a nested-loop join), INSERT, UPDATE, DELETE, CREATE and DROP. Each statement is atomic and is rolled back to a mark when it fails.
 - Row storage and secondary indexes. Unique index keys enforce uniqueness at every isolation level.
@@ -128,9 +128,9 @@ Tested: the power-loss harness writes overflow-sized values, about 60 per crash 
 
 Not built in M4. Each item has a git-bug ticket, labelled m4:
 
-- A Connection type, for BEGIN, COMMIT and savepoints in SQL text through the facade. Session owns a BTree by value, and the facade shares one behind a mutex. No ticket yet.
-- Refusing key-value writes into the SQL keyspace, and opaque facade result types. No ticket yet.
-- A libFuzzer run of the parser fuzz targets (7db1f59). The targets and a stable proptest fuzz suite are built (slice 32), but cargo-fuzz is not installed here, so the targets have not been built or run. A debug-only stack overflow inside sqlparser on deep FROM nesting is not guarded. See testing-strategy.md.
+- A Connection type, for BEGIN, COMMIT and savepoints in SQL text through the facade (e5ccfd1). Session owns a BTree by value, and the facade shares one behind a mutex.
+- Refusing key-value writes into the SQL keyspace (44a7a29). A key-value write to the reserved SQL keys can corrupt SQL data.
+- Opaque facade result types (08b1d8f). Output, ResultSet and Value are plain public types, so a new variant breaks exhaustive matches.
 
 Built after slice 24, one git-bug ticket each:
 
@@ -143,3 +143,5 @@ Built after slice 24, one git-bug ticket each:
 - Column DEFAULT and the SET DEFAULT foreign key action (da6cb0b, slice 31). The catalog format is now version 4, and older catalogs are refused.
 - Access-path selection (0a0740f, slice 33). SELECT, UPDATE and DELETE read only the primary key or index ranges that WHERE allows, for equality, range, BETWEEN, IN and IS NULL on constants. Serializable reads record only the ranges they read, so writes outside them no longer conflict. See query-layer.md, step 3.
 - Constant folding and predicate pushdown (1ab5692, slice 35). Constants fold once per statement, and single-relation conjuncts filter join inputs when valid. Pushdown is refused for a WHERE conjunct on a LEFT-joined table, and for any statement whose WHERE or ON can fail. See query-layer.md, step 3.
+- Fuzz targets for the parser, binder, page decoder and WAL reader (7db1f59, slices 32 and 36). Each target ran for 60 seconds with no crash after the fixes. Two bugs were fixed: a damaged WAL header overflowed during recovery, and deep FROM nesting overflowed the stack in debug builds (fcb67f8). Seeds are committed in fuzz/seeds, and generated corpus is ignored.
+- Follow-up fixes (slices 37 to 41): key narrowing is gated on fallible predicates (2c62b8b), deep FROM nesting is refused before sqlparser (fcb67f8), frame lengths are checked before allocating in reads (486627f, 6f92cd1), and constant TIMESTAMP casts narrow again (1fd3f26).
