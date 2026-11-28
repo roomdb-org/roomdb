@@ -165,3 +165,205 @@ fn doomed_commit_ends_the_transaction_without_a_rollback() {
         .unwrap();
     assert_eq!(rows(&mut session), pairs(&[(1, "x"), (2, "1"), (3, "z")]));
 }
+
+/// Runs `script` in the session, then commits a third row from another transaction, then reads `t`
+/// in the session's transaction and rolls it back. Returns the ids the session saw. A read
+/// committed transaction sees the later commit. A snapshot or serializable one, whose snapshot was
+/// taken before that commit, does not.
+fn ids_seen_after_a_later_commit(session: &mut Session<SimVfs>, script: &[&str]) -> Vec<i64> {
+    for sql in script {
+        session.execute(&statement(sql)).unwrap();
+    }
+    let other = session.tree.begin().unwrap();
+    beside(session, other, "INSERT INTO t VALUES (3, '1')").unwrap();
+    session.tree.commit(other).unwrap();
+    let seen = rows(session).into_iter().map(|(id, _)| id).collect();
+    session.execute(&statement("ROLLBACK")).unwrap();
+    session
+        .execute(&statement("DELETE FROM t WHERE id = 3"))
+        .unwrap();
+    seen
+}
+
+const LATER_COMMIT_SEEN: [i64; 3] = [1, 2, 3];
+const LATER_COMMIT_UNSEEN: [i64; 2] = [1, 2];
+
+#[test]
+fn set_transaction_read_committed_sees_a_later_commit() {
+    let (_vfs, mut session) = seeded();
+    assert_eq!(
+        ids_seen_after_a_later_commit(&mut session, &["BEGIN"]),
+        LATER_COMMIT_UNSEEN,
+        "the default level does not see the later commit"
+    );
+    assert_eq!(
+        ids_seen_after_a_later_commit(
+            &mut session,
+            &["BEGIN", "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"]
+        ),
+        LATER_COMMIT_SEEN
+    );
+}
+
+#[test]
+fn set_transaction_overrides_the_level_named_in_begin() {
+    let (_vfs, mut session) = seeded();
+    assert_eq!(
+        ids_seen_after_a_later_commit(
+            &mut session,
+            &[
+                "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            ]
+        ),
+        LATER_COMMIT_UNSEEN
+    );
+    assert_eq!(
+        ids_seen_after_a_later_commit(
+            &mut session,
+            &[
+                "BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT",
+                "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            ]
+        ),
+        LATER_COMMIT_SEEN
+    );
+}
+
+#[test]
+fn the_last_set_transaction_wins() {
+    let (_vfs, mut session) = seeded();
+    assert_eq!(
+        ids_seen_after_a_later_commit(
+            &mut session,
+            &[
+                "BEGIN",
+                "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                "SET TRANSACTION ISOLATION LEVEL SNAPSHOT",
+            ]
+        ),
+        LATER_COMMIT_UNSEEN
+    );
+    assert_eq!(
+        ids_seen_after_a_later_commit(
+            &mut session,
+            &[
+                "BEGIN",
+                "SET TRANSACTION ISOLATION LEVEL SNAPSHOT",
+                "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            ]
+        ),
+        LATER_COMMIT_SEEN
+    );
+}
+
+/// A refused SET TRANSACTION leaves the level as it was: the read committed transaction still sees
+/// a later commit after it tried to switch to serializable.
+#[test]
+fn a_refused_set_transaction_keeps_the_level() {
+    let (_vfs, mut session) = seeded();
+    session
+        .execute(&statement(
+            "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        ))
+        .unwrap();
+    session.execute(&statement("SELECT id, v FROM t")).unwrap();
+    assert!(matches!(
+        session.execute(&statement("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")),
+        Err(SessionError::SetTransactionTooLate)
+    ));
+    assert_eq!(
+        ids_seen_after_a_later_commit(&mut session, &[]),
+        LATER_COMMIT_SEEN
+    );
+}
+
+/// The level set by SET TRANSACTION lasts only for its transaction. After COMMIT or ROLLBACK, the
+/// next BEGIN uses the level it names, or serializable.
+#[test]
+fn the_next_begin_uses_its_own_level() {
+    let (_vfs, mut session) = seeded();
+    for end in ["COMMIT", "ROLLBACK"] {
+        for sql in [
+            "BEGIN",
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            "SELECT id, v FROM t",
+            end,
+        ] {
+            session.execute(&statement(sql)).unwrap();
+        }
+        assert_eq!(
+            ids_seen_after_a_later_commit(&mut session, &["BEGIN"]),
+            LATER_COMMIT_UNSEEN,
+            "after {end}"
+        );
+    }
+    for sql in [
+        "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "COMMIT",
+    ] {
+        session.execute(&statement(sql)).unwrap();
+    }
+    assert_eq!(
+        ids_seen_after_a_later_commit(
+            &mut session,
+            &["BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED"]
+        ),
+        LATER_COMMIT_SEEN
+    );
+}
+
+/// Write skew in the shape of `write_skew_is_refused_under_default_serializable`, with the
+/// session's level set by SET TRANSACTION. Returns whether the other transaction's write was
+/// refused.
+fn write_skew_refused(level: &str) -> bool {
+    let (_vfs, mut session) = seeded();
+    session.execute(&statement("BEGIN")).unwrap();
+    session
+        .execute(&statement(&format!(
+            "SET TRANSACTION ISOLATION LEVEL {level}"
+        )))
+        .unwrap();
+    session.execute(&statement("SELECT id, v FROM t")).unwrap();
+    let other = session.tree.begin_with(Isolation::Serializable).unwrap();
+    beside(&mut session, other, "SELECT id, v FROM t").unwrap();
+    session
+        .execute(&statement("UPDATE t SET v = '0' WHERE id = 1"))
+        .unwrap();
+    let refused = match beside(&mut session, other, "UPDATE t SET v = '0' WHERE id = 2") {
+        Ok(_) => {
+            session.tree.commit(other).unwrap();
+            false
+        }
+        Err(error) => {
+            assert!(error.is_conflict(), "{error:?}");
+            session.tree.rollback(other).unwrap();
+            true
+        }
+    };
+    session.execute(&statement("COMMIT")).unwrap();
+    refused
+}
+
+#[test]
+fn set_transaction_snapshot_allows_write_skew_that_serializable_refuses() {
+    assert!(write_skew_refused("SERIALIZABLE"));
+    assert!(!write_skew_refused("SNAPSHOT"));
+}
+
+/// The storage transaction BEGIN started is ended by SET TRANSACTION, so storage no longer knows
+/// it: rolling it back again is refused. The session's open transaction is a different one.
+#[test]
+fn set_transaction_ends_the_transaction_begin_started() {
+    let (_vfs, mut session) = seeded();
+    session.execute(&statement("BEGIN")).unwrap();
+    let begun = session.txn.unwrap();
+    session
+        .execute(&statement("SET TRANSACTION ISOLATION LEVEL SNAPSHOT"))
+        .unwrap();
+    let current = session.txn.unwrap();
+    assert_ne!(begun, current);
+    assert!(session.tree.rollback(begun).is_err());
+    session.execute(&statement("ROLLBACK")).unwrap();
+}

@@ -1,4 +1,5 @@
-//! Transaction control: BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE and ROLLBACK TO.
+//! Transaction control: BEGIN, SET TRANSACTION, COMMIT, ROLLBACK, SAVEPOINT, RELEASE and
+//! ROLLBACK TO.
 //!
 //! The session runs these itself. Every other statement goes to the executor through
 //! `Session::run_statement`.
@@ -14,6 +15,27 @@
 //!   has that name. A failure changes nothing: the savepoints stay as they were.
 //! - A name taken twice resolves to the newer savepoint.
 //! - A savepoint is not dropped by a failed statement. The executor rolls back only the statement.
+//!
+//! # SET TRANSACTION
+//!
+//! - SET TRANSACTION ISOLATION LEVEL x works inside an explicit transaction before its first
+//!   statement. It sets the transaction's level to x, overriding the level BEGIN named. A second one
+//!   before the first statement is allowed, and the last one wins.
+//! - Once a statement has run in the transaction (a query, DML, DDL or SAVEPOINT, whether it
+//!   succeeded or failed), it fails with `SetTransactionTooLate`. The transaction is not doomed: it
+//!   stays open, at its level, with its work and savepoints.
+//! - Outside an explicit transaction it fails with `NoTransaction`, and nothing changes.
+//!
+//! BEGIN starts the storage transaction at once, and storage fixes the level for a transaction's
+//! life. So SET TRANSACTION begins a new storage transaction at the new level, then rolls back the
+//! one BEGIN started. That transaction has read and written nothing, so its rollback undoes
+//! nothing, and storage's rollback drops it from the age limit, the serializable dependency tracker
+//! and the level table. The new transaction's snapshot is taken at the SET TRANSACTION, which is
+//! after BEGIN and before the first statement, so the transaction behaves exactly as if it had been
+//! begun at that moment with `BEGIN TRANSACTION ISOLATION LEVEL x`. Its age is counted from the SET
+//! TRANSACTION too, the same as ROLLBACK followed by a new BEGIN would give. The new transaction is
+//! begun before the old one is rolled back, so a failed begin leaves the old transaction open at
+//! its old level.
 //!
 //! # Ending a transaction
 //!
@@ -43,9 +65,14 @@ impl<V: Vfs> Session<V> {
             Statement::Rollback {
                 savepoint: Some(name),
             } => self.rollback_to(name),
-            Statement::Savepoint { name } => self.savepoint(name),
+            Statement::Savepoint { name } => {
+                if self.txn.is_some() {
+                    self.statement_run = true;
+                }
+                self.savepoint(name)
+            }
             Statement::ReleaseSavepoint { name } => self.release(name),
-            Statement::SetTransaction { .. } => Err(SessionError::SetTransactionUnsupported),
+            Statement::SetTransaction { isolation } => self.set_transaction(*isolation),
             Statement::CreateTable(_)
             | Statement::DropTable(_)
             | Statement::CreateIndex(_)
@@ -64,7 +91,25 @@ impl<V: Vfs> Session<V> {
         }
         let txn = self.tree.begin_with(storage_level(isolation))?;
         self.txn = Some(txn);
+        self.statement_run = false;
         Ok(SessionOutput::Begun)
+    }
+
+    /// SET TRANSACTION: replaces the open transaction, before its first statement, with one at
+    /// `isolation`. See the module docs for why this is the same as beginning at that level.
+    fn set_transaction(&mut self, isolation: IsolationLevel) -> SessionResult<SessionOutput> {
+        let old = self.open_txn()?;
+        if self.statement_run {
+            return Err(SessionError::SetTransactionTooLate);
+        }
+        let new = self.tree.begin_with(storage_level(Some(isolation)))?;
+        if let Err(error) = self.tree.rollback(old) {
+            // Keep the old transaction as the open one, and drop the new one, which holds nothing.
+            let _ = self.tree.rollback(new);
+            return Err(error.into());
+        }
+        self.txn = Some(new);
+        Ok(SessionOutput::TransactionSet)
     }
 
     /// COMMIT: makes the open transaction durable and ends it. See the module docs for the failures.
@@ -137,11 +182,12 @@ impl<V: Vfs> Session<V> {
     /// Forgets the open transaction and every savepoint in it.
     fn end_transaction(&mut self) {
         self.txn = None;
+        self.statement_run = false;
         self.savepoints.clear();
     }
 }
 
-/// The storage level for the isolation named in BEGIN. Serializable when none is named, as the
+/// The storage level for the isolation named in BEGIN or SET TRANSACTION. Serializable when none is named, as the
 /// database default is.
 fn storage_level(isolation: Option<IsolationLevel>) -> Isolation {
     match isolation {

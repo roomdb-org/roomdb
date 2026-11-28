@@ -285,6 +285,14 @@ fn refuses_dml_forms_outside_the_subset() {
 fn refuses_isolation_levels_and_modes_outside_the_subset() {
     assert_unsupported("BEGIN ISOLATION LEVEL REPEATABLE READ", "REPEATABLE READ");
     assert_unsupported("BEGIN ISOLATION LEVEL READ UNCOMMITTED", "READ UNCOMMITTED");
+    assert_unsupported(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "REPEATABLE READ",
+    );
+    assert_unsupported(
+        "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+        "READ UNCOMMITTED",
+    );
     assert_unsupported("BEGIN READ ONLY", "READ ONLY");
     assert_unsupported("SET TRANSACTION READ ONLY", "READ ONLY");
     assert_unsupported(
