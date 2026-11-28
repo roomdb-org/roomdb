@@ -8,6 +8,7 @@ use roomdb_sim::SimVfs;
 use roomdb_storage::BTree;
 
 use super::*;
+use crate::eval_error::EvalError;
 use crate::exec_error::ExecError;
 use crate::execute::execute_with;
 use crate::output::Output;
@@ -292,14 +293,21 @@ fn an_equality_prefix_then_a_range_on_the_next_column() {
     );
 }
 
+/// A TIMESTAMP constant is not folded, since a literal has no TIMESTAMP form, so the WHERE still
+/// holds a CAST that changes the type of its text. `can_fail` cannot show that CAST total, so the
+/// gate refuses the range and the read is a full scan. The index t_ts is not used until a
+/// TIMESTAMP constant folds to a literal, or `can_fail` learns that a constant CAST cannot fail.
 #[test]
-fn a_timestamp_range_uses_its_index() {
-    let (path, rows) = single_read("SELECT * FROM t WHERE ts >= TIMESTAMP '2024-01-15'");
-    assert!(
-        matches!(&path, AccessPath::Index { index, .. } if index == "t_ts"),
-        "{path:?}"
+fn a_timestamp_range_is_a_full_scan_because_its_cast_can_fail() {
+    assert_eq!(
+        single_read("SELECT * FROM t WHERE ts >= TIMESTAMP '2024-01-15'"),
+        (AccessPath::FullScan, 20)
     );
-    assert_eq!(rows, 6);
+    // The gate covers the whole WHERE, so the CAST also stops the index on a = 3 from narrowing.
+    assert_eq!(
+        single_read("SELECT * FROM t WHERE a = 3 AND ts >= TIMESTAMP '2024-01-15'"),
+        (AccessPath::FullScan, 20)
+    );
 }
 
 #[test]
@@ -463,6 +471,97 @@ fn a_left_joined_table_is_narrowed_only_by_its_own_on() {
         log[1],
         ("p".to_owned(), pk(vec![KeyRange::equal(vec![int(1)])]), 3)
     );
+}
+
+/// A fallible WHERE conjunct stops the read from narrowing, so the row where `100 / (id - 5)`
+/// divides by zero is read and its error raised, though the key equality alone reads only id 3.
+#[test]
+fn a_fallible_where_conjunct_reads_every_row_and_raises_its_error() {
+    let (_vfs, mut tree) = fixture();
+    let (result, log) = traced(
+        &mut tree,
+        "SELECT * FROM t WHERE id = 3 AND 100 / (id - 5) > 0",
+    );
+    assert!(
+        matches!(result, Err(ExecError::Eval(EvalError::DivisionByZero))),
+        "{result:?}"
+    );
+    assert_eq!(log, vec![("t".to_owned(), AccessPath::FullScan, 20)]);
+    // The same key equality, without the fallible conjunct, still narrows the read.
+    let (result, log) = traced(&mut tree, "SELECT * FROM t WHERE id = 3 AND a > 0");
+    result.unwrap();
+    assert_eq!(log[0].1, pk(vec![KeyRange::equal(vec![int(3)])]));
+}
+
+/// A fallible ON conjunct of an INNER join stops the base table from narrowing by the WHERE, since
+/// the ON is evaluated on every pair of rows. Narrowing t to id 3 would hide the division by zero
+/// on the pairs of t row 5.
+#[test]
+fn a_fallible_on_conjunct_gives_full_scans_of_every_table() {
+    let (_vfs, mut tree) = fixture();
+    let (result, log) = traced(
+        &mut tree,
+        "SELECT t.id FROM t JOIN p ON p.k1 = t.a AND 100 / (t.id - 5) > 0 WHERE t.id = 3",
+    );
+    assert!(
+        matches!(result, Err(ExecError::Eval(EvalError::DivisionByZero))),
+        "{result:?}"
+    );
+    assert_eq!(
+        log,
+        vec![
+            ("t".to_owned(), AccessPath::FullScan, 20),
+            ("p".to_owned(), AccessPath::FullScan, 6),
+        ]
+    );
+}
+
+/// A fallible ON conjunct also stops the joined table from narrowing by its own ON. The row of p
+/// with v = 20 has k1 = 2, outside the range k1 = 1 that the ON would read.
+#[test]
+fn a_fallible_on_conjunct_stops_narrowing_the_joined_table() {
+    let (_vfs, mut tree) = fixture();
+    let (result, log) = traced(
+        &mut tree,
+        "SELECT p.v FROM t JOIN p ON p.k1 = 1 AND 100 / (p.v - 20) > 0",
+    );
+    assert!(
+        matches!(result, Err(ExecError::Eval(EvalError::DivisionByZero))),
+        "{result:?}"
+    );
+    assert_eq!(log[1].1, AccessPath::FullScan);
+    // Without the fallible conjunct, the same ON narrows p to its three rows with k1 = 1.
+    let (result, log) = traced(
+        &mut tree,
+        "SELECT p.v FROM t JOIN p ON p.k1 = 1 AND p.v > 0",
+    );
+    result.unwrap();
+    assert_eq!(
+        log[1],
+        ("p".to_owned(), pk(vec![KeyRange::equal(vec![int(1)])]), 3)
+    );
+}
+
+/// UPDATE and DELETE read their rows along the same gate, so a fallible WHERE reads every row and
+/// raises the error before the statement writes anything.
+#[test]
+fn a_fallible_where_conjunct_stops_updates_and_deletes_narrowing() {
+    let (_vfs, mut tree) = fixture();
+    for sql in [
+        "UPDATE t SET s = 'z' WHERE id = 3 AND 100 / (id - 5) > 0",
+        "DELETE FROM t WHERE id = 3 AND 100 / (id - 5) > 0",
+    ] {
+        let (result, log) = traced(&mut tree, sql);
+        assert!(
+            matches!(result, Err(ExecError::Eval(EvalError::DivisionByZero))),
+            "{sql}: {result:?}"
+        );
+        assert_eq!(
+            log,
+            vec![("t".to_owned(), AccessPath::FullScan, 20)],
+            "{sql}"
+        );
+    }
 }
 
 // The model: every statement runs on two copies of one database, once with access paths and once
@@ -665,6 +764,103 @@ fn model_setup(
     script
 }
 
+/// Runs `statements` on a database built from `t` and `p`, once with access paths and once with full
+/// scans, and checks that every outcome is the same, errors included.
+fn paths_match_scans(
+    t: &std::collections::BTreeMap<i64, ModelRow>,
+    p: &std::collections::BTreeMap<(i64, usize), String>,
+    statements: &[String],
+) -> Result<(), TestCaseError> {
+    let setup_script = model_setup(t, p);
+    let vfs_indexed = SimVfs::new();
+    let vfs_scanned = SimVfs::new();
+    let mut indexed = tree_on(&vfs_indexed);
+    let mut scanned = tree_on(&vfs_scanned);
+    setup(&mut indexed, &setup_script);
+    setup(&mut scanned, &setup_script);
+    let checks = ["SELECT * FROM t".to_owned(), "SELECT * FROM p".to_owned()];
+    let txn_indexed = indexed.begin().unwrap();
+    let txn_scanned = scanned.begin().unwrap();
+    for sql in statements.iter().chain(&checks) {
+        let parsed = crate::parse(sql).unwrap().remove(0);
+        let with_paths = execute_with(&mut indexed, txn_indexed, &parsed, &mut TableReads::new());
+        let with_scans = execute_with(
+            &mut scanned,
+            txn_scanned,
+            &parsed,
+            &mut TableReads::full_scans(),
+        );
+        prop_assert_eq!(
+            format!("{with_paths:?}"),
+            format!("{with_scans:?}"),
+            "statement: {}",
+            sql
+        );
+    }
+    indexed.rollback(txn_indexed).unwrap();
+    scanned.rollback(txn_scanned).unwrap();
+    Ok(())
+}
+
+/// A predicate that can fail on some rows of `table`, where a sargable conjunct could otherwise
+/// narrow the read past those rows. Each fails on a few values of the rows of the model.
+fn fallible_atom(table: &'static str) -> BoxedStrategy<String> {
+    if table == "t" {
+        prop_oneof![
+            3 => prop::sample::select(&["-1", "0", "1", "2", "3"][..])
+                .prop_map(|k| format!("100 / (t.a - {k}) > 0")),
+            1 => Just("t.id + 9223372036854775807 > 0".to_owned()),
+            1 => Just("CAST(t.s AS INTEGER) = 1".to_owned()),
+            2 => prop::sample::select(&["0", "2", "3"][..])
+                .prop_map(|m| format!("t.u % {m} = 0")),
+        ]
+        .boxed()
+    } else {
+        prop_oneof![
+            3 => prop::sample::select(&["-1", "0", "1", "2", "3"][..])
+                .prop_map(|k| format!("100 / (p.v - {k}) > 0")),
+            1 => Just("p.k1 + 9223372036854775807 > 0".to_owned()),
+            1 => Just("CAST(p.k2 AS INTEGER) = 1".to_owned()),
+        ]
+        .boxed()
+    }
+}
+
+/// A predicate of atoms on `table` with one fallible atom added, before or after the others.
+fn fallible_predicate(table: &'static str) -> impl Strategy<Value = String> {
+    (predicate(table), fallible_atom(table), prop::bool::ANY).prop_map(|(p, f, first)| {
+        if first {
+            format!("{f} AND {p}")
+        } else {
+            format!("{p} AND {f}")
+        }
+    })
+}
+
+fn fallible_statement() -> impl Strategy<Value = String> {
+    prop_oneof![
+        3 => fallible_predicate("t").prop_map(|w| format!("SELECT * FROM t WHERE {w}")),
+        2 => fallible_predicate("p").prop_map(|w| format!("SELECT * FROM p WHERE {w}")),
+        // A fallible WHERE on the base table, over a sargable ON on the joined table.
+        2 => (predicate("p"), fallible_predicate("t")).prop_map(|(on, wt)| format!(
+            "SELECT t.id, p.k2 FROM t JOIN p ON p.k1 = t.a AND {on} WHERE {wt}"
+        )),
+        // A fallible ON on the joined table, over a sargable WHERE on the base table.
+        2 => (predicate("t"), fallible_predicate("p")).prop_map(|(wt, on)| format!(
+            "SELECT t.id, p.k2 FROM t JOIN p ON p.k1 = t.a AND {on} WHERE {wt}"
+        )),
+        2 => (predicate("t"), fallible_predicate("p")).prop_map(|(wt, on)| format!(
+            "SELECT t.id, p.k2 FROM t LEFT JOIN p ON p.k1 = t.a AND {on} WHERE {wt}"
+        )),
+        1 => fallible_predicate("p").prop_map(|on| format!(
+            "SELECT t.id, p.k1 FROM p JOIN t ON t.a = p.k1 AND {on}"
+        )),
+        2 => fallible_predicate("t").prop_map(|w| format!("UPDATE t SET a = a + 1 WHERE {w}")),
+        2 => fallible_predicate("t").prop_map(|w| format!("DELETE FROM t WHERE {w}")),
+        1 => fallible_predicate("p").prop_map(|w| format!("DELETE FROM p WHERE {w}")),
+    ]
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -674,32 +870,15 @@ proptest! {
         p in prop::collection::btree_map((-2i64..4, 0usize..4), nullable(INTS), 0..12),
         statements in prop::collection::vec(statement(), 1..8),
     ) {
-        let setup_script = model_setup(&t, &p);
-        let vfs_indexed = SimVfs::new();
-        let vfs_scanned = SimVfs::new();
-        let mut indexed = tree_on(&vfs_indexed);
-        let mut scanned = tree_on(&vfs_scanned);
-        setup(&mut indexed, &setup_script);
-        setup(&mut scanned, &setup_script);
-        let checks = [
-            "SELECT * FROM t".to_owned(),
-            "SELECT * FROM p".to_owned(),
-        ];
-        let txn_indexed = indexed.begin().unwrap();
-        let txn_scanned = scanned.begin().unwrap();
-        for sql in statements.iter().chain(&checks) {
-            let parsed = crate::parse(sql).unwrap().remove(0);
-            let with_paths =
-                execute_with(&mut indexed, txn_indexed, &parsed, &mut TableReads::new());
-            let with_scans =
-                execute_with(&mut scanned, txn_scanned, &parsed, &mut TableReads::full_scans());
-            prop_assert_eq!(
-                format!("{with_paths:?}"),
-                format!("{with_scans:?}"),
-                "statement: {}", sql
-            );
-        }
-        indexed.rollback(txn_indexed).unwrap();
-        scanned.rollback(txn_scanned).unwrap();
+        paths_match_scans(&t, &p, &statements)?;
+    }
+
+    #[test]
+    fn fallible_predicates_give_the_results_and_errors_of_full_scans(
+        t in prop::collection::btree_map(-3i64..20, model_row(), 0..20),
+        p in prop::collection::btree_map((-2i64..4, 0usize..4), nullable(INTS), 0..12),
+        statements in prop::collection::vec(fallible_statement(), 1..8),
+    ) {
+        paths_match_scans(&t, &p, &statements)?;
     }
 }

@@ -20,9 +20,11 @@
 //!   predicates are allowed (see below). A WHERE conjunct on it is never used, since it also sees
 //!   the NULL padding of a left row with no match.
 //!
-//! Predicate pushdown (see `predicate_pushdown.rs`) also filters each read's rows by the
-//! single-relation conjuncts that are valid for that relation, so the nested loop sees fewer rows.
-//! It runs only when no conjunct of WHERE or of an ON can fail. Constant subexpressions are folded
+//! Narrowing and predicate pushdown (see `predicate_pushdown.rs`) run only when no conjunct of WHERE
+//! or of any ON can fail, for the whole statement. Then no read is narrowed and every table is read
+//! in full, as before. A narrowed read would otherwise hide a failing predicate's error on the rows
+//! it leaves out. Pushdown also filters each read's rows by the single-relation conjuncts that are
+//! valid for that relation, so the nested loop sees fewer rows. Constant subexpressions are folded
 //! before the statement runs (see `constant_fold.rs`).
 
 use roomdb_common::Vfs;
@@ -41,7 +43,7 @@ use crate::bound_select_item::BoundSelectItem;
 use crate::bound_when::BoundWhen;
 use crate::eval::{eval, is_true};
 use crate::exec_error::ExecResult;
-use crate::predicate_pushdown::{over_table_row, pushed_predicates};
+use crate::predicate_pushdown::{over_table_row, predicates_cannot_fail, pushed_predicates};
 use crate::table_reads::TableReads;
 use crate::value::Value;
 
@@ -74,7 +76,13 @@ pub(crate) fn join_rows<V: Vfs>(
     reads: &mut TableReads,
 ) -> ExecResult<Vec<Vec<Value>>> {
     let offsets = offsets(from);
-    let where_conjuncts = conjuncts(filter);
+    // Key narrowing needs every WHERE and every ON to be unable to fail (see `predicate_pushdown.rs`).
+    let narrow = predicates_cannot_fail(from, filter);
+    let where_conjuncts = if narrow {
+        conjuncts(filter)
+    } else {
+        Vec::new()
+    };
     let relations = from.joins.len() + 1;
     // The predicates pushed into each relation's rows, in each relation's own numbering. Empty
     // when pushdown is off or the gate refuses (see `predicate_pushdown.rs`).
@@ -94,11 +102,12 @@ pub(crate) fn join_rows<V: Vfs>(
     for (position, join) in from.joins.iter().enumerate() {
         let relation = position + 1;
         let narrowing: Vec<&BoundExpr> = match join.kind {
-            JoinKind::Inner => where_conjuncts
+            JoinKind::Inner if narrow => where_conjuncts
                 .iter()
                 .copied()
                 .chain(conjuncts(Some(&join.on)))
                 .collect(),
+            JoinKind::Inner => Vec::new(),
             JoinKind::Left => pushed[relation].clone(),
         };
         let read = reads.read(tree, txn, &join.relation.table.name, relation, &narrowing)?;
