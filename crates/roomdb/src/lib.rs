@@ -55,7 +55,7 @@ use std::sync::{Mutex, MutexGuard};
 
 pub use roomdb_common::{Error, Result, Vfs, VfsFile};
 pub use roomdb_storage::os::{OsFile, OsVfs, SystemClock};
-pub use roomdb_storage::{Isolation, PurgeStats, TxnId};
+pub use roomdb_storage::{Isolation, PurgeStats, TxnId, VacuumStats};
 
 pub use crate::connection::Connection;
 pub use crate::database::Database;

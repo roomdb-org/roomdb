@@ -42,11 +42,11 @@ const TYPE_HEADER: u8 = 0xF0;
 /// Transaction ids are log positions, which are never zero.
 pub(crate) const FROZEN: TxnId = 0;
 /// Page type of an undo page, which holds superseded tuple versions.
-const TYPE_UNDO: u8 = 4;
+pub(crate) const TYPE_UNDO: u8 = 4;
 /// Bytes at the start of an undo page before its records: type, then the previous undo page.
-const UNDO_HEADER_LEN: usize = 24;
+pub(crate) const UNDO_HEADER_LEN: usize = 24;
 /// Undo pointers are `page * UNDO_PTR_SCALE + offset`. Offsets are below the page size, which is at most 64 KiB.
-const UNDO_PTR_SCALE: u64 = 1 << 16;
+pub(crate) const UNDO_PTR_SCALE: u64 = 1 << 16;
 
 #[cfg(test)]
 thread_local! {
@@ -717,11 +717,15 @@ impl<F: VfsFile> Engine<F> {
         self.reclaim_tail()
     }
 
-    /// Gives trailing free pages back to the file. Runs at the end of a checkpoint, which
-    /// only happens once the reader gate has passed, and only with no transaction open in
-    /// this process. Pages at the end of the file that are on the free list are unlinked
-    /// and logged as one transaction. The file is cut only after that transaction's commit
-    /// is durable in the log.
+    /// Gives trailing free pages back to the file, then cuts the file to the header's page
+    /// count. Runs at the end of a checkpoint, which only happens once the reader gate has
+    /// passed, and only with no transaction open in this process. Pages at the end of the file
+    /// that are on the free list are unlinked and logged as one transaction. The file is cut
+    /// only after that transaction's commit is durable in the log.
+    ///
+    /// The cut also returns pages that a vacuum moved away (see `vacuum.rs`). Those pages are
+    /// past the header's page count after the vacuum commit, and the flush above has written the
+    /// vacuum's changes, so they are clean when the cut runs.
     ///
     /// Why readers in other processes are safe. The gate means every open snapshot `S` is at
     /// or past this checkpoint `C`. A removed page was on the free list at `C`, and the flush
@@ -746,9 +750,18 @@ impl<F: VfsFile> Engine<F> {
     /// Cost. Finding the free pages at the end of the file means walking the whole free
     /// list, so each checkpoint with no open transaction costs O(free pages).
     fn reclaim_tail(&mut self) -> Result<()> {
-        if !self.txns.is_empty() || self.header.page_count <= 2 || self.header.free_head == 0 {
+        if !self.txns.is_empty() {
             return Ok(());
         }
+        if self.header.page_count > 2 && self.header.free_head != 0 {
+            self.unlink_free_tail()?;
+        }
+        self.pager.shrink_to(self.header.page_count)
+    }
+
+    /// Unlinks the free pages at the end of the file from the free list, in one logged
+    /// transaction. Leaves the file length alone: `reclaim_tail` cuts it after the commit.
+    fn unlink_free_tail(&mut self) -> Result<()> {
         let links = self.free_links()?;
         let free: BTreeMap<PageId, PageId> = links.iter().copied().collect();
         let mut count = self.header.page_count;
@@ -778,8 +791,24 @@ impl<F: VfsFile> Engine<F> {
         self.header.free_head = kept.first().copied().unwrap_or(0);
         self.header.page_count = count;
         self.write_header(txn)?;
-        self.commit(txn)?;
-        self.pager.truncate(count)
+        self.commit(txn)
+    }
+
+    /// Sets the header fields that a vacuum rewrites: the tree root, the undo tail, the head
+    /// of the free list and the page count. Logged like any other header change.
+    pub(crate) fn set_layout(
+        &mut self,
+        txn: TxnId,
+        root: PageId,
+        undo_tail: PageId,
+        free_head: PageId,
+        page_count: u64,
+    ) -> Result<()> {
+        self.header.root = root;
+        self.header.undo_tail = undo_tail;
+        self.header.free_head = free_head;
+        self.header.page_count = page_count;
+        self.write_header(txn)
     }
 
     /// Changes a page for transaction `txn`. Logs the change before applying it.

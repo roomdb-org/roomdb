@@ -44,6 +44,8 @@ use crate::split::Split;
 use crate::ssi::{Doom, Ssi};
 use crate::statement_mark::StatementMark;
 use crate::tuple::{self, TupleHeader};
+use crate::vacuum::Vacuum;
+pub use crate::vacuum_stats::VacuumStats;
 use crate::wal::{Lsn, Record, TxnId};
 
 /// An ordered key-value store on one database, with its log and control file beside it.
@@ -900,6 +902,12 @@ impl<V: Vfs> BTree<V> {
         if self.commit_table_len() > COMMIT_TABLE_LIMIT {
             self.purge()?;
         }
+        self.checkpoint_gated()
+    }
+
+    /// Writes a checkpoint if every reader in another process is at or past the log end, and
+    /// otherwise writes nothing and returns `Ok`.
+    fn checkpoint_gated(&mut self) -> Result<()> {
         // Between operations, so the log end is a consistent point for readers. Published
         // before the horizon check, so a held-back checkpoint still publishes the safe LSN.
         let at = self.publish_stable()?;
@@ -911,6 +919,36 @@ impl<V: Vfs> BTree<V> {
         // below `at`, because it runs before the checkpoint record is appended.
         self.coord.note_data_written(at);
         self.eng.checkpoint()
+    }
+
+    /// Moves the in-use pages at the end of the file into free holes below them, rewrites every
+    /// reference to a moved page, and cuts the file to the pages in use. See `vacuum.rs`.
+    ///
+    /// Refused with [`Error::Conflict`] while any transaction is open in this process, or while a
+    /// reader in another process holds a snapshot older than the log end. Nothing is moved then.
+    /// The moves commit as one transaction. The file is cut by a checkpoint after that commit, and
+    /// that checkpoint waits for readers the same way [`BTree::checkpoint`] does. If a reader in
+    /// another process is still older than the checkpoint, the moves stay in the log and the cut
+    /// waits for a later checkpoint.
+    pub fn vacuum(&mut self) -> Result<VacuumStats> {
+        self.writable()?;
+        if !self.writers.is_empty()
+            || !self.read_only.is_empty()
+            || !self.eng.open_txns().is_empty()
+        {
+            return Err(Error::Conflict(
+                "vacuum needs every transaction in this process to end first; retry".into(),
+            ));
+        }
+        let at = self.publish_stable()?;
+        if self.coord.read_horizon()? < at {
+            return Err(Error::Conflict(
+                "a reader in another process is older than the vacuum; retry".into(),
+            ));
+        }
+        let stats = Vacuum::new(&mut self.eng).run()?;
+        self.checkpoint_gated()?;
+        Ok(stats)
     }
 
     /// First LSN of the active log. Tests check that checkpoints truncate the log.
