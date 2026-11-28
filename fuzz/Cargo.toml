@@ -14,6 +14,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 roomdb-sql = { path = "../crates/roomdb-sql" }
+roomdb-storage = { path = "../crates/roomdb-storage", features = ["fuzzing"] }
 
 [[bin]]
 name = "parse"
@@ -25,6 +26,20 @@ bench = false
 [[bin]]
 name = "bind"
 path = "fuzz_targets/bind.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "page"
+path = "fuzz_targets/page.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal"
+path = "fuzz_targets/wal.rs"
 test = false
 doc = false
 bench = false

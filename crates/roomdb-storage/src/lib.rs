@@ -10,6 +10,10 @@ pub mod btree;
 pub mod keyenc;
 pub mod os;
 
+/// Byte-level entry points for the fuzz targets. Compiled only with the `fuzzing` feature.
+#[cfg(feature = "fuzzing")]
+pub mod fuzz_hooks;
+
 mod coord;
 mod ctl;
 mod engine;
