@@ -17,6 +17,14 @@ use crate::bind_types::common_type;
 use crate::bound_expr::BoundExpr;
 use crate::bound_expr_kind::BoundExprKind;
 
+/// Whether none of `exprs` can fail on any row. This is the gate of key narrowing and predicate
+/// pushdown: a statement reads fewer rows, or other rows, only when every WHERE and every ON of it
+/// passes. The statement's errors are then the ones a full scan raises. See `access_path.rs` and
+/// `predicate_pushdown.rs`.
+pub(crate) fn none_can_fail<'a>(exprs: impl IntoIterator<Item = &'a BoundExpr>) -> bool {
+    exprs.into_iter().all(|expr| !can_fail(expr))
+}
+
 /// Whether `expr` can fail on some row. See the module docs.
 pub(crate) fn can_fail(expr: &BoundExpr) -> bool {
     match &expr.kind {

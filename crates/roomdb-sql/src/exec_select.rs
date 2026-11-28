@@ -11,6 +11,7 @@ use crate::access_path::conjuncts;
 use crate::bound_expr::BoundExpr;
 use crate::bound_order_by_item::BoundOrderByItem;
 use crate::bound_select::BoundSelect;
+use crate::can_fail::none_can_fail;
 use crate::eval::{eval, is_true};
 use crate::exec_error::ExecResult;
 use crate::exec_group::group_rows;
@@ -23,10 +24,12 @@ use crate::value::Value;
 /// Runs a SELECT inside `txn`.
 ///
 /// The steps are: read the base table in primary key order and join each joined table to it (see
-/// `exec_join.rs`). A read covers only the key ranges that the conjuncts of WHERE allow, when they
-/// allow fewer than the whole table (see `access_path.rs`), or use one empty row when there is no FROM. Keep the rows whose WHERE is TRUE.
-/// A grouped query then groups them, and each group is one row of keys and aggregates. For each row, keep it if HAVING is TRUE, then evaluate the ORDER BY
-/// keys and the select list. Sort the rows with a stable sort on the keys. DISTINCT drops a row
+/// `exec_join.rs`). A read covers only the key ranges that the conjuncts of WHERE allow (see
+/// `access_path.rs`), and every row of the table when a WHERE or ON of the statement can fail, so
+/// that such an error is raised as a full scan raises it. With no FROM, the read uses one empty row.
+/// Keep the rows whose WHERE is TRUE. A grouped query then groups them, and each group is one row of
+/// keys and aggregates. For each row, keep it if HAVING is TRUE, then evaluate the ORDER BY keys and
+/// the select list. Sort the rows with a stable sort on the keys. DISTINCT drops a row
 /// whose select list equals an earlier row's, so it keeps the first occurrence. Then OFFSET skips
 /// rows, and LIMIT keeps the next ones.
 ///
@@ -44,7 +47,12 @@ pub(crate) fn select<V: Vfs>(
     let (select, input) = match &select.from {
         None => (select, vec![Vec::new()]),
         Some(from) if from.joins.is_empty() => {
-            let narrowing = conjuncts(select.filter.as_ref());
+            // Key narrowing needs the WHERE to be unable to fail (see `predicate_pushdown.rs`).
+            let narrowing = if none_can_fail(select.filter.as_ref()) {
+                conjuncts(select.filter.as_ref())
+            } else {
+                Vec::new()
+            };
             let rows = reads.read(tree, txn, &from.base.table.name, 0, &narrowing)?;
             (select, rows)
         }

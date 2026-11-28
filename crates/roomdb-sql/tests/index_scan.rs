@@ -7,7 +7,7 @@ mod common;
 use common::run::{int, tree};
 use roomdb_common::Error as StorageError;
 use roomdb_sim::SimVfs;
-use roomdb_sql::{ExecError, Output, Value, execute, parse};
+use roomdb_sql::{EvalError, ExecError, Output, Value, execute, parse};
 use roomdb_storage::{BTree, Isolation, TxnId};
 
 const SCHEMA: &str = "CREATE TABLE acct (id INTEGER PRIMARY KEY, owner INTEGER, bal INTEGER); \
@@ -196,4 +196,95 @@ fn index_reads_see_the_snapshot_or_the_latest_commit_by_level() {
     );
     tree.commit(snapshot).unwrap();
     tree.commit(committed).unwrap();
+}
+
+#[test]
+fn a_fallible_on_of_one_join_stops_the_base_table_narrowing_by_its_where() {
+    let (_vfs, mut tree) = database();
+    let txn = tree.begin().unwrap();
+    run_in(&mut tree, txn, "INSERT INTO log VALUES (1), (2)").unwrap();
+    // The WHERE alone reads acct id 30. The ON of the join divides by zero on acct id 20, which only
+    // a full scan of acct reads.
+    let error = run_in(
+        &mut tree,
+        txn,
+        "SELECT acct.id FROM acct JOIN log ON log.id = 1 AND 100 / (acct.id - 20) > 0 WHERE acct.id = 30",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ExecError::Eval(EvalError::DivisionByZero)),
+        "{error:?}"
+    );
+    tree.rollback(txn).unwrap();
+}
+
+// A fallible predicate stops key narrowing for the whole statement, so an error it raises on a row
+// outside the key range is still raised, as it is by a full scan.
+
+#[test]
+fn a_fallible_where_conjunct_outside_the_key_range_still_raises_its_error() {
+    let (_vfs, mut tree) = database();
+    let txn = tree.begin().unwrap();
+    // id = 30 alone reads one row, where 100 / (id - 20) is 10. The row with id 20 divides by zero.
+    let error = run_in(
+        &mut tree,
+        txn,
+        "SELECT id FROM acct WHERE id = 30 AND 100 / (id - 20) > 0",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ExecError::Eval(EvalError::DivisionByZero)),
+        "{error:?}"
+    );
+    tree.rollback(txn).unwrap();
+}
+
+#[test]
+fn a_fallible_on_conjunct_outside_the_joined_key_range_still_raises_its_error() {
+    let (_vfs, mut tree) = database();
+    let txn = tree.begin().unwrap();
+    run_in(&mut tree, txn, "INSERT INTO log VALUES (1), (2)").unwrap();
+    // log.id = 1 alone reads the row with id 1. The row with id 2 divides by zero in the same ON.
+    let error = run_in(
+        &mut tree,
+        txn,
+        "SELECT acct.id FROM acct JOIN log ON log.id = 1 AND 100 / (log.id - 2) > 0",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ExecError::Eval(EvalError::DivisionByZero)),
+        "{error:?}"
+    );
+    // Without the fallible conjunct, the ON reads its one row and every acct row pairs with it.
+    assert_eq!(
+        rows_in(
+            &mut tree,
+            txn,
+            "SELECT acct.id FROM acct JOIN log ON log.id = 1 AND log.id > 0"
+        )
+        .len(),
+        4
+    );
+    tree.rollback(txn).unwrap();
+}
+
+#[test]
+fn a_fallible_where_conjunct_stops_an_update_before_it_writes() {
+    let (_vfs, mut tree) = database();
+    let txn = tree.begin().unwrap();
+    let error = run_in(
+        &mut tree,
+        txn,
+        "UPDATE acct SET bal = 0 WHERE id = 30 AND 100 / (id - 20) > 0",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ExecError::Eval(EvalError::DivisionByZero)),
+        "{error:?}"
+    );
+    assert_eq!(
+        rows_in(&mut tree, txn, "SELECT bal FROM acct WHERE id = 30"),
+        vec![vec![int(100)]]
+    );
+    tree.rollback(txn).unwrap();
 }

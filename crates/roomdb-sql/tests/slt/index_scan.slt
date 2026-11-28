@@ -186,3 +186,33 @@ query I
 SELECT v FROM pair WHERE b = 'x' AND a = 3
 ----
 5
+
+# A fallible WHERE conjunct stops key narrowing, so the row where 100 / (id - 2) divides by zero is
+# read and fails the WHERE, as in a full scan. The key equality alone would read only id 1.
+statement ok
+CREATE TABLE fallible (id INTEGER PRIMARY KEY, n INTEGER)
+
+statement count 3
+INSERT INTO fallible VALUES (1, 10), (2, 20), (3, 30)
+
+query error (22012)
+SELECT n FROM fallible WHERE id = 1 AND 100 / (id - 2) > 0
+
+statement error (22012)
+UPDATE fallible SET n = 0 WHERE id = 1 AND 100 / (id - 2) > 0
+
+# Without the failing conjunct the key equality is used, and the row is found.
+query I
+SELECT n FROM fallible WHERE id = 1 AND n > 0
+----
+10
+
+# A failing ON conjunct stops the joined table from narrowing, so the row with k = 2 divides by zero.
+statement ok
+CREATE TABLE pick (k INTEGER PRIMARY KEY)
+
+statement count 2
+INSERT INTO pick VALUES (1), (2)
+
+query error (22012)
+SELECT fallible.n FROM fallible JOIN pick ON pick.k = 1 AND 100 / (pick.k - 2) > 0

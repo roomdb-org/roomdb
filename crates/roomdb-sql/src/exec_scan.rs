@@ -6,6 +6,7 @@ use roomdb_storage::{BTree, TxnId};
 
 use crate::access_path::conjuncts;
 use crate::bound_expr::BoundExpr;
+use crate::can_fail::none_can_fail;
 use crate::eval::{eval, is_true};
 use crate::exec_error::ExecResult;
 use crate::table::Table;
@@ -15,7 +16,8 @@ use crate::value::Value;
 /// The rows of `table` that `filter` keeps, in primary key order. No filter keeps every row.
 ///
 /// The table is read along the access path the conjuncts of `filter` allow (see `access_path.rs`),
-/// and `filter` is then evaluated on every row read.
+/// unless `filter` can fail, in which case every row is read. `filter` is then evaluated on every
+/// row read.
 pub(crate) fn matching_rows<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,
@@ -23,7 +25,13 @@ pub(crate) fn matching_rows<V: Vfs>(
     filter: Option<&BoundExpr>,
     reads: &mut TableReads,
 ) -> ExecResult<Vec<Vec<Value>>> {
-    let rows = reads.read(tree, txn, &table.name, 0, &conjuncts(filter))?;
+    // Key narrowing needs the WHERE to be unable to fail (see `predicate_pushdown.rs`).
+    let narrowing = if none_can_fail(filter) {
+        conjuncts(filter)
+    } else {
+        Vec::new()
+    };
+    let rows = reads.read(tree, txn, &table.name, 0, &narrowing)?;
     let mut matched = Vec::new();
     for row in rows {
         let keep = match filter {

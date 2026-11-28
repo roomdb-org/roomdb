@@ -36,10 +36,11 @@
 //! 5. Otherwise, a full scan of the table.
 //!
 //! The chosen path only narrows the rows read. The caller still evaluates the whole predicate on
-//! every row, so the result is the one a full scan gives. Two differences remain. A run-time error
-//! that the predicate would raise only on a row outside the ranges is not raised. And a serializable
-//! read records only the ranges it read, so a write elsewhere in the table no longer conflicts with
-//! it.
+//! every row, so the result is the one a full scan gives. A statement is narrowed only when no WHERE
+//! and no ON of it can fail (see `predicate_pushdown.rs`). Otherwise the caller passes no conjuncts,
+//! and every read is a full scan. That keeps a run-time error the predicate would raise on a row
+//! outside the ranges from being hidden. One difference remains: a serializable read records only the
+//! ranges it read, so a write elsewhere in the table no longer conflicts with it.
 
 use std::cmp::Ordering;
 

@@ -220,3 +220,23 @@ fn an_aggregate_is_not_known_to_be_total() {
     };
     assert!(can_fail(&aggregate));
 }
+
+#[test]
+fn none_can_fail_needs_every_expression_to_be_total() {
+    let total = binary(
+        BinaryOp::Eq,
+        column(0, DataType::Integer),
+        int(1),
+        DataType::Boolean,
+    );
+    let fallible = binary(
+        BinaryOp::Add,
+        column(0, DataType::Integer),
+        int(1),
+        DataType::Integer,
+    );
+    assert!(none_can_fail([&total]));
+    assert!(none_can_fail(std::iter::empty::<&BoundExpr>()));
+    assert!(!none_can_fail([&total, &fallible]));
+    assert!(!none_can_fail([&fallible, &total]));
+}

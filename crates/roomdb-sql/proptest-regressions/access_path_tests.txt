@@ -7,3 +7,4 @@
 cc 66f53f3090297c62d4fe3630c06c51686d8787fa604666cf8668c7fd661bf44c # shrinks to t = {0: ModelRow { a: "9007199254740993", r: "NULL", s: "NULL", u: false, f: "TRUE" }}, p = {}, statements = ["UPDATE t SET r = 2.5 WHERE 9007199254740992.0 >= t.a"]
 cc 9f877abe38977392ed5d2d92de9a5bea1b6e52c0f021fb0e2cf7ebca11a39191 # shrinks to t = {}, p = {(0, 0): "3", (0, 1): "-2"}, statements = ["SELECT * FROM p WHERE -2 <= p.v"]
 cc 284915943e17276545559ee2a199280392697e520e76b37c523aae5cf372d4c8 # shrinks to t = {0: ("-2", "NULL", "NULL", false, "TRUE")}, p = {(-2, 0): "NULL"}, statements = ["SELECT t.id, p.v FROM t LEFT JOIN p ON p.k1 = t.a WHERE p.k1 IS NULL AND (t.id < 1 OR t.id = -2)"]
+cc c3cd00dbfac98c3521cccdad9e43aac74b211684cdf8d5c88aee43655ee2c4e2 # shrinks to t = {0: ("NULL", "NULL", "''", false, "TRUE")}, p = {}, statements = ["UPDATE t SET a = a + 1 WHERE t.id = -2 AND CAST(t.s AS INTEGER) = 1"]

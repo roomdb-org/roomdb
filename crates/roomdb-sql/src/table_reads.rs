@@ -95,7 +95,8 @@ impl TableReads {
 
     /// The rows of `table`, read as relation `relation` of the statement, in primary key order. The
     /// rows returned include every row for which all of `conjuncts` are TRUE, and may include
-    /// others: the caller still applies its whole filter.
+    /// others: the caller still applies its whole filter. The caller passes no conjuncts when a WHERE
+    /// or ON of the statement can fail (see `predicate_pushdown.rs`), so every row is read then.
     ///
     /// # Errors
     ///

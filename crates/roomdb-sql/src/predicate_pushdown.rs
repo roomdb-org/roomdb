@@ -27,7 +27,9 @@
 //! fail, and only when no other predicate of the statement can fail either. A failing predicate
 //! evaluated on a row that a filter removes would have raised its error, and the filter hides it.
 //! So nothing is pushed unless every conjunct of WHERE and of every ON cannot fail (see
-//! `can_fail.rs`). When one can fail, no pushdown happens, and the statement runs as before.
+//! `can_fail.rs`). When one can fail, no pushdown happens, and the statement runs as before. Key
+//! narrowing of the same statement is gated the same way (see `predicates_cannot_fail`), so a
+//! refused statement reads every row of every table, as it did before either optimisation.
 
 use std::collections::BTreeSet;
 
@@ -36,7 +38,7 @@ use crate::ast::JoinKind;
 use crate::bound_expr::BoundExpr;
 use crate::bound_expr_kind::BoundExprKind;
 use crate::bound_from::BoundFrom;
-use crate::can_fail::can_fail;
+use crate::can_fail::none_can_fail;
 use crate::exec_join::flatten_expr;
 
 /// For each relation of `from`, base table first, the conjuncts that filter its rows as they are
@@ -48,19 +50,15 @@ pub(crate) fn pushed_predicates<'a>(
 ) -> Vec<Vec<&'a BoundExpr>> {
     let relations = from.joins.len() + 1;
     let mut pushed: Vec<Vec<&BoundExpr>> = vec![Vec::new(); relations];
+    if !predicates_cannot_fail(from, filter) {
+        return pushed;
+    }
     let where_conjuncts = conjuncts(filter);
     let on_conjuncts: Vec<Vec<&BoundExpr>> = from
         .joins
         .iter()
         .map(|join| conjuncts(Some(&join.on)))
         .collect();
-    let total = where_conjuncts
-        .iter()
-        .chain(on_conjuncts.iter().flatten())
-        .all(|conjunct| !can_fail(conjunct));
-    if !total {
-        return pushed;
-    }
     for conjunct in where_conjuncts {
         if let Some(relation) = sole_relation(conjunct)
             && !is_padded(from, relation)
@@ -84,6 +82,18 @@ pub(crate) fn pushed_predicates<'a>(
         }
     }
     pushed
+}
+
+/// Whether no WHERE and no ON of the statement can fail, so that narrowing its reads or pushing its
+/// conjuncts changes neither its results nor its errors. Both key narrowing (`exec_join.rs`) and
+/// predicate pushdown use this one gate, and it is per statement: a failing predicate on one table
+/// would otherwise be hidden by narrowing another table, since the joined rows pair every table's rows.
+pub(crate) fn predicates_cannot_fail(from: &BoundFrom, filter: Option<&BoundExpr>) -> bool {
+    none_can_fail(
+        filter
+            .into_iter()
+            .chain(from.joins.iter().map(|join| &join.on)),
+    )
 }
 
 fn push<'a>(pushed: &mut [Vec<&'a BoundExpr>], relation: usize, conjunct: &'a BoundExpr) {
