@@ -14,6 +14,10 @@ permissions:
   contents: write
   pull-requests: write
 
+concurrency:
+  group: backport-${{ github.event.pull_request.base.ref }}
+  cancel-in-progress: false
+
 jobs:
   backport:
     if: github.event.pull_request.merged == true

@@ -11,6 +11,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: publish-${{ github.event.pull_request.base.ref }}
+  cancel-in-progress: false
+
 jobs:
   publish:
     if: github.event.pull_request.merged == true && contains(github.event.pull_request.labels.*.name, 'release')

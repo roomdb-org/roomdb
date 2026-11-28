@@ -7,6 +7,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: ci-${{ github.base_ref || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   check:
     name: check and test (${{ matrix.os }})
