@@ -128,8 +128,7 @@ Tested: the power-loss harness writes overflow-sized values, about 60 per crash 
 
 Not built in M4. Each item has a git-bug ticket, labelled m4:
 
-- A Connection type, for BEGIN, COMMIT and savepoints in SQL text through the facade (e5ccfd1). Session owns a BTree by value, and the facade shares one behind a mutex.
-- Key-value writes into the table and index id-prefix ranges. Writes to the 0xff catalog prefix are refused (44a7a29, slice 43), but ordinary keys can share the id-prefix bytes of a table, and that needs a design choice. See the open ticket.
+- Key-value writes into the table and index id-prefix ranges (5a4dfcf). Writes to the 0xff catalog prefix are refused (44a7a29, slice 43), but ordinary keys can share the id-prefix bytes of a table, and that needs a design choice. See the open ticket.
 
 Built after slice 24, one git-bug ticket each:
 
@@ -146,3 +145,4 @@ Built after slice 24, one git-bug ticket each:
 - Follow-up fixes (slices 37 to 41): key narrowing is gated on fallible predicates (2c62b8b), deep FROM nesting is refused before sqlparser (fcb67f8), frame lengths are checked before allocating in reads (486627f, 6f92cd1), and constant TIMESTAMP casts narrow again (1fd3f26).
 - Key-value put and delete refuse keys that start with 0xff, returning Error::ReservedKey, through roomdb_sql::check_user_key (44a7a29, slice 43). Reads are not refused. A test shows a refused write leaves a SQL table unchanged.
 - Opaque facade result types (08b1d8f, slice 44). Output, ResultSet, Value and DataType are facade types with accessors. Output, OutputKind and DataType are non_exhaustive. The roomdb-sql types are unchanged.
+- Facade connection (e5ccfd1, slice 42). Database::connect returns a Connection that runs transaction control and savepoints in SQL text. Session state moved to SessionState in roomdb-sql, and the tree is passed per call. Tests in crates/roomdb/tests/connection.rs. Not done: a dropped Connection does not roll back its transaction (98fcc87).

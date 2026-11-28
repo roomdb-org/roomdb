@@ -358,11 +358,11 @@ fn set_transaction_snapshot_allows_write_skew_that_serializable_refuses() {
 fn set_transaction_ends_the_transaction_begin_started() {
     let (_vfs, mut session) = seeded();
     session.execute(&statement("BEGIN")).unwrap();
-    let begun = session.txn.unwrap();
+    let begun = session.state.txn.unwrap();
     session
         .execute(&statement("SET TRANSACTION ISOLATION LEVEL SNAPSHOT"))
         .unwrap();
-    let current = session.txn.unwrap();
+    let current = session.state.txn.unwrap();
     assert_ne!(begun, current);
     assert!(session.tree.rollback(begun).is_err());
     session.execute(&statement("ROLLBACK")).unwrap();

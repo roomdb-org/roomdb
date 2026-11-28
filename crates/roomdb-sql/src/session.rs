@@ -1,18 +1,19 @@
-//! A session: one database connection that runs SQL statements, with at most one open transaction.
+//! A session: one database connection that runs parsed SQL statements, with at most one open transaction.
 //!
 //! The session owns one storage handle. A statement outside an explicit transaction runs in
 //! autocommit: it gets its own serializable transaction, which commits when the statement succeeds
 //! and rolls back when it fails. BEGIN opens an explicit transaction. The statements after it run in
 //! that transaction until COMMIT or ROLLBACK ends it. Transaction control is in `session_control.rs`.
+//! The transaction state is in `session_state.rs`, which a caller can use on a tree it shares.
 
 use roomdb_common::Vfs;
-use roomdb_storage::{BTree, TxnId};
+use roomdb_storage::BTree;
 
 use crate::ast::Statement;
-use crate::savepoint_stack::SavepointStack;
 use crate::script_failure::ScriptFailure;
 use crate::session_error::SessionResult;
 use crate::session_output::SessionOutput;
+use crate::session_state::SessionState;
 
 /// One connection to a RoomDB database. It runs parsed SQL statements and owns their transactions.
 ///
@@ -48,18 +49,14 @@ use crate::session_output::SessionOutput;
 /// `session_control.rs`.
 pub struct Session<V: Vfs> {
     pub(crate) tree: BTree<V>,
-    pub(crate) txn: Option<TxnId>,
-    pub(crate) savepoints: SavepointStack,
-    /// Whether a statement has run in the open explicit transaction since BEGIN. SET TRANSACTION is
-    /// refused once it has. A statement that failed counts, since it may have read.
-    pub(crate) statement_run: bool,
+    pub(crate) state: SessionState,
 }
 
 impl<V: Vfs> std::fmt::Debug for Session<V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
             .field("in_transaction", &self.in_transaction())
-            .field("savepoints", &self.savepoints)
+            .field("savepoints", &self.state.savepoints)
             .finish_non_exhaustive()
     }
 }
@@ -69,15 +66,13 @@ impl<V: Vfs> Session<V> {
     pub fn new(tree: BTree<V>) -> Self {
         Self {
             tree,
-            txn: None,
-            savepoints: SavepointStack::default(),
-            statement_run: false,
+            state: SessionState::default(),
         }
     }
 
     /// Whether an explicit transaction is open. An autocommit statement never leaves one open.
     pub fn in_transaction(&self) -> bool {
-        self.txn.is_some()
+        self.state.in_transaction()
     }
 
     /// Runs one parsed statement and returns its output.
@@ -97,7 +92,7 @@ impl<V: Vfs> Session<V> {
     /// - [`crate::SessionError::Exec`] for a statement the executor refused or failed.
     /// - [`crate::SessionError::Storage`] for a storage failure on a transaction call.
     pub fn execute(&mut self, statement: &Statement) -> SessionResult<SessionOutput> {
-        self.dispatch(statement)
+        self.state.execute(&mut self.tree, statement)
     }
 
     /// Runs the statements of a script in order and stops at the first error.
@@ -114,47 +109,7 @@ impl<V: Vfs> Session<V> {
         &mut self,
         statements: &[Statement],
     ) -> Result<Vec<SessionOutput>, ScriptFailure> {
-        let mut outputs = Vec::with_capacity(statements.len());
-        for statement in statements {
-            match self.execute(statement) {
-                Ok(output) => outputs.push(output),
-                Err(error) => return Err(ScriptFailure { outputs, error }),
-            }
-        }
-        Ok(outputs)
-    }
-
-    /// Runs a statement that the executor runs: in the open transaction, or in autocommit.
-    pub(crate) fn run_statement(&mut self, statement: &Statement) -> SessionResult<SessionOutput> {
-        match self.txn {
-            Some(txn) => {
-                self.statement_run = true;
-                Ok(SessionOutput::Statement(crate::execute::execute(
-                    &mut self.tree,
-                    txn,
-                    statement,
-                )?))
-            }
-            None => self.autocommit(statement),
-        }
-    }
-
-    /// Runs one statement in its own serializable transaction. The transaction is recorded as the
-    /// session's transaction while it runs, so that a failure that leaves it open is visible to the
-    /// caller.
-    fn autocommit(&mut self, statement: &Statement) -> SessionResult<SessionOutput> {
-        let txn = self.tree.begin()?;
-        self.txn = Some(txn);
-        match crate::execute::execute(&mut self.tree, txn, statement) {
-            Ok(output) => {
-                self.commit()?;
-                Ok(SessionOutput::Statement(output))
-            }
-            Err(error) => {
-                self.rollback()?;
-                Err(error.into())
-            }
-        }
+        self.state.run_script(&mut self.tree, statements)
     }
 }
 

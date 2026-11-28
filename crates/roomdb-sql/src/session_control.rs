@@ -1,8 +1,8 @@
 //! Transaction control: BEGIN, SET TRANSACTION, COMMIT, ROLLBACK, SAVEPOINT, RELEASE and
 //! ROLLBACK TO.
 //!
-//! The session runs these itself. Every other statement goes to the executor through
-//! `Session::run_statement`.
+//! The session state runs these itself. Every other statement goes to the executor through
+//! `SessionState::run_statement`.
 //!
 //! # Savepoint rules
 //!
@@ -48,31 +48,35 @@
 
 use roomdb_common::Error as StorageError;
 use roomdb_common::Vfs;
-use roomdb_storage::{Isolation, TxnId};
+use roomdb_storage::{BTree, Isolation, TxnId};
 
 use crate::ast::{IsolationLevel, Statement};
-use crate::session::Session;
 use crate::session_error::{SessionError, SessionResult};
 use crate::session_output::SessionOutput;
+use crate::session_state::SessionState;
 
-impl<V: Vfs> Session<V> {
+impl SessionState {
     /// Runs transaction control, or hands any other statement to the statement path.
-    pub(crate) fn dispatch(&mut self, statement: &Statement) -> SessionResult<SessionOutput> {
+    pub(crate) fn dispatch<V: Vfs>(
+        &mut self,
+        tree: &mut BTree<V>,
+        statement: &Statement,
+    ) -> SessionResult<SessionOutput> {
         match statement {
-            Statement::Begin { isolation } => self.begin(*isolation),
-            Statement::Commit => self.commit(),
-            Statement::Rollback { savepoint: None } => self.rollback(),
+            Statement::Begin { isolation } => self.begin(tree, *isolation),
+            Statement::Commit => self.commit(tree),
+            Statement::Rollback { savepoint: None } => self.rollback(tree),
             Statement::Rollback {
                 savepoint: Some(name),
-            } => self.rollback_to(name),
+            } => self.rollback_to(tree, name),
             Statement::Savepoint { name } => {
                 if self.txn.is_some() {
                     self.statement_run = true;
                 }
-                self.savepoint(name)
+                self.savepoint(tree, name)
             }
             Statement::ReleaseSavepoint { name } => self.release(name),
-            Statement::SetTransaction { isolation } => self.set_transaction(*isolation),
+            Statement::SetTransaction { isolation } => self.set_transaction(tree, *isolation),
             Statement::CreateTable(_)
             | Statement::DropTable(_)
             | Statement::CreateIndex(_)
@@ -80,16 +84,20 @@ impl<V: Vfs> Session<V> {
             | Statement::Insert(_)
             | Statement::Update(_)
             | Statement::Delete(_)
-            | Statement::Select(_) => self.run_statement(statement),
+            | Statement::Select(_) => self.run_statement(tree, statement),
         }
     }
 
     /// BEGIN: opens the explicit transaction at the level named, or serializable by default.
-    fn begin(&mut self, isolation: Option<IsolationLevel>) -> SessionResult<SessionOutput> {
+    fn begin<V: Vfs>(
+        &mut self,
+        tree: &mut BTree<V>,
+        isolation: Option<IsolationLevel>,
+    ) -> SessionResult<SessionOutput> {
         if self.txn.is_some() {
             return Err(SessionError::TransactionAlreadyOpen);
         }
-        let txn = self.tree.begin_with(storage_level(isolation))?;
+        let txn = tree.begin_with(storage_level(isolation))?;
         self.txn = Some(txn);
         self.statement_run = false;
         Ok(SessionOutput::Begun)
@@ -97,15 +105,19 @@ impl<V: Vfs> Session<V> {
 
     /// SET TRANSACTION: replaces the open transaction, before its first statement, with one at
     /// `isolation`. See the module docs for why this is the same as beginning at that level.
-    fn set_transaction(&mut self, isolation: IsolationLevel) -> SessionResult<SessionOutput> {
+    fn set_transaction<V: Vfs>(
+        &mut self,
+        tree: &mut BTree<V>,
+        isolation: IsolationLevel,
+    ) -> SessionResult<SessionOutput> {
         let old = self.open_txn()?;
         if self.statement_run {
             return Err(SessionError::SetTransactionTooLate);
         }
-        let new = self.tree.begin_with(storage_level(Some(isolation)))?;
-        if let Err(error) = self.tree.rollback(old) {
+        let new = tree.begin_with(storage_level(Some(isolation)))?;
+        if let Err(error) = tree.rollback(old) {
             // Keep the old transaction as the open one, and drop the new one, which holds nothing.
-            let _ = self.tree.rollback(new);
+            let _ = tree.rollback(new);
             return Err(error.into());
         }
         self.txn = Some(new);
@@ -113,9 +125,10 @@ impl<V: Vfs> Session<V> {
     }
 
     /// COMMIT: makes the open transaction durable and ends it. See the module docs for the failures.
-    pub(crate) fn commit(&mut self) -> SessionResult<SessionOutput> {
+    pub(crate) fn commit<V: Vfs>(&mut self, tree: &mut BTree<V>) -> SessionResult<SessionOutput> {
         let txn = self.open_txn()?;
-        match self.tree.commit(txn) {
+        let result = tree.commit(txn);
+        match result {
             Ok(()) => {
                 self.end_transaction();
                 Ok(SessionOutput::Committed)
@@ -130,17 +143,21 @@ impl<V: Vfs> Session<V> {
     }
 
     /// ROLLBACK: undoes the open transaction and ends it. A failure leaves the transaction open.
-    pub(crate) fn rollback(&mut self) -> SessionResult<SessionOutput> {
+    pub(crate) fn rollback<V: Vfs>(&mut self, tree: &mut BTree<V>) -> SessionResult<SessionOutput> {
         let txn = self.open_txn()?;
-        self.tree.rollback(txn)?;
+        tree.rollback(txn)?;
         self.end_transaction();
         Ok(SessionOutput::RolledBack)
     }
 
     /// SAVEPOINT name: records the current mark of the open transaction under `name`.
-    fn savepoint(&mut self, name: &str) -> SessionResult<SessionOutput> {
+    fn savepoint<V: Vfs>(
+        &mut self,
+        tree: &mut BTree<V>,
+        name: &str,
+    ) -> SessionResult<SessionOutput> {
         let txn = self.open_txn()?;
-        let mark = self.tree.mark(txn)?;
+        let mark = tree.mark(txn)?;
         self.savepoints.push(name.to_owned(), mark);
         Ok(SessionOutput::Savepoint)
     }
@@ -156,11 +173,15 @@ impl<V: Vfs> Session<V> {
     /// ROLLBACK TO name: undoes the writes after the savepoint and drops the savepoints after it.
     /// Storage refuses a rollback for a reason that leaves the savepoints unchanged, so the stack is
     /// updated only after storage succeeds.
-    fn rollback_to(&mut self, name: &str) -> SessionResult<SessionOutput> {
+    fn rollback_to<V: Vfs>(
+        &mut self,
+        tree: &mut BTree<V>,
+        name: &str,
+    ) -> SessionResult<SessionOutput> {
         let txn = self.open_txn()?;
         let index = self.savepoint_index(name)?;
         let mark = self.savepoints.mark(index);
-        self.tree.rollback_to(txn, mark)?;
+        tree.rollback_to(txn, mark)?;
         self.savepoints.keep_through(index);
         Ok(SessionOutput::RolledBackTo)
     }
@@ -187,8 +208,8 @@ impl<V: Vfs> Session<V> {
     }
 }
 
-/// The storage level for the isolation named in BEGIN or SET TRANSACTION. Serializable when none is named, as the
-/// database default is.
+/// The storage level for the isolation named in BEGIN or SET TRANSACTION. Serializable when none is
+/// named, as the database default is.
 fn storage_level(isolation: Option<IsolationLevel>) -> Isolation {
     match isolation {
         None | Some(IsolationLevel::Serializable) => Isolation::Serializable,

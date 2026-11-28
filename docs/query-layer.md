@@ -21,7 +21,17 @@ The M4 status in milestones.md lists what is built.
 
 **SET TRANSACTION** (M4 slice 30). `SET TRANSACTION ISOLATION LEVEL {SERIALIZABLE | SNAPSHOT | READ COMMITTED}` sets the level of the open explicit transaction. It is allowed only before the transaction's first statement, and it overrides a level named in BEGIN. When several are given, the last one wins. After any statement it fails with `SetTransactionTooLate`, even if that statement failed, and a SAVEPOINT counts as a statement. That error does not doom the transaction, which stays open at its level. Outside an explicit transaction it fails with `NoTransaction`, since RoomDB has no warnings. The session begins a new storage transaction at the new level and rolls back the one BEGIN started, which has done nothing. So the snapshot and the age-limit clock start at the SET TRANSACTION.
 
-**Facade** (M4 slice 26). SQL runs through the public `roomdb` handles:
+**Facade** (M4 slice 26, connection in slice 42). The public crate roomdb runs SQL through Database, Transaction, Snapshot and ReadOnly.
+
+- `Database::execute` and `Transaction::execute` run each call in one transaction, and refuse transaction control in the text with `TransactionControl`.
+- Transaction control in the text runs through a `Connection`, from `Database::connect`. A Connection holds the session state for one caller: the open transaction, its savepoints and its isolation level. It passes the shared storage tree to each call and locks it for that call only. BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE, ROLLBACK TO and SET TRANSACTION work as they do in roomdb_sql::Session.
+- A Connection's execute returns one output per data statement. Control statements produce no output, so the outputs cannot be matched to statements by position. Statement indexes in errors count every statement.
+- A dropped Connection does not roll back its open transaction. The transaction keeps its locks until the database is reopened or the writer expires it for age (open ticket).
+- `Snapshot` and `ReadOnly` run SELECT only. A write is refused with `SqlErrorKind::ReadOnly` before anything runs, and `ReadOnly` takes one snapshot per call, and fails with a retryable conflict while a writer transaction is open.
+- `query(sql)` on each handle runs exactly one SELECT and returns its `ResultSet`.
+- `SqlError::is_conflict` marks retryable conflicts. `statement_index` names the failed statement.
+
+Known limits: a key-value write into the table and index id-prefix ranges is not refused (open ticket). A key that starts with `0xff` is refused with `Error::ReservedKey`.
 
 - `Transaction::execute(sql)` runs a script in the caller's transaction, at its level. Each statement is atomic; the script as a whole is not, and stops at its first failure.
 - `Database::execute(sql)` is autocommit. The script runs in one serializable transaction, and any failure rolls back the whole script, a refused commit included.
