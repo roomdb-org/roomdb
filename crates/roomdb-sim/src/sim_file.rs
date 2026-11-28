@@ -101,7 +101,13 @@ impl VfsFile for SimFile {
             for op in pending.drain(..) {
                 FileState::apply(durable, &op);
             }
-        })
+        })?;
+        let mut disk = self
+            .disk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        disk.syncs += 1;
+        Ok(())
     }
 
     fn lock(&mut self, mode: LockMode) -> io::Result<()> {

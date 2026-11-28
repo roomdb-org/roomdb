@@ -19,9 +19,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use std::sync::Arc;
+
 use roomdb_common::{Error, Result, VfsFile};
 
 use crate::ctl::Ctl;
+use crate::group_commit::GroupCommit;
 pub(crate) use crate::header::Header;
 pub(crate) use crate::limits::Limits;
 use crate::node::Node;
@@ -115,12 +118,13 @@ impl<F: VfsFile> Engine<F> {
     pub(crate) fn create(
         data: F,
         wal_files: [F; 2],
+        wal_syncs: [F; 2],
         ctl_file: F,
         page_size: usize,
         cache_pages: usize,
         limits: Limits,
     ) -> Result<Self> {
-        let wal = Wal::create(wal_files)?;
+        let wal = Wal::create(wal_files, wal_syncs)?;
         let ctl = Ctl::create(ctl_file)?;
         let header = Header {
             page_size,
@@ -161,11 +165,12 @@ impl<F: VfsFile> Engine<F> {
     pub(crate) fn open(
         data: F,
         wal_files: [F; 2],
+        wal_syncs: [F; 2],
         ctl_file: F,
         cache_pages: usize,
     ) -> Result<Self> {
         let (ctl, state) = Ctl::open(ctl_file)?;
-        let (mut wal, records) = Wal::open(wal_files, state.active)?;
+        let (mut wal, records) = Wal::open(wal_files, wal_syncs, state.active)?;
         wal.truncate_to_end()?;
         let page_size = probe_page_size(&data)?;
         let durable = wal.durable();
@@ -199,11 +204,12 @@ impl<F: VfsFile> Engine<F> {
     pub(crate) fn open_reader(
         data: F,
         wal_files: [F; 2],
+        wal_syncs: [F; 2],
         ctl_file: F,
         cache_pages: usize,
     ) -> Result<Self> {
         let (ctl, state) = Ctl::open(ctl_file)?;
-        let wal = Wal::open_reader(wal_files, state.active)?;
+        let wal = Wal::open_reader(wal_files, wal_syncs, state.active)?;
         let page_size = probe_page_size(&data)?;
         let durable = wal.durable();
         let scanned = wal.base();
@@ -641,14 +647,43 @@ impl<F: VfsFile> Engine<F> {
         Ok(id)
     }
 
-    /// Commits a transaction. Returns once its records are durable in the log.
+    /// Commits a transaction and syncs the log before it returns, with the caller holding the
+    /// engine. The engine's own transactions (purge, trimming) commit this way.
     pub(crate) fn commit(&mut self, txn: TxnId) -> Result<()> {
+        self.commit_append(txn)?;
+        self.wal.flush()?;
+        self.pager.set_durable(self.wal.durable());
+        self.pager.trim()
+    }
+
+    /// Appends a transaction's `Commit` record and ends the transaction in memory. The record is
+    /// not yet durable: the caller waits on [`Engine::commit_group`] for that. Returns the LSN
+    /// just past the record, which is the point the wait must reach.
+    pub(crate) fn commit_append(&mut self, txn: TxnId) -> Result<Lsn> {
         let last = self.last_of(txn)?;
         let commit_lsn = self.wal.append(&Record::Commit { txn, prev: last })?;
-        self.wal.flush()?;
         self.txns.remove(&txn);
         self.commits.insert(txn, commit_lsn);
-        self.pager.set_durable(self.wal.durable());
+        Ok(self.wal.end())
+    }
+
+    /// Fails if an earlier log sync failed. A commit checks this before it appends.
+    pub(crate) fn check_log(&self) -> Result<()> {
+        self.wal.group().check()
+    }
+
+    /// The group that shares log syncs. See [`GroupCommit`].
+    pub(crate) fn commit_group(&self) -> Arc<GroupCommit<F>> {
+        self.wal.group()
+    }
+
+    /// Records below this LSN are durable.
+    pub(crate) fn durable(&self) -> Lsn {
+        self.wal.durable()
+    }
+
+    /// Drops clean pages the cache no longer needs. Called once a commit is durable.
+    pub(crate) fn trim_pages(&mut self) -> Result<()> {
         self.pager.trim()
     }
 

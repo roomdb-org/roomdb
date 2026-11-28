@@ -42,7 +42,8 @@ pub fn scan_log(bytes: &[u8]) -> Result<usize> {
     let mut first = vfs.create("log-a")?;
     first.write_at(bytes, 0)?;
     let second = vfs.create("log-b")?;
-    let (wal, records) = Wal::open([first, second], 0)?;
+    let syncs = [vfs.open("log-a")?, vfs.open("log-b")?];
+    let (wal, records) = Wal::open([first, second], syncs, 0)?;
     let reread = wal.read_range(wal.base(), wal.end())?;
     assert_eq!(
         reread, records,
@@ -62,13 +63,15 @@ pub fn read_records_singly(bytes: &[u8]) -> Result<()> {
     let mut first = scan_vfs.create("log-a")?;
     first.write_at(bytes, 0)?;
     let second = scan_vfs.create("log-b")?;
-    let scan = Wal::open([first, second], 0);
+    let syncs = [scan_vfs.open("log-a")?, scan_vfs.open("log-b")?];
+    let scan = Wal::open([first, second], syncs, 0);
 
     let reader_vfs = SimVfs::new();
     let mut first = reader_vfs.create("log-a")?;
     first.write_at(bytes, 0)?;
     let second = reader_vfs.create("log-b")?;
-    let reader = Wal::open_reader([first, second], 0)?;
+    let syncs = [reader_vfs.open("log-a")?, reader_vfs.open("log-b")?];
+    let reader = Wal::open_reader([first, second], syncs, 0)?;
     let direct = reader.record_in(0, reader.base()).ok();
 
     // A scan that refuses the log, for example on an overflowing base LSN, has no records to

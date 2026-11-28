@@ -20,6 +20,8 @@ pub(crate) struct DiskState {
     pub(crate) clock_nanos: u64,
     /// Mutating operations that have succeeded. See [`SimVfs::mutating_ops`].
     pub(crate) mutating_ops: u64,
+    /// Syncs that have succeeded. See [`SimVfs::syncs`].
+    pub(crate) syncs: u64,
     /// Armed fault: how many more mutating operations may succeed before the next one fails.
     /// `None` when no fault is armed. See [`SimVfs::fail_after`].
     pub(crate) fail_budget: Option<u64>,

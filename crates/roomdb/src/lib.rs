@@ -73,6 +73,19 @@ pub(crate) fn lock<V: Vfs>(tree: &Mutex<BTree<V>>) -> MutexGuard<'_, BTree<V>> {
     tree.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Commits `txn` on `tree` and returns once its commit is durable. The tree lock is held only to
+/// append the commit record and to publish it. The wait for the log sync runs without the lock, so
+/// commits that arrive together share one sync (see `GroupCommit` in roomdb-storage).
+pub(crate) fn commit_txn<V: Vfs>(tree: &Mutex<BTree<V>>, txn: roomdb_storage::TxnId) -> Result<()> {
+    let (end, group) = {
+        let mut tree = lock(tree);
+        let end = tree.commit_begin(txn)?;
+        (end, tree.commit_group())
+    };
+    group.wait_durable(end)?;
+    lock(tree).commit_finish()
+}
+
 mod connection;
 mod database;
 mod options;

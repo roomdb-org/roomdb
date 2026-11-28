@@ -3806,7 +3806,8 @@ pub(crate) mod power {
             let vfs = SimVfs::new();
             let files = [vfs.create("log-a").unwrap(), vfs.create("log-b").unwrap()];
             vfs.sync_dir(".").unwrap();
-            let mut wal = Wal::create(files).unwrap();
+            let syncs = [vfs.open("log-a").unwrap(), vfs.open("log-b").unwrap()];
+            let mut wal = Wal::create(files, syncs).unwrap();
             let lsns: Vec<u64> = (1..=4u64)
                 .map(|txn| wal.append(&Record::Begin { txn }).unwrap())
                 .collect();
@@ -3817,7 +3818,8 @@ pub(crate) mod power {
             vfs.crash(CrashMode::DropUnsynced);
 
             let files = [vfs.open("log-a").unwrap(), vfs.open("log-b").unwrap()];
-            let (_, records) = Wal::open(files, target).unwrap();
+            let syncs = [vfs.open("log-a").unwrap(), vfs.open("log-b").unwrap()];
+            let (_, records) = Wal::open(files, syncs, target).unwrap();
             assert_eq!(
                 records,
                 vec![
@@ -6266,4 +6268,241 @@ pub(crate) fn a_stale_mark_never_undoes_writes_before_it() {
     tree.check().unwrap();
     tree.commit(txn).unwrap();
     assert_eq!(tree.entries().unwrap(), base_plus(&[(b"w0", b"kept")]));
+}
+
+// ---- Group commit ---------------------------------------------------------------------------
+//
+// `commit_begin` appends a commit record and ends the transaction. The commit is durable once
+// `commit_group().wait_durable` returns, and `commit_finish` follows it. These tests drive the
+// steps from one thread, so the order of appends and waits is chosen exactly and the simulator
+// stays deterministic. Concurrent sharing of a sync is covered by the facade's threaded tests.
+
+/// Keys written by transaction `n`. Three keys per transaction, so a commit that is partly applied
+/// shows as a partial set.
+fn group_keys(n: u64) -> [Vec<u8>; 3] {
+    [
+        format!("g{n:06}-a").into_bytes(),
+        format!("g{n:06}-b").into_bytes(),
+        format!("g{n:06}-c").into_bytes(),
+    ]
+}
+
+/// Writes transaction `n`'s three keys inside `txn`.
+fn group_write(tree: &mut BTree<SimVfs>, txn: TxnId, n: u64) {
+    for (i, key) in group_keys(n).iter().enumerate() {
+        tree.put(txn, key, format!("v{n}-{i}").as_bytes()).unwrap();
+    }
+}
+
+/// The transaction number behind a key written by [`group_write`].
+fn group_txn_of(key: &[u8]) -> u64 {
+    std::str::from_utf8(&key[1..7]).unwrap().parse().unwrap()
+}
+
+/// Counts the keys of each transaction number present in the tree.
+fn group_present(tree: &mut BTree<SimVfs>) -> BTreeMap<u64, usize> {
+    let mut count = BTreeMap::new();
+    for (key, _) in tree.entries().unwrap() {
+        *count.entry(group_txn_of(&key)).or_insert(0) += 1;
+    }
+    count
+}
+
+#[test]
+fn commits_whose_wait_returned_ok_survive_a_crash_and_later_ones_are_lost_whole() {
+    let vfs = SimVfs::new();
+    let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+    // Three commits appended, then one wait that syncs them all.
+    let mut waited = Vec::new();
+    for n in 0..3 {
+        let txn = tree.begin().unwrap();
+        group_write(&mut tree, txn, n);
+        waited.push((n, tree.commit_begin(txn).unwrap()));
+    }
+    let group = tree.commit_group();
+    for &(_, end) in &waited {
+        group.wait_durable(end).unwrap();
+    }
+    tree.commit_finish().unwrap();
+    // Two more commits, appended after the last sync and never waited for.
+    for n in 3..5 {
+        let txn = tree.begin().unwrap();
+        group_write(&mut tree, txn, n);
+        tree.commit_begin(txn).unwrap();
+    }
+    drop(group);
+    std::mem::forget(tree);
+    vfs.crash(CrashMode::DropUnsynced);
+
+    let mut tree = BTree::open(&vfs, PATH, 8).unwrap();
+    let present = group_present(&mut tree);
+    for n in 0..3 {
+        assert_eq!(
+            present.get(&n),
+            Some(&3),
+            "commit {n} returned Ok and must survive"
+        );
+    }
+    assert_eq!(
+        present.get(&3).or(present.get(&4)),
+        None,
+        "commits never waited for are not durable after a power loss with no later sync"
+    );
+    tree.check().unwrap();
+}
+
+#[test]
+fn commits_that_wait_together_share_one_sync() {
+    let vfs = SimVfs::new();
+    let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+    let mut ends = Vec::new();
+    for n in 0..3 {
+        let txn = tree.begin().unwrap();
+        group_write(&mut tree, txn, n);
+        ends.push(tree.commit_begin(txn).unwrap());
+    }
+    let before = vfs.syncs();
+    let group = tree.commit_group();
+    for &end in ends.iter().rev() {
+        group.wait_durable(end).unwrap();
+        tree.commit_finish().unwrap();
+    }
+    assert_eq!(
+        vfs.syncs() - before,
+        1,
+        "three commits appended before the first wait share one log sync"
+    );
+
+    // Commits that do not overlap cost one sync each, as before.
+    let before = vfs.syncs();
+    for n in 3..6 {
+        let txn = tree.begin().unwrap();
+        group_write(&mut tree, txn, n);
+        tree.commit(txn).unwrap();
+    }
+    assert_eq!(vfs.syncs() - before, 3);
+}
+
+#[test]
+fn a_failed_log_sync_refuses_every_later_commit() {
+    let vfs = SimVfs::new();
+    let mut tree = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+    let txn = tree.begin().unwrap();
+    group_write(&mut tree, txn, 0);
+    let end = tree.commit_begin(txn).unwrap();
+    vfs.fail_after(0);
+    assert!(tree.commit_group().wait_durable(end).is_err());
+    vfs.clear_fault();
+    let txn = tree.begin().unwrap();
+    group_write(&mut tree, txn, 1);
+    assert!(
+        tree.commit_begin(txn).is_err(),
+        "after a failed sync no commit may start"
+    );
+}
+
+/// One step of the group-commit model.
+#[derive(Debug, Clone)]
+enum GroupOp {
+    /// Begins a transaction.
+    Begin,
+    /// Writes one transaction's keys. The index picks among the open transactions.
+    Write(usize),
+    /// Appends the commit record of an open transaction, without waiting for its sync.
+    CommitBegin(usize),
+    /// Waits for one appended commit, then finishes it.
+    Wait(usize),
+    Checkpoint,
+    Crash(Pick),
+}
+
+fn group_op() -> impl Strategy<Value = GroupOp> {
+    prop_oneof![
+        3 => Just(GroupOp::Begin),
+        4 => (0usize..8).prop_map(GroupOp::Write),
+        3 => (0usize..8).prop_map(GroupOp::CommitBegin),
+        4 => (0usize..8).prop_map(GroupOp::Wait),
+        1 => Just(GroupOp::Checkpoint),
+        1 => pick().prop_map(GroupOp::Crash),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+
+    /// Model. A commit whose wait returned Ok must be present after any crash. A commit that was
+    /// appended but not waited for is all or nothing. A transaction still open at the crash is
+    /// absent. Checkpoints may run with appended commits in flight.
+    #[test]
+    fn group_commits_match_the_model_across_crashes(
+        ops in prop::collection::vec(group_op(), 1..200),
+        cache in 2usize..=6,
+    ) {
+        let vfs = SimVfs::new();
+        let mut tree = BTree::create(&vfs, PATH, PAGE, cache).unwrap();
+        // Open transactions, as (id, number).
+        let mut open: Vec<(TxnId, u64)> = Vec::new();
+        // Commits appended but not yet waited for, as (number, end).
+        let mut pending: Vec<(u64, u64)> = Vec::new();
+        // Commits whose wait returned Ok, which must survive.
+        let mut confirmed: Vec<u64> = Vec::new();
+        // Transactions that wrote keys. An empty transaction leaves nothing to count.
+        let mut written: Vec<u64> = Vec::new();
+        let mut next = 0u64;
+
+        for op in ops {
+            match op {
+                GroupOp::Begin => {
+                    if open.len() < 4 {
+                        let txn = tree.begin().unwrap();
+                        open.push((txn, next));
+                        next += 1;
+                    }
+                }
+                GroupOp::Write(i) => {
+                    if !open.is_empty() {
+                        let (txn, n) = open[i % open.len()];
+                        group_write(&mut tree, txn, n);
+                        written.push(n);
+                    }
+                }
+                GroupOp::CommitBegin(i) => {
+                    if !open.is_empty() {
+                        let (txn, n) = open.remove(i % open.len());
+                        let end = tree.commit_begin(txn).unwrap();
+                        pending.push((n, end));
+                    }
+                }
+                GroupOp::Wait(i) => {
+                    if !pending.is_empty() {
+                        let (n, end) = pending.remove(i % pending.len());
+                        tree.commit_group().wait_durable(end).unwrap();
+                        tree.commit_finish().unwrap();
+                        confirmed.push(n);
+                    }
+                }
+                GroupOp::Checkpoint => tree.checkpoint().unwrap(),
+                GroupOp::Crash(p) => {
+                    std::mem::forget(tree);
+                    vfs.crash(p.mode());
+                    tree = BTree::open(&vfs, PATH, cache).unwrap();
+                    let present = group_present(&mut tree);
+                    for &n in confirmed.iter().filter(|n| written.contains(n)) {
+                        prop_assert_eq!(present.get(&n).copied(), Some(3), "waited commit {} lost", n);
+                    }
+                    for (&n, &count) in &present {
+                        let known = confirmed.contains(&n) || pending.iter().any(|&(p, _)| p == n);
+                        prop_assert!(known, "transaction {} was never committed but has {} keys", n, count);
+                        prop_assert_eq!(count, 3, "commit {} is partly applied", n);
+                        prop_assert!(written.contains(&n));
+                    }
+                    tree.check().unwrap();
+                    // What survived is now the committed state; the rest is gone for good.
+                    confirmed = present.keys().copied().collect();
+                    open.clear();
+                    pending.clear();
+                }
+            }
+        }
+    }
 }
