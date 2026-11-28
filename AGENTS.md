@@ -46,7 +46,7 @@ Files for one database at `path`: `path` (data), `path-wal` and `path-wal-b` (tw
 the active one is named by the control file), `path-ctl` (control file), `path-lock` (write
 lease), `path-shm` (coordination region), and `path-slot-N` for N in 0..64. Each open handle holds
 one lock, on its own slot file. A handle opens another slot file only to claim it or to probe its
-liveness, so a reader holds about five files. At most 64 handles can be open at once per database,
+liveness, so a reader holds about seven files (the group-commit sync handles add two). At most 64 handles can be open at once per database,
 and a 65th fails with `TooManyProcesses`.
 
 Mechanisms the code relies on:
@@ -81,7 +81,7 @@ Mechanisms the code relies on:
 - **Commits.** Commit only when the user asks. Use the message format
   `M<n> (slice N): summary`, with a body that says what changed and what is not tested. Number
   slices from the last commit in `git log`. End each message with
-  `Co-Authored-By: Claude <noreply@anthropic.com>`.
+  `Co-Authored-By: <the model that wrote the commit> <noreply@anthropic.com>`.
 - **Milestones.** Names used in commit messages: M1 is storage, M2 is the WAL and recovery, M3 is MVCC and concurrency, and M4 is SQL.
   Each slice is committed separately when asked.
 - **Design doc.** When a decision changes, update the doc in the same pass. Progress, meaning what
