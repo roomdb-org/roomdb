@@ -375,52 +375,43 @@ fn mutated_seed() -> impl Strategy<Value = String> {
         .prop_map(|(seed, edits)| mutate(seed, &edits))
 }
 
-/// How deep the generator nests a FROM-clause shape (a derived table, or parentheses around a
-/// table). In a debug build, sqlparser spends about 120 KB of stack per level on this path, so
-/// 17 parenthesized tables or 20 derived tables overflow a 2 MB test thread before sqlparser's
-/// recursion limit refuses them. A release build refuses them with "nested too deeply"; see
-/// `deep_from_nesting_is_refused_in_release`. That overflow is an abort inside sqlparser, not a
-/// panic, so it cannot be caught, and the generator stays below it.
-const MAX_FROM_NESTING: usize = 10;
-
 /// Deep nesting: parentheses, prefix operators, scalar subqueries, EXISTS, CASE, function calls,
-/// long operator chains, and (to [`MAX_FROM_NESTING`]) FROM-clause nesting. sqlparser's
-/// recursion limit and the lowering depth limit should refuse the deep ones with an error.
+/// long operator chains, and FROM-clause nesting (derived tables and parenthesized tables). The
+/// table nesting limit refuses deep FROM-clause nesting before sqlparser sees it, so a debug build
+/// does not overflow its stack. sqlparser's recursion limit and the lowering depth limit refuse
+/// the rest with an error.
 fn deep_nesting() -> impl Strategy<Value = String> {
-    (0usize..10, 1usize..300).prop_map(|(shape, depth)| {
-        let from_depth = depth % (MAX_FROM_NESTING + 1);
-        match shape {
-            0 => format!("SELECT {}1{}", "(".repeat(depth), ")".repeat(depth)),
-            1 => format!("SELECT {}TRUE", "NOT ".repeat(depth)),
-            2 => format!("SELECT {}1", "- ".repeat(depth)),
-            3 => format!("SELECT {}1{}", "(SELECT ".repeat(depth), ")".repeat(depth)),
-            4 => format!(
-                "SELECT 1 WHERE {}TRUE{}",
-                "EXISTS (SELECT 1 WHERE ".repeat(depth),
-                ")".repeat(depth)
-            ),
-            5 => format!(
-                "SELECT {}1{}",
-                "CASE WHEN TRUE THEN ".repeat(depth),
-                " END".repeat(depth)
-            ),
-            6 => format!(
-                "SELECT {}age{} FROM users",
-                "ABS(".repeat(depth),
-                ")".repeat(depth)
-            ),
-            7 => format!("SELECT 1{}", " + 1".repeat(depth * 4)),
-            8 => format!(
-                "SELECT * FROM {}users{}",
-                "(SELECT * FROM ".repeat(from_depth),
-                ") AS s".repeat(from_depth)
-            ),
-            _ => format!(
-                "SELECT * FROM {}users{}",
-                "(".repeat(from_depth),
-                ")".repeat(from_depth)
-            ),
-        }
+    (0usize..10, 1usize..300).prop_map(|(shape, depth)| match shape {
+        0 => format!("SELECT {}1{}", "(".repeat(depth), ")".repeat(depth)),
+        1 => format!("SELECT {}TRUE", "NOT ".repeat(depth)),
+        2 => format!("SELECT {}1", "- ".repeat(depth)),
+        3 => format!("SELECT {}1{}", "(SELECT ".repeat(depth), ")".repeat(depth)),
+        4 => format!(
+            "SELECT 1 WHERE {}TRUE{}",
+            "EXISTS (SELECT 1 WHERE ".repeat(depth),
+            ")".repeat(depth)
+        ),
+        5 => format!(
+            "SELECT {}1{}",
+            "CASE WHEN TRUE THEN ".repeat(depth),
+            " END".repeat(depth)
+        ),
+        6 => format!(
+            "SELECT {}age{} FROM users",
+            "ABS(".repeat(depth),
+            ")".repeat(depth)
+        ),
+        7 => format!("SELECT 1{}", " + 1".repeat(depth * 4)),
+        8 => format!(
+            "SELECT * FROM {}users{}",
+            "(SELECT * FROM ".repeat(depth),
+            ") AS s".repeat(depth)
+        ),
+        _ => format!(
+            "SELECT * FROM {}users{}",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        ),
     })
 }
 
