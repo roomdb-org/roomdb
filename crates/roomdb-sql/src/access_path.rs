@@ -361,7 +361,7 @@ fn column_of(expr: &BoundExpr, relation: usize) -> Option<usize> {
 }
 
 /// Whether `expr` has no column reference and no aggregate, so it has one value for every row.
-fn is_constant(expr: &BoundExpr) -> bool {
+pub(crate) fn is_constant(expr: &BoundExpr) -> bool {
     match &expr.kind {
         BoundExprKind::Column { .. } | BoundExprKind::Aggregate { .. } => false,
         BoundExprKind::Literal(_) => true,

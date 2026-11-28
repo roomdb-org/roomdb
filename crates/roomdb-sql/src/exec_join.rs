@@ -16,9 +16,14 @@
 //! - The base table: the conjuncts of WHERE.
 //! - A table joined by INNER JOIN: the conjuncts of WHERE and of its own ON. A joined row that
 //!   fails either is never kept, and the table's columns in a kept row are never NULL padding.
-//! - A table joined by LEFT JOIN: none. A WHERE conjunct on it also sees the NULL padding of a left
-//!   row with no match, so narrowing its read would change which left rows are padded. Its ON could
-//!   narrow it, but that is not done.
+//! - A table joined by LEFT JOIN: the conjuncts of its own ON that refer to it only, when the
+//!   predicates are allowed (see below). A WHERE conjunct on it is never used, since it also sees
+//!   the NULL padding of a left row with no match.
+//!
+//! Predicate pushdown (see `predicate_pushdown.rs`) also filters each read's rows by the
+//! single-relation conjuncts that are valid for that relation, so the nested loop sees fewer rows.
+//! It runs only when no conjunct of WHERE or of an ON can fail. Constant subexpressions are folded
+//! before the statement runs (see `constant_fold.rs`).
 
 use roomdb_common::Vfs;
 use roomdb_storage::{BTree, TxnId};
@@ -36,6 +41,7 @@ use crate::bound_select_item::BoundSelectItem;
 use crate::bound_when::BoundWhen;
 use crate::eval::{eval, is_true};
 use crate::exec_error::ExecResult;
+use crate::predicate_pushdown::{over_table_row, pushed_predicates};
 use crate::table_reads::TableReads;
 use crate::value::Value;
 
@@ -69,24 +75,37 @@ pub(crate) fn join_rows<V: Vfs>(
 ) -> ExecResult<Vec<Vec<Value>>> {
     let offsets = offsets(from);
     let where_conjuncts = conjuncts(filter);
+    let relations = from.joins.len() + 1;
+    // The predicates pushed into each relation's rows, in each relation's own numbering. Empty
+    // when pushdown is off or the gate refuses (see `predicate_pushdown.rs`).
+    let pushed = if reads.pushes_predicates() {
+        pushed_predicates(from, filter)
+    } else {
+        vec![Vec::new(); relations]
+    };
     let mut rows = reads.read(tree, txn, &from.base.table.name, 0, &where_conjuncts)?;
+    rows = reads.filter_pushed(
+        &from.base.table.name,
+        rows,
+        &over_table_row(&pushed[0], relations),
+    )?;
     // Read every joined table first, so each one is read even when no row reaches it.
     let mut right_tables = Vec::with_capacity(from.joins.len());
     for (position, join) in from.joins.iter().enumerate() {
+        let relation = position + 1;
         let narrowing: Vec<&BoundExpr> = match join.kind {
             JoinKind::Inner => where_conjuncts
                 .iter()
                 .copied()
                 .chain(conjuncts(Some(&join.on)))
                 .collect(),
-            JoinKind::Left => Vec::new(),
+            JoinKind::Left => pushed[relation].clone(),
         };
-        right_tables.push(reads.read(
-            tree,
-            txn,
+        let read = reads.read(tree, txn, &join.relation.table.name, relation, &narrowing)?;
+        right_tables.push(reads.filter_pushed(
             &join.relation.table.name,
-            position + 1,
-            &narrowing,
+            read,
+            &over_table_row(&pushed[relation], relations),
         )?);
     }
     for (join, right_rows) in from.joins.iter().zip(&right_tables) {

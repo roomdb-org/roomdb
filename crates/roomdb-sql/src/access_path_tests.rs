@@ -435,7 +435,7 @@ fn join_reads_narrow_the_base_and_inner_joined_tables() {
 }
 
 #[test]
-fn a_left_joined_table_is_never_narrowed() {
+fn a_left_joined_table_is_narrowed_only_by_its_own_on() {
     let (_vfs, mut tree) = fixture();
     let (result, log) = traced(
         &mut tree,
@@ -457,7 +457,12 @@ fn a_left_joined_table_is_never_narrowed() {
             Excluded(vec![int(4)])
         )])
     );
-    assert_eq!(log[1], ("p".to_owned(), AccessPath::FullScan, 6));
+    // The ON conjunct p.k1 = 1 narrows p to its three rows. The WHERE conjunct p.k1 IS NULL does
+    // not narrow it, since WHERE sees the NULL padding of a LEFT JOIN.
+    assert_eq!(
+        log[1],
+        ("p".to_owned(), pk(vec![KeyRange::equal(vec![int(1)])]), 3)
+    );
 }
 
 // The model: every statement runs on two copies of one database, once with access paths and once
