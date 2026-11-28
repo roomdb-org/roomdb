@@ -1,0 +1,17 @@
+# Durability and recovery
+
+A write-ahead log (WAL) with ARIES-style recovery makes commits durable and crashes recoverable. The rule: no dirty page reaches disk before the WAL records describing it, and no commit is acknowledged before its commit record is fsynced.
+
+- **WAL format**` as built: two log files, the active one named by the control file. Each frame is len u32, crc32c u32, then the payload. An LSN is the byte position in the log. The 64 MiB segments and the record layout above are not built`.
+- **Logging style** as built: physical byte-range records with before and after images (M2 decision). Key operations are also logged logically, and undo runs the inverse key operation. Compensation log records (CLRs) mark finished undos.
+- **Group commit**: not built. Each commit pays its own fsync.
+- **Checkpoints** as built: no steal, so the data file changes only at checkpoints. A checkpoint copies the live log tail into the inactive one of two log files, then the control file names it. The copy costs no more than the span it cuts away.
+- **Torn pages**: page checksums detect them; full-page images are logged on the first write after each checkpoint.
+
+**Platforms**: Linux is the tier-1 durability target (`fdatasync`). macOS uses `fcntl(F_FULLFSYNC)`, because plain `fsync` there does not flush the drive cache. Windows comes later behind the `Vfs` trait.
+
+**Recovery on startup**
+
+1. Analysis: scan from the last checkpoint to rebuild the dirty page table and the set of losing transactions.
+2. Redo: replay every record whose LSN is newer than the page LSN, restoring the state at crash time.
+3. Undo: roll back losers in reverse LSN order, writing CLRs so a crash during recovery is safe.

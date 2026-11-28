@@ -1,0 +1,21 @@
+# Query layer
+
+v1 supports a pragmatic SQL subset, executed by a Volcano-style iterator pipeline. Vectorized execution can come later without changing the planner interface. As built, the executor is not a pipeline: each statement reads its rows into memory, then filters, groups, sorts and projects them in turn.
+
+The M4 status in milestones.md lists what is built. Parts of the subset below are not built yet: joins, TIMESTAMP, SET TRANSACTION, the SET DEFAULT foreign key action, and the planner.
+
+**SQL subset (v1)**
+
+- DDL: `CREATE/DROP TABLE`, `CREATE/DROP INDEX`, constraints (PK, UNIQUE, NOT NULL, FK, CHECK).
+- DML: `INSERT`, `UPDATE`, `DELETE`, `SELECT` with `WHERE`, `JOIN` (inner/left), `GROUP BY`, `ORDER BY`, `LIMIT`, aggregates.
+- Transactions: `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT, SET TRANSACTION ISOLATION LEVEL. REPEATABLE READ and READ UNCOMMITTED are refused by name`.
+- Types: `INTEGER` (i64), `REAL` (f64), `TEXT`, `BLOB`, `BOOLEAN`, `TIMESTAMP`, `NULL`.
+
+**Pipeline**
+
+1. Parse: `sqlparser-rs` into an AST, using a custom RoomDB dialect and an exact pinned version, then lowered into RoomDB's own smaller AST so upstream breaking changes stay inside one module. Built as roomdb-sql (M4 slice 1), with identifiers folded to lowercase unless quoted. Refused by name: 1abc, 0x1F, 0o17, 0b101 and ORDER BY ALL. HAVING, DISTINCT, OFFSET, IN, BETWEEN, CASE and CAST are supported (M4 slice 17). LIKE and string aliases stay refused.
+2. Bind: resolve names and types against the catalog. Built.
+3. Plan: logical plan, rule-based rewrites (predicate pushdown, constant folding), then index selection. Not built: every read scans the whole table in primary key order, then filters.
+4. Execute: physical operators (SeqScan, IndexScan, Filter, Project, NestedLoopJoin, HashJoin, Sort, HashAggregate, Insert/Update/Delete) pulled via `next()`.
+
+**Catalog**: system tables (`rdb_tables`, `rdb_columns`, `rdb_indexes`) stored as ordinary B+trees, so DDL is transactional too. As built, there are no separate system trees. Catalog rows live in the data tree under keys that start with the reserved byte `0xff`, with a tag byte for tables and indexes (`catalog_key.rs`). They are read and written through the transaction like any other key, so DDL is transactional, and a snapshot sees the catalog as it was when it began. Table rows and index entries are key ranges in the same tree, each under a 4-byte id prefix.
