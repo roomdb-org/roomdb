@@ -1,0 +1,1 @@
+INSERT INTO users VALUES (1, 'a', 30, TRUE, 1.5)

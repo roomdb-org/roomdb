@@ -1,0 +1,1 @@
+SELECT id FROM probe WHERE n = 0 OR t IS NULL

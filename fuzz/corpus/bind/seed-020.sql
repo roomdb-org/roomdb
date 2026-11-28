@@ -1,0 +1,1 @@
+CREATE TABLE t (b TEXT REFERENCES tags(label), c INTEGER CHECK (c > 0), UNIQUE (b, c))

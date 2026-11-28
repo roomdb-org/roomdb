@@ -132,7 +132,7 @@ Not built in M4. Each item has a git-bug ticket, labelled m4:
 - A Connection type, for BEGIN, COMMIT and savepoints in SQL text through the facade. Session owns a BTree by value, and the facade shares one behind a mutex. No ticket yet.
 - Refusing key-value writes into the SQL keyspace, and opaque facade result types. No ticket yet.
 - The SET DEFAULT foreign key action (da6cb0b).
-- Parser fuzzing (7db1f59).
+- A libFuzzer run of the parser fuzz targets (7db1f59). The targets and a stable proptest fuzz suite are built (slice 32), but cargo-fuzz is not installed here, so the targets have not been built or run. A debug-only stack overflow inside sqlparser on deep FROM nesting is not guarded. See testing-strategy.md.
 
 Built after slice 24, one git-bug ticket each:
 
