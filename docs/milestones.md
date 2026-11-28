@@ -128,7 +128,6 @@ Tested: the power-loss harness writes overflow-sized values, about 60 per crash 
 
 Not built in M4. Each item has a git-bug ticket, labelled m4:
 
-- Predicate pushdown and constant folding (3743134).
 - A Connection type, for BEGIN, COMMIT and savepoints in SQL text through the facade. Session owns a BTree by value, and the facade shares one behind a mutex. No ticket yet.
 - Refusing key-value writes into the SQL keyspace, and opaque facade result types. No ticket yet.
 - A libFuzzer run of the parser fuzz targets (7db1f59). The targets and a stable proptest fuzz suite are built (slice 32), but cargo-fuzz is not installed here, so the targets have not been built or run. A debug-only stack overflow inside sqlparser on deep FROM nesting is not guarded. See testing-strategy.md.
@@ -143,3 +142,4 @@ Built after slice 24, one git-bug ticket each:
 - INNER and LEFT joins (80de53b, slice 25), as a nested-loop join. See query-layer.md, Joins.
 - Column DEFAULT and the SET DEFAULT foreign key action (da6cb0b, slice 31). The catalog format is now version 4, and older catalogs are refused.
 - Access-path selection (0a0740f, slice 33). SELECT, UPDATE and DELETE read only the primary key or index ranges that WHERE allows, for equality, range, BETWEEN, IN and IS NULL on constants. Serializable reads record only the ranges they read, so writes outside them no longer conflict. See query-layer.md, step 3.
+- Constant folding and predicate pushdown (1ab5692, slice 35). Constants fold once per statement, and single-relation conjuncts filter join inputs when valid. Pushdown is refused for a WHERE conjunct on a LEFT-joined table, and for any statement whose WHERE or ON can fail. See query-layer.md, step 3.

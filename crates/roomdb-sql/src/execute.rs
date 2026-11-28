@@ -6,6 +6,7 @@ use roomdb_storage::{BTree, TxnId};
 
 use crate::ast::Statement;
 use crate::bound_statement::BoundStatement;
+use crate::constant_fold::fold_statement;
 use crate::exec_ddl;
 use crate::exec_delete;
 use crate::exec_error::{ExecError, ExecResult};
@@ -94,6 +95,15 @@ use crate::table_reads::TableReads;
 /// row outside the ranges is not raised. A serializable transaction records only the ranges and
 /// rows it read.
 ///
+/// # Constant folding and predicate pushdown
+///
+/// Before a statement runs, each constant subexpression is evaluated once and replaced by its value
+/// (`constant_fold.rs`). A constant that fails is left in place, so its error is raised where it
+/// was before. For a SELECT with joins, a WHERE or ON conjunct that refers to one relation filters
+/// that relation's rows before the join, when it is valid for that relation (`predicate_pushdown.rs`).
+/// Nothing is pushed into a LEFT JOIN's padded relation, and nothing is pushed at all unless no
+/// conjunct of WHERE or of any ON can fail (`can_fail.rs`).
+///
 /// # Errors
 ///
 /// - [`ExecError::Bind`] for a name that does not exist, a type mismatch, a duplicate, or a
@@ -118,7 +128,13 @@ pub(crate) fn execute_with<V: Vfs>(
     statement: &Statement,
     reads: &mut TableReads,
 ) -> ExecResult<Output> {
-    match bind_statement(tree, txn, statement)? {
+    let bound = bind_statement(tree, txn, statement)?;
+    let bound = if reads.folds_constants() {
+        fold_statement(bound)
+    } else {
+        bound
+    };
+    match bound {
         BoundStatement::Select(select) => {
             exec_select::select(tree, txn, &select, reads).map(Output::Rows)
         }
@@ -186,7 +202,7 @@ fn atomically<V: Vfs, T>(
 ///
 /// A catalog read that fails looks like a missing name to the binder, so the storage error is
 /// reported first when there is one.
-fn bind_statement<V: Vfs>(
+pub(crate) fn bind_statement<V: Vfs>(
     tree: &mut BTree<V>,
     txn: TxnId,
     statement: &Statement,

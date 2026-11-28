@@ -1,0 +1,74 @@
+//! Whether evaluating an expression can fail at run time.
+//!
+//! A predicate that cannot fail can be evaluated on fewer rows, or on other rows, without changing
+//! the result or the errors of a statement. A predicate that can fail cannot: removing the rows
+//! that another predicate would have failed on would lose that error. So the answer here is
+//! conservative. `false` is a promise that no row can make the evaluation fail, and `true` only
+//! means the analysis could not show that.
+//!
+//! The failures of `eval.rs` are integer overflow, division by zero, a REAL result that is not
+//! finite, and a CAST that cannot convert its value. Arithmetic can have each of them, so any
+//! arithmetic can fail. Comparisons, AND, OR, NOT, IS NULL, IN and CASE cannot, as long as their
+//! operands have comparable types, which the binder checks. A CAST cannot fail when it does not
+//! change the type of its value.
+
+use crate::ast::{BinaryOp, DataType, UnaryOp};
+use crate::bind_types::common_type;
+use crate::bound_expr::BoundExpr;
+use crate::bound_expr_kind::BoundExprKind;
+
+/// Whether `expr` can fail on some row. See the module docs.
+pub(crate) fn can_fail(expr: &BoundExpr) -> bool {
+    match &expr.kind {
+        BoundExprKind::Column { .. } | BoundExprKind::Literal(_) => false,
+        BoundExprKind::Unary { op, expr: operand } => match op {
+            UnaryOp::Not | UnaryOp::Plus => can_fail(operand),
+            // Negating the smallest INTEGER overflows. REAL and NULL never fail.
+            UnaryOp::Neg => {
+                !matches!(operand.data_type, DataType::Real | DataType::Null) || can_fail(operand)
+            }
+        },
+        BoundExprKind::Binary { op, left, right } => match op {
+            BinaryOp::And | BinaryOp::Or => can_fail(left) || can_fail(right),
+            BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq => {
+                common_type(left.data_type, right.data_type).is_none()
+                    || can_fail(left)
+                    || can_fail(right)
+            }
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => true,
+        },
+        BoundExprKind::IsNull { expr: operand, .. } => can_fail(operand),
+        BoundExprKind::In {
+            expr: tested, list, ..
+        } => {
+            can_fail(tested)
+                || list.iter().any(|item| {
+                    common_type(tested.data_type, item.data_type).is_none() || can_fail(item)
+                })
+        }
+        BoundExprKind::Case {
+            branches,
+            else_result,
+        } => {
+            branches
+                .iter()
+                .any(|when| can_fail(&when.condition) || can_fail(&when.result))
+                || else_result.as_deref().is_some_and(can_fail)
+        }
+        BoundExprKind::Cast { expr: operand } => {
+            // A CAST to the type the value already has is the identity, and NULL casts to NULL.
+            let total = operand.data_type == DataType::Null || operand.data_type == expr.data_type;
+            !total || can_fail(operand)
+        }
+        BoundExprKind::Aggregate { .. } => true,
+    }
+}
+
+#[cfg(test)]
+#[path = "can_fail_tests.rs"]
+mod tests;
