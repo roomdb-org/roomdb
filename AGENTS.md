@@ -96,7 +96,7 @@ Mechanisms the code relies on:
 
 ## Code rules
 
-- **Toolchain.** `rust-toolchain.toml` pins Rust 1.100.0 with clippy and rustfmt. Edition 2024,
+- **Toolchain.** `rust-toolchain.toml` pins Rust 1.100.1 with clippy and rustfmt. Edition 2024,
   resolver 3.
 - **Lints.** `unsafe_code` is denied workspace-wide. `roomdb-storage` and `roomdb-sim` forbid or
   deny it at the crate root. `unsafe` appears only in `crates/roomdb-storage/src/os.rs` and
