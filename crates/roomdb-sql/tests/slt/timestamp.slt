@@ -292,3 +292,39 @@ INSERT INTO windows VALUES (3, TIMESTAMP '1999-12-31 23:59:59.999999', NULL)
 
 statement error (23502)
 INSERT INTO windows VALUES (4, NULL, NULL)
+
+# A range on a TIMESTAMP column reads its index, and gives the rows a full scan gives. A constant
+# CAST that fails still fails the statement.
+
+statement ok
+CREATE TABLE stamps (id INTEGER PRIMARY KEY, at TIMESTAMP)
+
+statement ok
+CREATE INDEX stamps_at ON stamps (at)
+
+statement count 4
+INSERT INTO stamps VALUES (1, TIMESTAMP '2023-12-31 23:59:59.999999'), (2, TIMESTAMP '2024-01-01'), (3, CAST('2024-01-02 12:00:00' AS TIMESTAMP)), (4, NULL)
+
+query I
+SELECT id FROM stamps WHERE at >= TIMESTAMP '2024-01-01' ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM stamps WHERE TIMESTAMP '2024-01-01' > at ORDER BY id
+----
+1
+
+query I
+SELECT id FROM stamps WHERE at BETWEEN TIMESTAMP '2024-01-01' AND CAST('2024-01-02' AS TIMESTAMP) ORDER BY id
+----
+2
+
+query I
+SELECT id FROM stamps WHERE at >= TIMESTAMP '2024-01-01' AND id < 3 ORDER BY id
+----
+2
+
+query error (22018)
+SELECT id FROM stamps WHERE at >= CAST('yesterday' AS TIMESTAMP)

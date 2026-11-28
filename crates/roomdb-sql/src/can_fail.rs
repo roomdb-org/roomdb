@@ -10,12 +10,16 @@
 //! finite, and a CAST that cannot convert its value. Arithmetic can have each of them, so any
 //! arithmetic can fail. Comparisons, AND, OR, NOT, IS NULL, IN and CASE cannot, as long as their
 //! operands have comparable types, which the binder checks. A CAST cannot fail when it does not
-//! change the type of its value.
+//! change the type of its value, or when it is a constant that evaluates without error: a constant
+//! has the same value on every row, so one evaluation that succeeds shows it total. A TIMESTAMP
+//! literal is such a CAST of its text.
 
+use crate::access_path::is_constant;
 use crate::ast::{BinaryOp, DataType, UnaryOp};
 use crate::bind_types::common_type;
 use crate::bound_expr::BoundExpr;
 use crate::bound_expr_kind::BoundExprKind;
+use crate::eval::eval;
 
 /// Whether none of `exprs` can fail on any row. This is the gate of key narrowing and predicate
 /// pushdown: a statement reads fewer rows, or other rows, only when every WHERE and every ON of it
@@ -71,10 +75,17 @@ pub(crate) fn can_fail(expr: &BoundExpr) -> bool {
         BoundExprKind::Cast { expr: operand } => {
             // A CAST to the type the value already has is the identity, and NULL casts to NULL.
             let total = operand.data_type == DataType::Null || operand.data_type == expr.data_type;
-            !total || can_fail(operand)
+            // A constant has one value on every row. If its evaluation succeeds once, it succeeds
+            // on every row, so the CAST cannot fail. A constant that fails stays fallible.
+            (!total || can_fail(operand)) && !evaluates_without_error(expr)
         }
         BoundExprKind::Aggregate { .. } => true,
     }
+}
+
+/// Whether `expr` is a constant (see `access_path::is_constant`) that evaluates without error.
+fn evaluates_without_error(expr: &BoundExpr) -> bool {
+    is_constant(expr) && eval(expr, &[]).is_ok()
 }
 
 #[cfg(test)]
