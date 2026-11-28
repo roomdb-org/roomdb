@@ -84,6 +84,6 @@ pub(crate) fn sync_durably(file: &File) -> io::Result<()> {
 
 /// Linux: `fdatasync` flushes the data and the length needed to read it back.
 #[cfg(not(target_os = "macos"))]
-fn sync_durably(file: &File) -> io::Result<()> {
+pub(crate) fn sync_durably(file: &File) -> io::Result<()> {
     file.sync_data()
 }
