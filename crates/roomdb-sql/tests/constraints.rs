@@ -58,6 +58,7 @@ fn null_type_column_has_no_constraint() {
         vec![ColumnDef {
             name: "a".into(),
             data_type: DataType::Null,
+            default: None,
         }]
     );
     assert!(t.constraints.is_empty());

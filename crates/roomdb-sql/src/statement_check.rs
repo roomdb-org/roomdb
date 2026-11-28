@@ -5,8 +5,8 @@
 //! happen, in this order:
 //!
 //! 1. **Cascades.** Each changed referenced key (a deleted row, or a row whose referenced columns
-//!    changed) and each foreign key that references it give one [`KeyEvent`]. An ON DELETE CASCADE
-//!    or SET NULL, or an ON UPDATE CASCADE or SET NULL, acts on the referencing rows. The rows that
+//!    changed) and each foreign key that references it give one [`KeyEvent`]. An ON DELETE or ON
+//!    UPDATE CASCADE, SET NULL or SET DEFAULT acts on the referencing rows. The rows that
 //!    each event acts on are found before any of the round's writes, so a row that moves to a key
 //!    another row just vacated is not moved twice. The writes may change other rows, and those
 //!    changes feed the next round, until no change is left.
@@ -69,7 +69,8 @@ impl StatementCheck {
     /// - [`RowError::ForeignKeyStillReferenced`] when a parent row is removed or re-keyed and a row
     ///   still references the old key.
     /// - [`RowError::CheckViolation`] when a CHECK is FALSE for a written row.
-    /// - [`RowError::NotNull`] when a SET NULL action reaches a NOT NULL column.
+    /// - [`RowError::NotNull`] when a SET NULL action, or a SET DEFAULT on a column with no
+    ///   default, reaches a NOT NULL column.
     /// - [`RowError::CascadeTooDeep`] when the cascades do not settle.
     /// - Storage and evaluation errors.
     pub(crate) fn run<V: Vfs>(
@@ -178,12 +179,7 @@ impl StatementCheck {
                     None => FkEffect::Delete,
                     Some(new_key) => FkEffect::Follow(new_key),
                 },
-                ReferentialAction::SetDefault => {
-                    return Err(RowError::corrupt(
-                        "a foreign key stores SET DEFAULT, which the binder refuses",
-                    )
-                    .into());
-                }
+                ReferentialAction::SetDefault => FkEffect::SetDefault,
             };
             let event = KeyEvent {
                 child,
@@ -259,6 +255,18 @@ impl StatementCheck {
             FkEffect::SetNull => {
                 for &column in columns {
                     new[column] = Value::Null;
+                }
+            }
+            FkEffect::SetDefault => {
+                // The row written is checked like any other: NOT NULL and UNIQUE by the update
+                // here, and its CHECKs and foreign keys when the cascades settle. A default that
+                // names a missing parent, or the parent key just removed, fails there.
+                let child = self.schema(tree, txn, &event.child)?;
+                for &column in columns {
+                    new[column] = child.table.columns[column]
+                        .default
+                        .clone()
+                        .unwrap_or(Value::Null);
                 }
             }
             FkEffect::Follow(key) => {

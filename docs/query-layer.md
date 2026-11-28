@@ -2,11 +2,11 @@
 
 v1 supports a pragmatic SQL subset, executed by a Volcano-style iterator pipeline. Vectorized execution can come later without changing the planner interface. As built, the executor is not a pipeline: each statement reads its rows into memory, then filters, groups, sorts and projects them in turn.
 
-The M4 status in milestones.md lists what is built. Parts of the subset below are not built yet: the SET DEFAULT foreign key action, and the planner.
+The M4 status in milestones.md lists what is built. Parts of the subset below are not built yet: the planner.
 
 **SQL subset (v1)**
 
-- DDL: `CREATE/DROP TABLE`, `CREATE/DROP INDEX`, constraints (PK, UNIQUE, NOT NULL, FK, CHECK).
+- DDL: `CREATE/DROP TABLE`, `CREATE/DROP INDEX`, constraints (PK, UNIQUE, NOT NULL, FK, CHECK), and column `DEFAULT <constant>`. Foreign key actions are NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT.
 - DML: `INSERT`, `UPDATE`, `DELETE`, `SELECT` with `WHERE`, `JOIN` (inner/left), `GROUP BY`, `ORDER BY`, `LIMIT`, aggregates.
 - Transactions: `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `SET TRANSACTION ISOLATION LEVEL`. REPEATABLE READ and READ UNCOMMITTED are refused by name.
 - Types: `INTEGER` (i64), `REAL` (f64), `TEXT`, `BLOB`, `BOOLEAN`, `TIMESTAMP`, `NULL`.
@@ -32,6 +32,12 @@ The M4 status in milestones.md lists what is built. Parts of the subset below ar
 
 Known limits: `Output`, `ResultSet`, `Value` and `DataType` are re-exported from roomdb-sql as plain enums and a struct with public fields, not opaque handles, so a new variant breaks an exhaustive match in user code. Key-value `put` and `delete` share one keyspace with SQL. SQL uses keys that start with `0xff` for the catalog, and 4-byte id prefixes for tables and indexes. A key-value write to those keys can corrupt SQL data, and nothing refuses it yet.
 
+**Column DEFAULT and SET DEFAULT** (M4 slice 31).
+
+- **Allowed defaults:** a default is a constant: a literal, NULL, a negative number, or a constant expression, folded once at CREATE TABLE. It must fit the column type as an INSERT value would, and INTEGER widens to REAL. A NOT NULL or PRIMARY KEY column cannot have DEFAULT NULL. A default that reads a column is refused by name, and so is one that fails to evaluate.
+- **INSERT:** an INSERT gives each unnamed column its default, or NULL when it has none. `DEFAULT VALUES` and the `DEFAULT` keyword in VALUES stay refused.
+- **SET DEFAULT:** ON DELETE and ON UPDATE SET DEFAULT set the referencing columns to their defaults, or NULL where there is none. The rows written are checked like any write (foreign key, CHECK, NOT NULL, UNIQUE). So a default that references a missing or just-deleted parent key fails the statement and rolls it back.
+
 **Pipeline**
 
 1. Parse: `sqlparser-rs` into an AST, using a custom RoomDB dialect and an exact pinned version, then lowered into RoomDB's own smaller AST so upstream breaking changes stay inside one module. Built as roomdb-sql (M4 slice 1), with identifiers folded to lowercase unless quoted. Refused by name: 1abc, 0x1F, 0o17, 0b101 and ORDER BY ALL. HAVING, DISTINCT, OFFSET, IN, BETWEEN, CASE and CAST are supported (M4 slice 17). CAST between TEXT and BLOB is supported (M4 slice 29). TEXT to BLOB gives the UTF-8 bytes, and BLOB to TEXT fails at run time on bytes that are not valid UTF-8. CAST between BLOB and INTEGER, REAL or BOOLEAN is refused by name, and so is CAST to NULL. The `%` operator is supported (M4 slice 28). It takes INTEGER operands only, and a REAL or other operand is a bind-time type error. The result is the truncated remainder, whose sign follows the dividend as in Rust, PostgreSQL and SQLite: 7 % -3 is 1, and -7 % 3 is -1. `x % 0` is a division-by-zero error, `i64::MIN % -1` is 0, and NULL in either operand gives NULL before the zero test. `%` in LIMIT and OFFSET expressions is still refused. LIKE and string aliases stay refused.
@@ -48,4 +54,4 @@ Known limits: `Output`, `ResultSet`, `Value` and `DataType` are re-exported from
 - **Not supported:** RIGHT, FULL, CROSS, NATURAL and USING are refused by name, and UPDATE and DELETE take one table.
 - **No HashJoin:** equality of key encodings is not SQL `=`. INTEGER 1 and REAL 1.0 can encode differently, and NULL never matches, so a hash join needs its own equality rule.
 
-**Catalog**: system tables (`rdb_tables`, `rdb_columns`, `rdb_indexes`) stored as ordinary B+trees, so DDL is transactional too. As built, there are no separate system trees. Catalog rows live in the data tree under keys that start with the reserved byte `0xff`, with a tag byte for tables and indexes (`catalog_key.rs`). They are read and written through the transaction like any other key, so DDL is transactional, and a snapshot sees the catalog as it was when it began. Table rows and index entries are key ranges in the same tree, each under a 4-byte id prefix.
+**Catalog**: system tables (`rdb_tables`, `rdb_columns`, `rdb_indexes`) stored as ordinary B+trees, so DDL is transactional too. As built, there are no separate system trees. Catalog rows live in the data tree under keys that start with the reserved byte `0xff`, with a tag byte for tables and indexes (`catalog_key.rs`). They are read and written through the transaction like any other key, so DDL is transactional, and a snapshot sees the catalog as it was when it began. Table rows and index entries are key ranges in the same tree, each under a 4-byte id prefix. Catalog rows are format version 4 since slice 31, which added column defaults. Rows of versions 1 to 3 are refused, so a database created before slice 31 does not open.

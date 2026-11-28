@@ -362,11 +362,23 @@ fn create_table(ct: &sp::CreateTable) -> Result<ast::CreateTable> {
             options,
         } = column;
         let column_name = ident(column_name);
+        let mut default = None;
+        for option in options {
+            if let sp::ColumnOption::Default(expr) = &option.option {
+                reject(option.name.is_some(), "CONSTRAINT name on a DEFAULT")?;
+                reject(default.is_some(), "more than one DEFAULT on a column")?;
+                default = Some(lower_expr(expr, false)?);
+            }
+        }
         out_columns.push(ast::ColumnDef {
             name: column_name.clone(),
             data_type: data_type_of(data_type)?,
+            default,
         });
         for option in options {
+            if matches!(option.option, sp::ColumnOption::Default(_)) {
+                continue;
+            }
             if let Some(constraint) = column_constraint(&column_name, option)? {
                 out_constraints.push(constraint);
             }

@@ -11,6 +11,8 @@ use crate::bound_when::BoundWhen;
 use crate::catalog_codec::{data_type_code, data_type_from_code, put_count, put_string};
 use crate::catalog_error::{CatalogError, CatalogResult};
 use crate::catalog_reader::CatalogReader;
+use crate::timestamp::{TIMESTAMP_MAX, TIMESTAMP_MIN};
+use crate::value::Value;
 
 /// The deepest CHECK expression that the binder accepts, counted in levels of operators and
 /// operands below the root (a column or literal has depth 0). The binder refuses a deeper CHECK at
@@ -63,6 +65,9 @@ const LIT_TEXT: u8 = 3;
 const LIT_BLOB: u8 = 4;
 const LIT_BOOLEAN: u8 = 5;
 const LIT_NULL: u8 = 6;
+/// A TIMESTAMP column DEFAULT, as its i64 microseconds. Only [`encode_value`] writes it: an
+/// expression never holds a TIMESTAMP literal, because the parser lowers one to a CAST of TEXT.
+const LIT_TIMESTAMP: u8 = 7;
 
 /// Appends the encoding of `expr`.
 pub(crate) fn encode_expr(out: &mut Vec<u8>, expr: &BoundExpr) {
@@ -245,6 +250,44 @@ fn flag(reader: &mut CatalogReader<'_>, what: &str) -> CatalogResult<bool> {
     }
 }
 
+/// Appends the encoding of a column DEFAULT value. It uses the literal codes of an expression.
+pub(crate) fn encode_value(out: &mut Vec<u8>, value: &Value) {
+    let literal = match value {
+        Value::Timestamp(micros) => {
+            out.push(LIT_TIMESTAMP);
+            out.extend_from_slice(&micros.to_be_bytes());
+            return;
+        }
+        Value::Null => Literal::Null,
+        Value::Integer(value) => Literal::Integer(*value),
+        Value::Real(value) => Literal::Real(*value),
+        Value::Text(value) => Literal::Text(value.clone()),
+        Value::Blob(value) => Literal::Blob(value.clone()),
+        Value::Boolean(value) => Literal::Boolean(*value),
+    };
+    encode_literal(out, &literal);
+}
+
+/// Reads a column DEFAULT value written by [`encode_value`].
+pub(crate) fn decode_value(reader: &mut CatalogReader<'_>) -> CatalogResult<Value> {
+    let code = reader.u8()?;
+    if code == LIT_TIMESTAMP {
+        let micros = reader.u64()? as i64;
+        if !(TIMESTAMP_MIN..=TIMESTAMP_MAX).contains(&micros) {
+            return Err(CatalogError::corrupt("stored TIMESTAMP is out of range"));
+        }
+        return Ok(Value::Timestamp(micros));
+    }
+    Ok(match decode_literal_code(code, reader)? {
+        Literal::Null => Value::Null,
+        Literal::Integer(value) => Value::Integer(value),
+        Literal::Real(value) => Value::Real(value),
+        Literal::Text(value) => Value::Text(value),
+        Literal::Blob(value) => Value::Blob(value),
+        Literal::Boolean(value) => Value::Boolean(value),
+    })
+}
+
 fn encode_literal(out: &mut Vec<u8>, literal: &Literal) {
     match literal {
         Literal::Integer(value) => {
@@ -273,12 +316,18 @@ fn encode_literal(out: &mut Vec<u8>, literal: &Literal) {
 }
 
 fn decode_literal(reader: &mut CatalogReader<'_>) -> CatalogResult<Literal> {
-    Ok(match reader.u8()? {
+    let code = reader.u8()?;
+    decode_literal_code(code, reader)
+}
+
+/// Reads the rest of a literal whose code byte `code` was already read.
+fn decode_literal_code(code: u8, reader: &mut CatalogReader<'_>) -> CatalogResult<Literal> {
+    Ok(match code {
         LIT_INTEGER => Literal::Integer(reader.u64()? as i64),
         LIT_REAL => {
             let value = f64::from_bits(reader.u64()?);
             if !value.is_finite() {
-                return Err(CatalogError::corrupt("CHECK literal is not a finite REAL"));
+                return Err(CatalogError::corrupt("stored literal is not a finite REAL"));
             }
             Literal::Real(value)
         }
@@ -292,7 +341,7 @@ fn decode_literal(reader: &mut CatalogReader<'_>) -> CatalogResult<Literal> {
         LIT_NULL => Literal::Null,
         code => {
             return Err(CatalogError::corrupt(format!(
-                "CHECK literal has unknown code {code}"
+                "stored literal has unknown code {code}"
             )));
         }
     })

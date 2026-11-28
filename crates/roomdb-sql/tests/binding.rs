@@ -21,6 +21,7 @@ fn column(name: &str, data_type: DataType, nullable: bool, primary_key: bool) ->
         data_type,
         nullable,
         primary_key,
+        default: None,
     }
 }
 
@@ -1256,17 +1257,16 @@ fn foreign_key_to_a_non_unique_index_of_the_parent_is_refused() {
 }
 
 #[test]
-fn set_default_action_is_unsupported_and_named() {
-    for clause in ["ON DELETE", "ON UPDATE"] {
-        let sql = format!("CREATE TABLE t (a INTEGER REFERENCES users(id) {clause} SET DEFAULT)");
-        match bind_err(&sql) {
-            Error::Unsupported { construct } => {
-                assert!(construct.contains("SET DEFAULT"), "{construct}");
-                assert!(construct.contains(clause), "{construct}");
-            }
-            other => panic!("`{sql}` should be unsupported, got {other:?}"),
-        }
-    }
+fn set_default_actions_bind() {
+    let sql = "CREATE TABLE t (a INTEGER DEFAULT 1 REFERENCES users(id) ON DELETE SET DEFAULT ON UPDATE SET DEFAULT)";
+    let BoundStatement::CreateTable(create) = bind_ok(sql) else {
+        panic!("expected CREATE TABLE");
+    };
+    let Some(BoundConstraint::ForeignKey(foreign_key)) = create.constraints.first() else {
+        panic!("expected a foreign key, got {:?}", create.constraints);
+    };
+    assert_eq!(foreign_key.on_delete, ReferentialAction::SetDefault);
+    assert_eq!(foreign_key.on_update, ReferentialAction::SetDefault);
 }
 
 #[test]

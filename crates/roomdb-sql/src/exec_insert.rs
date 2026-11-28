@@ -15,8 +15,8 @@ use crate::value::Value;
 /// `changes`.
 ///
 /// Every value expression is evaluated, and every full row is checked for type and NOT NULL, before
-/// the first write. A column that the statement does not name gets NULL. A run-time error or a
-/// type or NOT NULL error therefore leaves nothing written. A duplicate key or a unique value can
+/// the first write. A column that the statement does not name gets its DEFAULT, or NULL when it
+/// has none. A run-time error or a type or NOT NULL error therefore leaves nothing written. A duplicate key or a unique value can
 /// still stop the statement after earlier rows are written. The executor then rolls those rows
 /// back (see [`crate::execute`]), so a multi-row INSERT is all or nothing. A duplicate within the
 /// statement is refused the same way as a duplicate of an existing row.
@@ -27,10 +27,14 @@ pub(crate) fn insert<V: Vfs>(
     changes: &mut Vec<RowChange>,
 ) -> ExecResult<u64> {
     let name = &insert.table.name;
-    let width = insert.table.columns.len();
     let mut rows: Vec<Vec<Value>> = Vec::with_capacity(insert.rows.len());
     for exprs in &insert.rows {
-        let mut row = vec![Value::Null; width];
+        let mut row: Vec<Value> = insert
+            .table
+            .columns
+            .iter()
+            .map(|column| column.default.clone().unwrap_or(Value::Null))
+            .collect();
         for (expr, &column) in exprs.iter().zip(&insert.columns) {
             row[column] = eval(expr, &[])?;
         }

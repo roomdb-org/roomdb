@@ -16,6 +16,7 @@ fn table(name: &str, columns: &[&str]) -> Table {
                 data_type: DataType::Integer,
                 nullable: position != 0,
                 primary_key: position == 0,
+                default: None,
             })
             .collect(),
     }

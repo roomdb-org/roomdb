@@ -67,12 +67,12 @@ use crate::stored_catalog::StoredCatalog;
 ///   key. A NULL in any referencing column satisfies it.
 /// - A changed or removed parent key is checked at the end of the statement. NO ACTION and RESTRICT
 ///   refuse it while a row still references the old key. CASCADE deletes or re-keys the referencing
-///   rows in the same statement, and SET NULL sets their columns to NULL. The rows that those
-///   changes write are checked in turn.
+///   rows in the same statement, SET NULL sets their columns to NULL, and SET DEFAULT sets them to
+///   their column defaults (NULL for a column with none). The rows that those changes write are
+///   checked in turn, so a default that references a missing parent fails the statement.
 /// - A CHECK is evaluated on each row that the statement wrote and still has. Only FALSE fails it.
 ///
-/// A check that fails rolls the statement back to its start, like any other error here. SET DEFAULT
-/// is refused by the binder.
+/// A check that fails rolls the statement back to its start, like any other error here.
 ///
 /// # Joins
 ///

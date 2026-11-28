@@ -121,7 +121,7 @@ Tested: the power-loss harness writes overflow-sized values, about 60 per crash 
 
 - An executor for SELECT (one table, or INNER and LEFT joins as a nested-loop join), INSERT, UPDATE, DELETE, CREATE and DROP. Each statement is atomic and is rolled back to a mark when it fails.
 - Row storage and secondary indexes. Unique index keys enforce uniqueness at every isolation level.
-- Constraints checked at statement end: primary key, UNIQUE, NOT NULL, CHECK and foreign keys, with NO ACTION, RESTRICT, CASCADE and SET NULL.
+- Constraints checked at statement end: primary key, UNIQUE, NOT NULL, CHECK and foreign keys, with NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT, plus constant column defaults.
 - SELECT with WHERE, IN, BETWEEN, CASE, CAST, aggregates, GROUP BY, HAVING, DISTINCT, ORDER BY, OFFSET and LIMIT.
 - A Session type with BEGIN (naming the isolation level), COMMIT, ROLLBACK and savepoints.
 - A sqllogictest gate: thirteen suites, including joins, timestamp, modulo and BLOB casts, plus three negative suites that check the runner fails on a wrong result.
@@ -131,7 +131,6 @@ Not built in M4. Each item has a git-bug ticket, labelled m4:
 - A planner. Every read scans the whole table in primary key order and then filters, and no read uses an index (0a0740f). Predicate pushdown and constant folding are also not built (3743134).
 - A Connection type, for BEGIN, COMMIT and savepoints in SQL text through the facade. Session owns a BTree by value, and the facade shares one behind a mutex. No ticket yet.
 - Refusing key-value writes into the SQL keyspace, and opaque facade result types. No ticket yet.
-- The SET DEFAULT foreign key action (da6cb0b).
 - A libFuzzer run of the parser fuzz targets (7db1f59). The targets and a stable proptest fuzz suite are built (slice 32), but cargo-fuzz is not installed here, so the targets have not been built or run. A debug-only stack overflow inside sqlparser on deep FROM nesting is not guarded. See testing-strategy.md.
 
 Built after slice 24, one git-bug ticket each:
@@ -142,3 +141,4 @@ Built after slice 24, one git-bug ticket each:
 - The % operator (e1a5559, slice 28). It takes INTEGER operands, and its result is the truncated remainder. Modulo by zero is a division-by-zero error. See query-layer.md.
 - The TIMESTAMP type (cc95fc0, slice 27). It stores microseconds since the Unix epoch in UTC, for years 0001 to 9999, and casts to and from TEXT. It works in keys, indexes, comparison and literals. See query-layer.md.
 - INNER and LEFT joins (80de53b, slice 25), as a nested-loop join. See query-layer.md, Joins.
+- Column DEFAULT and the SET DEFAULT foreign key action (da6cb0b, slice 31). The catalog format is now version 4, and older catalogs are refused.

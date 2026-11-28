@@ -6,12 +6,17 @@
 //! its constraints, and the names of the tables whose foreign keys reference it.
 //!
 //! Decoding checks the version, the kind, the name against the key, and that no bytes are left
-//! over. Any mismatch is a corrupt-row error. Version 1 rows had no ids, and version 2 rows had no
-//! constraints, so both are refused, not read with defaults.
+//! over. Any mismatch is a corrupt-row error. Version 1 rows had no ids, version 2 rows had no
+//! constraints, and version 3 rows had no column defaults, so all three are refused, not read with
+//! defaults.
+//!
+//! A column is its name, its type code and a flags byte. When the flags have the default bit set,
+//! the column's DEFAULT value follows, in the literal encoding of a CHECK expression.
 
 use crate::ast::DataType;
 use crate::catalog_constraint_codec::{decode_constraint, encode_constraint};
 use crate::catalog_error::{CatalogError, CatalogResult};
+use crate::catalog_expr_codec::{decode_value, encode_value};
 use crate::catalog_reader::CatalogReader;
 use crate::column::Column;
 use crate::index::Index;
@@ -22,13 +27,15 @@ use crate::table::Table;
 /// The first byte of every catalog row. A row with another version is refused.
 ///
 /// Version 2 added the table and index ids that row keys are built from. Version 3 added the
-/// constraints of a table and the tables that reference it. Version 1 and 2 rows are refused.
-pub(crate) const FORMAT_VERSION: u8 = 3;
+/// constraints of a table and the tables that reference it. Version 4 added column defaults.
+/// Version 1, 2 and 3 rows are refused.
+pub(crate) const FORMAT_VERSION: u8 = 4;
 
 const KIND_TABLE: u8 = 1;
 const KIND_INDEX: u8 = 2;
 const FLAG_NULLABLE: u8 = 0b01;
 const FLAG_PRIMARY_KEY: u8 = 0b10;
+const FLAG_DEFAULT: u8 = 0b100;
 
 /// Encodes the row for `stored`, the table with its id, indexes, constraints and references.
 pub(crate) fn encode_table_row(stored: &StoredTable) -> Vec<u8> {
@@ -47,7 +54,13 @@ pub(crate) fn encode_table_row(stored: &StoredTable) -> Vec<u8> {
         if column.primary_key {
             flags |= FLAG_PRIMARY_KEY;
         }
+        if column.default.is_some() {
+            flags |= FLAG_DEFAULT;
+        }
         out.push(flags);
+        if let Some(default) = &column.default {
+            encode_value(&mut out, default);
+        }
     }
     put_count(&mut out, stored.index_names.len());
     for name in &stored.index_names {
@@ -81,14 +94,27 @@ pub(crate) fn decode_table_row(name: &str, bytes: &[u8]) -> CatalogResult<Stored
         let column_name = reader.string()?;
         let data_type = data_type_from_code(reader.u8()?)?;
         let flags = reader.u8()?;
-        if flags & !(FLAG_NULLABLE | FLAG_PRIMARY_KEY) != 0 {
+        if flags & !(FLAG_NULLABLE | FLAG_PRIMARY_KEY | FLAG_DEFAULT) != 0 {
             return Err(CatalogError::corrupt("column flags have unknown bits set"));
         }
+        let default = if flags & FLAG_DEFAULT != 0 {
+            let value = decode_value(&mut reader)?;
+            // The binder stores no NULL default, and it converts each default to the column type.
+            if value.is_null() || value.data_type() != data_type {
+                return Err(CatalogError::corrupt(format!(
+                    "column `{column_name}` has a default that does not fit its type"
+                )));
+            }
+            Some(value)
+        } else {
+            None
+        };
         columns.push(Column {
             name: column_name,
             data_type,
             nullable: flags & FLAG_NULLABLE != 0,
             primary_key: flags & FLAG_PRIMARY_KEY != 0,
+            default,
         });
     }
     let index_count = reader.count()?;

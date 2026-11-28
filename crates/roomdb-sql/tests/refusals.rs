@@ -237,7 +237,10 @@ fn refuses_type_names_outside_the_subset() {
 
 #[test]
 fn refuses_column_options_outside_the_subset() {
-    assert_unsupported("CREATE TABLE t (a INTEGER DEFAULT 0)", "DEFAULT");
+    assert_unsupported(
+        "CREATE TABLE t (a INTEGER DEFAULT 0 DEFAULT 1)",
+        "more than one DEFAULT",
+    );
     assert_unsupported(
         "CREATE TABLE t (a INTEGER, CONSTRAINT x FOREIGN KEY (a) REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED)",
         "FOREIGN KEY DEFERRABLE",

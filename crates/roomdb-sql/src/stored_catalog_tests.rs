@@ -20,6 +20,7 @@ fn users() -> Table {
             data_type: DataType::Integer,
             nullable: false,
             primary_key: true,
+            default: None,
         }],
     }
 }

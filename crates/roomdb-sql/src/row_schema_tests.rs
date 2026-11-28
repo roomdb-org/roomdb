@@ -11,12 +11,14 @@ fn schema() -> RowSchema {
                 data_type: DataType::Real,
                 nullable: false,
                 primary_key: true,
+                default: None,
             },
             Column {
                 name: "v".to_owned(),
                 data_type: DataType::Integer,
                 nullable: true,
                 primary_key: false,
+                default: None,
             },
         ],
     };
