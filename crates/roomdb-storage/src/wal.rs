@@ -608,8 +608,10 @@ impl<F: VfsFile> Wal<F> {
         self.group.set_active(active);
     }
 
-    /// Makes every appended record durable.
+    /// Makes every appended record durable. Refused once a log sync has failed, so that no
+    /// record of a commit that was reported failed can be made durable by this process later.
     pub(crate) fn flush(&mut self) -> Result<()> {
+        self.group.check()?;
         self.file_mut().sync()?;
         self.group.mark_durable(self.end);
         Ok(())

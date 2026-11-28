@@ -517,34 +517,38 @@ impl<V: Vfs> BTree<V> {
         Ok(txn)
     }
 
-    /// Commits a transaction. Returns once its changes are durable. On a read-only
-    /// handle, ends a snapshot instead.
+    /// Commits a transaction. Returns once its changes are durable and published. On a read-only
+    /// handle, ends a snapshot instead. If the wait fails, the transaction ends as aborted and the
+    /// error is returned.
     ///
     /// This waits for the log sync with the handle held. Commits from other threads cannot append
     /// while it waits, so they cannot join its sync. A caller that holds a lock on the handle
-    /// should use [`BTree::commit_begin`], [`BTree::commit_group`] and [`BTree::commit_finish`],
-    /// which release the lock during the wait.
+    /// should use [`BTree::commit_begin`], [`BTree::commit_group`], and then either
+    /// [`BTree::commit_finish`] or [`BTree::commit_abandon`], which release the lock during the
+    /// wait.
     pub fn commit(&mut self, txn: TxnId) -> Result<()> {
         if self.is_read_only() {
             return self.end_reader_snapshot(txn, true);
         }
         let end = self.commit_begin(txn)?;
-        self.eng.commit_group().wait_durable(end)?;
-        self.commit_finish()
+        match self.eng.commit_group().wait_durable(end) {
+            Ok(()) => self.commit_finish(txn),
+            Err(error) => {
+                self.commit_abandon(txn);
+                Err(error)
+            }
+        }
     }
 
-    /// First half of a commit. Checks that the transaction may commit, appends its `Commit`
-    /// record, and ends it in memory. Returns the log position just past that record, which the
-    /// commit is durable at once the group reports it durable.
+    /// First half of a commit. Checks that the transaction may commit, and appends its `Commit`
+    /// record. The transaction stays open for visibility and conflicts, so other transactions see
+    /// its changes as uncommitted and its keys stay locked. Returns the log position just past that
+    /// record. The commit is durable once the group reports that position durable.
     ///
     /// Then the caller waits for that position on [`BTree::commit_group`], without this handle's
-    /// lock, and calls [`BTree::commit_finish`]. Concurrent commits that wait together share one
-    /// log sync.
-    ///
-    /// The transaction is already ended here, so its changes can be read in this process before
-    /// the sync. A writer that then commits is ordered after this record, so it can only be
-    /// durable if this one is. A read-only reader that returns results read this way can show a
-    /// commit that a crash before the sync removes.
+    /// lock. If the wait returns `Ok`, the caller calls [`BTree::commit_finish`], which publishes
+    /// the commit. If the wait fails, the caller calls [`BTree::commit_abandon`]. Concurrent
+    /// commits that wait together share one log sync.
     pub fn commit_begin(&mut self, txn: TxnId) -> Result<Lsn> {
         self.writable()?;
         self.eng.check_log()?;
@@ -566,15 +570,11 @@ impl<V: Vfs> BTree<V> {
             self.rollback_writer(txn)?;
             return Err(serialization_failure(txn));
         }
+        // Expiry skips the transaction from here on: rolling it back would append records after
+        // its `Commit` record.
         self.started.remove(&txn);
         let end = self.eng.commit_append(txn)?;
-        self.writers.remove(&txn);
-        self.levels.remove(&txn);
-        if let Some(lsn) = self.eng.commit_lsn(txn) {
-            self.ssi.get_mut().committed(txn, lsn);
-        }
-        self.read_only.remove(&txn);
-        self.release(txn);
+        self.ssi.get_mut().mark_committing(txn);
         Ok(end)
     }
 
@@ -583,10 +583,35 @@ impl<V: Vfs> BTree<V> {
         self.eng.commit_group()
     }
 
-    /// Second half of a commit, after the wait for its record returned `Ok`. Publishes the
-    /// stable LSN without syncing, drops clean cache pages, and runs the maintenance that
-    /// waits for an operation boundary: snapshot publication, purge and checkpoint.
-    pub fn commit_finish(&mut self) -> Result<()> {
+    /// Ends a commit whose wait failed. The transaction counts as aborted in this process: it is
+    /// never published, and its keys and writer state are released. Nothing is logged for it,
+    /// because its `Commit` record may be in the log and any record after it would be read as a
+    /// commit. After a failed sync the database refuses commits and log syncs, so the record
+    /// cannot be made durable by this process later. What a crash leaves depends on whether the
+    /// record reached the disk. If it did, recovery commits the transaction. If it did not,
+    /// recovery undoes it. That is the one case where the caller's error and the disk can disagree.
+    pub fn commit_abandon(&mut self, txn: TxnId) {
+        self.eng.abandon_commit(txn);
+        self.writers.remove(&txn);
+        self.levels.remove(&txn);
+        self.read_only.remove(&txn);
+        self.ssi.get_mut().forget(txn);
+        self.release(txn);
+    }
+
+    /// Second half of a commit, after the wait for its record returned `Ok`. Publishes the commit
+    /// to readers that begin from now on, releases the transaction's keys and its writer state,
+    /// publishes the stable LSN without syncing, drops clean cache pages, and runs the maintenance
+    /// that waits for an operation boundary: snapshot publication, purge and checkpoint.
+    pub fn commit_finish(&mut self, txn: TxnId) -> Result<()> {
+        self.eng.finish_commit(txn)?;
+        self.writers.remove(&txn);
+        self.levels.remove(&txn);
+        self.read_only.remove(&txn);
+        // The commit is published at the current end, so readers that began earlier stay
+        // concurrent with it. See `Engine::finish_commit`.
+        self.ssi.get_mut().committed(txn, self.eng.log_end());
+        self.release(txn);
         self.publish_stable_lazy();
         self.eng.trim_pages()?;
         self.publish_snapshots();

@@ -68,6 +68,10 @@ pub(crate) struct Ssi {
     inn: BTreeMap<TxnId, BTreeSet<TxnId>>,
     /// Transactions that may no longer commit, with the first reason each was doomed for.
     doomed: BTreeMap<TxnId, Doom>,
+    /// Transactions whose `Commit` record is appended and whose commit is not yet published. They
+    /// stay open here, so a reader that begins meanwhile is concurrent with them. They cannot be
+    /// doomed either, since the record is already in the log. See [`Ssi::mark_committing`].
+    committing: BTreeSet<TxnId>,
 }
 
 impl Ssi {
@@ -162,9 +166,11 @@ impl Ssi {
     pub(crate) fn resolve(&mut self, current: TxnId, pivots: &[TxnId]) -> bool {
         // Pivots are endpoints of the edge just added, so refusing the current transaction
         // removes that edge and breaks every cycle through it. Nothing else need fail.
-        let must_fail = pivots
-            .iter()
-            .any(|&p| p == current || self.tracked.get(&p).is_some_and(|s| s.commit.is_some()));
+        let must_fail = pivots.iter().any(|&p| {
+            p == current
+                || self.committing.contains(&p)
+                || self.tracked.get(&p).is_some_and(|s| s.commit.is_some())
+        });
         if must_fail {
             return true;
         }
@@ -190,9 +196,11 @@ impl Ssi {
         self.doomed.get(&txn).copied()
     }
 
-    /// Records that `txn` committed at log position `lsn`, then forgets the transactions no
-    /// longer concurrent with any running one.
+    /// Records that `txn`'s commit is now published, at log position `lsn`, then forgets the
+    /// transactions no longer concurrent with any running one. `lsn` must be at or past every
+    /// reader that began before the publication, so those readers still count as concurrent.
     pub(crate) fn committed(&mut self, txn: TxnId, lsn: u64) {
+        self.committing.remove(&txn);
         if let Some(span) = self.tracked.get_mut(&txn) {
             span.commit = Some(lsn);
         }
@@ -212,9 +220,17 @@ impl Ssi {
         }
     }
 
+    /// Marks `txn` as committing: its `Commit` record is in the log but its commit is not yet
+    /// published. A pivot that involves it then refuses the current transaction, as for a
+    /// committed one, and the committing transaction is not doomed.
+    pub(crate) fn mark_committing(&mut self, txn: TxnId) {
+        self.committing.insert(txn);
+    }
+
     /// Stops tracking `txn` and drops every dependency that involves it. Used when it
     /// rolls back, and when it is pruned after committing.
     pub(crate) fn forget(&mut self, txn: TxnId) {
+        self.committing.remove(&txn);
         self.tracked.remove(&txn);
         self.doomed.remove(&txn);
         self.ranges.remove(&txn);
