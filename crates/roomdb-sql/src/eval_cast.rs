@@ -8,8 +8,10 @@
 //!   and fraction, then an optional exponent (`e` or `E`, an optional sign, digits). `1.`, `.5` and
 //!   `1e3` are accepted. `inf`, `nan` and hexadecimal are not. The value must be finite.
 //! - To BOOLEAN: `true` or `1`, and `false` or `0`, in any ASCII case.
+//! - To TIMESTAMP: `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS[.f]`, as [`parse_timestamp`] reads it.
 //!
-//! An empty string after trimming fails for every target.
+//! An empty string after trimming fails for every target. TIMESTAMP to TEXT writes the canonical
+//! form of [`format_timestamp`].
 //!
 //! Number rules. REAL to INTEGER truncates toward zero, and fails when the truncated value is out of
 //! the i64 range. INTEGER and BOOLEAN to REAL give 1.0, 0.0 and the value as a float. REAL to TEXT
@@ -18,6 +20,7 @@
 use crate::ast::DataType;
 use crate::eval::normal_real;
 use crate::eval_error::EvalError;
+use crate::timestamp::{format_timestamp, parse_timestamp};
 use crate::value::Value;
 
 /// Converts `value` to the type `target`. NULL converts to NULL.
@@ -43,6 +46,12 @@ pub(crate) fn cast_value(value: &Value, target: DataType) -> Result<Value, EvalE
         (Value::Boolean(b), DataType::Real) => Ok(Value::Real(if *b { 1.0 } else { 0.0 })),
         (Value::Boolean(b), DataType::Text) => Ok(Value::Text(b.to_string())),
         (Value::Boolean(b), DataType::Boolean) => Ok(Value::Boolean(*b)),
+        (Value::Text(s), DataType::Timestamp) => parse_timestamp(s)
+            .map(Value::Timestamp)
+            .ok_or_else(|| invalid(s, "TIMESTAMP")),
+        (Value::Timestamp(t), DataType::Text) => Ok(Value::Text(format_timestamp(*t))),
+        (Value::Timestamp(t), DataType::Timestamp) => Ok(Value::Timestamp(*t)),
+        (Value::Timestamp(_), _) => Err(EvalError::TypeMismatch { operator: "CAST" }),
         (_, DataType::Null | DataType::Blob | DataType::Timestamp) => {
             Err(EvalError::TypeMismatch { operator: "CAST" })
         }

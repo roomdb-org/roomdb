@@ -757,7 +757,7 @@ fn create_index_fills_existing_rows_and_refuses_existing_duplicates() {
 }
 
 #[test]
-fn an_index_on_a_timestamp_column_is_refused_before_the_catalog_is_written() {
+fn an_index_on_a_timestamp_column_scans_in_time_order() {
     let vfs = SimVfs::new();
     let mut tree = new_tree(&vfs);
     let table = Table {
@@ -769,26 +769,57 @@ fn an_index_on_a_timestamp_column_is_refused_before_the_catalog_is_written() {
     };
     let txn = tree.begin().unwrap();
     catalog_ops::create_table(&mut tree, txn, &table, false).unwrap();
+    // Before the epoch, after it, NULL, and the range ends, inserted out of order.
+    let stamps = [
+        (1, Value::Timestamp(86_400_000_000)),
+        (2, Value::Timestamp(-1)),
+        (3, Value::Null),
+        (4, Value::Timestamp(crate::timestamp::TIMESTAMP_MAX)),
+        (5, Value::Timestamp(crate::timestamp::TIMESTAMP_MIN)),
+        (6, Value::Timestamp(0)),
+    ];
+    for (id, at) in &stamps {
+        insert_row(&mut tree, txn, "events", &[Value::Integer(*id), at.clone()]).unwrap();
+    }
     let index = Index {
         name: "by_at".to_owned(),
         table: "events".to_owned(),
         columns: vec!["at".to_owned()],
         unique: false,
     };
-    assert!(matches!(
-        create_index(&mut tree, txn, &index, false),
-        Err(RowError::Sql(Error::Unsupported { .. }))
-    ));
-    assert!(
-        catalog_ops::load_index(&mut tree, txn, "by_at")
-            .unwrap()
-            .is_none()
+    create_index(&mut tree, txn, &index, false).unwrap();
+    let ids: Vec<Value> = index_scan(&mut tree, txn, "events", "by_at", Unbounded, Unbounded)
+        .unwrap()
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+    assert_eq!(
+        ids,
+        int(3)
+            .into_iter()
+            .chain([5, 2, 6, 1, 4].map(Value::Integer))
+            .collect::<Vec<_>>()
+    );
+    let after_epoch = [Value::Timestamp(0)];
+    let rows = index_scan(
+        &mut tree,
+        txn,
+        "events",
+        "by_at",
+        Included(&after_epoch[..]),
+        Unbounded,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        get_row(&mut tree, txn, "events", &int(2)).unwrap(),
+        Some(vec![Value::Integer(2), Value::Timestamp(-1)])
     );
     tree.rollback(txn).unwrap();
 }
 
 #[test]
-fn a_table_without_a_primary_key_or_with_a_timestamp_is_refused() {
+fn a_table_without_a_primary_key_is_refused_and_a_timestamp_key_is_stored() {
     let vfs = SimVfs::new();
     let mut tree = new_tree(&vfs);
     let no_key = Table {
@@ -798,8 +829,8 @@ fn a_table_without_a_primary_key_or_with_a_timestamp_is_refused() {
     let stamped = Table {
         name: "stamped".to_owned(),
         columns: vec![
-            column("id", DataType::Integer, false, true),
-            column("at", DataType::Timestamp, true, false),
+            column("at", DataType::Timestamp, false, true),
+            column("n", DataType::Integer, true, false),
         ],
     };
     let txn = tree.begin().unwrap();
@@ -809,10 +840,63 @@ fn a_table_without_a_primary_key_or_with_a_timestamp_is_refused() {
         insert_row(&mut tree, txn, "nokey", &[Value::Integer(1)]),
         Err(RowError::Sql(Error::Unsupported { .. }))
     ));
+    for micros in [5, -5, 0] {
+        insert_row(
+            &mut tree,
+            txn,
+            "stamped",
+            &[Value::Timestamp(micros), Value::Integer(micros)],
+        )
+        .unwrap();
+    }
     assert!(matches!(
-        insert_row(&mut tree, txn, "stamped", &[Value::Integer(1), Value::Null]),
-        Err(RowError::Sql(Error::Unsupported { .. }))
+        insert_row(
+            &mut tree,
+            txn,
+            "stamped",
+            &[Value::Timestamp(5), Value::Null]
+        ),
+        Err(RowError::DuplicatePrimaryKey { .. })
     ));
+    // A TIMESTAMP outside the years 0001 to 9999 is refused at both ends.
+    for micros in [
+        crate::timestamp::TIMESTAMP_MIN - 1,
+        crate::timestamp::TIMESTAMP_MAX + 1,
+    ] {
+        assert!(matches!(
+            insert_row(
+                &mut tree,
+                txn,
+                "stamped",
+                &[Value::Timestamp(micros), Value::Null]
+            ),
+            Err(RowError::InvalidValue { .. })
+        ));
+    }
+    insert_row(
+        &mut tree,
+        txn,
+        "stamped",
+        &[
+            Value::Timestamp(crate::timestamp::TIMESTAMP_MAX),
+            Value::Null,
+        ],
+    )
+    .unwrap();
+    // A TIMESTAMP column does not take an INTEGER, though both are i64 inside.
+    assert!(matches!(
+        insert_row(&mut tree, txn, "stamped", &[Value::Integer(7), Value::Null]),
+        Err(RowError::Sql(Error::TypeMismatch { .. }))
+    ));
+    let keys: Vec<Value> = scan_table(&mut tree, txn, "stamped")
+        .unwrap()
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+    assert_eq!(
+        keys,
+        [-5, 0, 5, crate::timestamp::TIMESTAMP_MAX].map(Value::Timestamp)
+    );
     tree.rollback(txn).unwrap();
 }
 

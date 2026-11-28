@@ -414,3 +414,133 @@ fn a_failed_cast_in_where_fails_the_statement() {
         "{error:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// TIMESTAMP literals and CAST
+// ---------------------------------------------------------------------------
+
+fn timestamp(micros: i64) -> Value {
+    Value::Timestamp(micros)
+}
+
+#[test]
+fn a_timestamp_literal_is_microseconds_since_the_epoch() {
+    assert_eq!(scalar("TIMESTAMP '1970-01-01'"), timestamp(0));
+    assert_eq!(
+        scalar("TIMESTAMP '1970-01-01 00:00:01.5'"),
+        timestamp(1_500_000)
+    );
+    assert_eq!(
+        scalar("TIMESTAMP '1969-12-31 23:59:59.999999'"),
+        timestamp(-1)
+    );
+    assert_eq!(
+        scalar("TIMESTAMP '0001-01-01'"),
+        timestamp(roomdb_sql::TIMESTAMP_MIN)
+    );
+    assert_eq!(
+        scalar("TIMESTAMP '9999-12-31 23:59:59.999999'"),
+        timestamp(roomdb_sql::TIMESTAMP_MAX)
+    );
+}
+
+#[test]
+fn cast_converts_timestamp_to_and_from_text_and_to_itself() {
+    let cases = [
+        (
+            "'2024-02-29 01:02:03'",
+            "TIMESTAMP",
+            timestamp(1_709_168_523_000_000),
+        ),
+        (
+            "'2024-02-29T01:02:03'",
+            "TIMESTAMP",
+            timestamp(1_709_168_523_000_000),
+        ),
+        ("'1970-01-02'", "TIMESTAMP", timestamp(86_400_000_000)),
+        (
+            "TIMESTAMP '1970-01-02'",
+            "TEXT",
+            text("1970-01-02 00:00:00"),
+        ),
+        (
+            "TIMESTAMP '1970-01-02 00:00:00.010'",
+            "TEXT",
+            text("1970-01-02 00:00:00.010000"),
+        ),
+        (
+            "TIMESTAMP '1970-01-02'",
+            "TIMESTAMP",
+            timestamp(86_400_000_000),
+        ),
+        ("NULL", "TIMESTAMP", null()),
+    ];
+    for (source, target, expected) in cases {
+        assert_eq!(
+            scalar(&format!("CAST({source} AS {target})")),
+            expected,
+            "CAST({source} AS {target})"
+        );
+    }
+}
+
+#[test]
+fn cast_between_timestamp_and_numbers_or_booleans_is_refused_by_name() {
+    let cases = [
+        (
+            "TIMESTAMP '2024-01-01'",
+            "INTEGER",
+            "CAST from TIMESTAMP to INTEGER",
+        ),
+        (
+            "TIMESTAMP '2024-01-01'",
+            "REAL",
+            "CAST from TIMESTAMP to REAL",
+        ),
+        (
+            "TIMESTAMP '2024-01-01'",
+            "BOOLEAN",
+            "CAST from TIMESTAMP to BOOLEAN",
+        ),
+        ("1", "TIMESTAMP", "CAST from INTEGER to TIMESTAMP"),
+        ("1.0", "TIMESTAMP", "CAST from REAL to TIMESTAMP"),
+        ("TRUE", "TIMESTAMP", "CAST from BOOLEAN to TIMESTAMP"),
+    ];
+    for (source, target, name) in cases {
+        let error = query_error(&format!("SELECT CAST({source} AS {target})"));
+        assert!(
+            matches!(&error, ExecError::Bind(Error::Unsupported { construct }) if construct == name),
+            "CAST({source} AS {target}): {error:?}"
+        );
+    }
+}
+
+#[test]
+fn cast_of_text_that_is_not_a_timestamp_fails_at_run_time() {
+    for source in [
+        "'2023-02-29'",
+        "'2024-01-01 24:00:00'",
+        "''",
+        "'2024-01-01Z'",
+    ] {
+        let error = query_error(&format!("SELECT CAST({source} AS TIMESTAMP)"));
+        assert!(
+            matches!(
+                &error,
+                ExecError::Eval(roomdb_sql::EvalError::InvalidCast { .. })
+            ),
+            "{source}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_timestamp_literal_that_is_not_a_timestamp_fails_to_parse() {
+    for literal in ["2023-02-29", "2024-04-31", "2024-01-01 12:00", "1-01-01"] {
+        let error = roomdb_sql::parse(&format!("SELECT TIMESTAMP '{literal}'")).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidLiteral(_)),
+            "{literal}: {error:?}"
+        );
+    }
+}

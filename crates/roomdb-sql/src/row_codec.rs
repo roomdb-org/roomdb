@@ -8,6 +8,7 @@
 //! - `0x03`: TEXT, a `u32` big-endian length, then UTF-8 bytes.
 //! - `0x04`: BLOB, a `u32` big-endian length, then the bytes.
 //! - `0x05`: BOOLEAN, one byte, `0x00` or `0x01`.
+//! - `0x06`: TIMESTAMP, microseconds since the epoch as 8 bytes big-endian.
 //!
 //! Decoding checks each tag against the column's type and nullability, that the lengths fit, and
 //! that no bytes are left over. Any mismatch is a `Corrupt` error. A damaged row is never read as a
@@ -25,6 +26,7 @@ const TAG_REAL: u8 = 0x02;
 const TAG_TEXT: u8 = 0x03;
 const TAG_BLOB: u8 = 0x04;
 const TAG_BOOLEAN: u8 = 0x05;
+const TAG_TIMESTAMP: u8 = 0x06;
 
 /// Encodes the values of the non-key columns of a row, in column order.
 pub(crate) fn encode_row_value(values: &[Value]) -> Vec<u8> {
@@ -51,6 +53,10 @@ pub(crate) fn encode_row_value(values: &[Value]) -> Vec<u8> {
             Value::Boolean(b) => {
                 out.push(TAG_BOOLEAN);
                 out.push(u8::from(*b));
+            }
+            Value::Timestamp(t) => {
+                out.push(TAG_TIMESTAMP);
+                out.extend_from_slice(&t.to_be_bytes());
             }
         }
     }
@@ -128,6 +134,11 @@ pub(crate) fn decode_row_value(columns: &[Column], bytes: &[u8]) -> RowResult<Ve
                         )));
                     }
                 }
+            }
+            TAG_TIMESTAMP => {
+                expect(column, DataType::Timestamp)?;
+                let raw: [u8; 8] = take(bytes, &mut at, 8)?.try_into().expect("8 bytes");
+                Value::Timestamp(i64::from_be_bytes(raw))
             }
             other => {
                 return Err(RowError::corrupt(format!(

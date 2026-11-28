@@ -18,6 +18,7 @@ fn every_type() -> Vec<Column> {
         column("t", DataType::Text, true),
         column("b", DataType::Blob, true),
         column("f", DataType::Boolean, true),
+        column("s", DataType::Timestamp, true),
     ]
 }
 
@@ -32,6 +33,7 @@ fn sample_values() -> Vec<Value> {
         Value::Text("naïve\0 🦀".to_owned()),
         Value::Blob(vec![0, 0xFF, 1]),
         Value::Boolean(true),
+        Value::Timestamp(-1),
     ]
 }
 
@@ -44,7 +46,7 @@ fn every_type_round_trips() {
 
 #[test]
 fn null_round_trips_for_every_type() {
-    let values = vec![Value::Null; 5];
+    let values = vec![Value::Null; 6];
     let bytes = encode_row_value(&values);
     assert_eq!(decode_row_value(&every_type(), &bytes).unwrap(), values);
 }
@@ -157,6 +159,7 @@ proptest! {
         t in proptest::option::of(".{0,12}"),
         b in proptest::option::of(proptest::collection::vec(any::<u8>(), 0..12)),
         f in proptest::option::of(any::<bool>()),
+        s in proptest::option::of(any::<i64>()),
     ) {
         let values = vec![
             or_null(i, Value::Integer),
@@ -164,8 +167,25 @@ proptest! {
             or_null(t, Value::Text),
             or_null(b, Value::Blob),
             or_null(f, Value::Boolean),
+            or_null(s, Value::Timestamp),
         ];
         let bytes = encode_row_value(&values);
         prop_assert_eq!(decode_row_value(&every_type(), &bytes).unwrap(), values);
     }
+}
+
+#[test]
+fn a_timestamp_is_tag_six_then_eight_big_endian_bytes() {
+    let bytes = encode_row_value(&[Value::Timestamp(0x0102_0304_0506_0708)]);
+    assert_eq!(bytes, [1, 0x06, 1, 2, 3, 4, 5, 6, 7, 8]);
+    let columns = [column("s", DataType::Timestamp, false)];
+    assert_eq!(
+        decode_row_value(&columns, &bytes).unwrap(),
+        [Value::Timestamp(0x0102_0304_0506_0708)]
+    );
+    // An INTEGER column does not take a TIMESTAMP tag, and a TIMESTAMP column does not take an
+    // INTEGER tag, though both payloads are eight bytes.
+    assert!(decode_row_value(&[column("i", DataType::Integer, false)], &bytes).is_err());
+    let integer = encode_row_value(&[Value::Integer(5)]);
+    assert!(decode_row_value(&columns, &integer).is_err());
 }

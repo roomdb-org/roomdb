@@ -2,7 +2,8 @@
 //!
 //! Every value encoding is self-delimiting, so a list of values encodes as the concatenation of
 //! their encodings, and [`decode_key_values`] reads them back given the column types. NULL is `0x00`
-//! for every type.
+//! for every type. A TIMESTAMP uses the INTEGER encoding of its microseconds, so keys sort in time
+//! order.
 
 use roomdb_storage::keyenc::{
     decode_bool, decode_bytes, decode_f64, decode_i64, encode_bool, encode_bytes, encode_f64,
@@ -22,6 +23,7 @@ pub(crate) fn encode_key_value(value: &Value) -> Vec<u8> {
         Value::Text(s) => encode_bytes(Some(s.as_bytes())),
         Value::Blob(b) => encode_bytes(Some(b)),
         Value::Boolean(b) => encode_bool(Some(*b)),
+        Value::Timestamp(t) => encode_i64(Some(*t)),
     }
 }
 
@@ -31,8 +33,8 @@ pub(crate) fn encode_key_values(values: &[Value]) -> Vec<u8> {
 }
 
 /// Decodes one value of type `data_type` from the front of `bytes`. Returns the value and the number
-/// of bytes it used, or `None` if the bytes are not a valid encoding of that type. A TIMESTAMP or
-/// NULL type has no key encoding here and always returns `None`.
+/// of bytes it used, or `None` if the bytes are not a valid encoding of that type. The NULL type has
+/// no key encoding here and always returns `None`.
 pub(crate) fn decode_key_value(data_type: DataType, bytes: &[u8]) -> Option<(Value, usize)> {
     match data_type {
         DataType::Integer => {
@@ -59,7 +61,11 @@ pub(crate) fn decode_key_value(data_type: DataType, bytes: &[u8]) -> Option<(Val
             let (value, used) = decode_bytes(bytes)?;
             Some((value.map_or(Value::Null, Value::Blob), used))
         }
-        DataType::Timestamp | DataType::Null => None,
+        DataType::Timestamp => {
+            let (value, used) = decode_i64(bytes)?;
+            Some((value.map_or(Value::Null, Value::Timestamp), used))
+        }
+        DataType::Null => None,
     }
 }
 

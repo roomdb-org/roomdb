@@ -15,6 +15,7 @@ use crate::ast;
 use crate::drop_flags::DropFlags;
 use crate::error::{Error, Position, Result};
 use crate::room_db_dialect::RoomDbDialect;
+use crate::timestamp::parse_timestamp;
 
 /// Parses a script into RoomDB statements.
 pub(crate) fn parse(sql: &str) -> Result<Vec<ast::Statement>> {
@@ -414,7 +415,7 @@ fn cast_target(data_type: ast::DataType) -> Result<ast::DataType> {
         | ast::DataType::Text
         | ast::DataType::Boolean => Ok(data_type),
         ast::DataType::Blob => unsupported("CAST to BLOB"),
-        ast::DataType::Timestamp => unsupported("CAST to TIMESTAMP"),
+        ast::DataType::Timestamp => Ok(data_type),
         ast::DataType::Null => unsupported("CAST to NULL"),
     }
 }
@@ -1461,8 +1462,34 @@ fn lower_expr_node(expr: &sp::Expr, aggregates: bool) -> Result<ast::Expr> {
                 data_type: cast_target(data_type_of(data_type)?)?,
             }
         }
+        E::TypedString(typed) => typed_string(typed)?,
         E::Subquery(_) | E::Exists { .. } => return unsupported("subquery expression"),
         other => return unsupported(format!("expression `{other}`")),
+    })
+}
+
+/// Lowers a typed string literal. Only `TIMESTAMP '...'` is in the subset. Its text is checked
+/// here, so a bad literal fails at parse time, and it lowers to `CAST('...' AS TIMESTAMP)`.
+fn typed_string(typed: &sp::TypedString) -> Result<ast::Expr> {
+    reject(typed.uses_odbc_syntax, "ODBC literal syntax")?;
+    let text = match (&typed.data_type, &typed.value.value) {
+        (
+            sp::DataType::Timestamp(
+                None,
+                sp::TimezoneInfo::None | sp::TimezoneInfo::WithoutTimeZone,
+            ),
+            sp::Value::SingleQuotedString(text),
+        ) => text,
+        (data_type, _) => return unsupported(format!("typed literal `{data_type} '...'`")),
+    };
+    if parse_timestamp(text).is_none() {
+        return Err(Error::InvalidLiteral(format!(
+            "TIMESTAMP {text:?} is not a timestamp in the form YYYY-MM-DD [HH:MM:SS[.ffffff]]"
+        )));
+    }
+    Ok(ast::Expr::Cast {
+        expr: Box::new(ast::Expr::Literal(ast::Literal::Text(text.clone()))),
+        data_type: ast::DataType::Timestamp,
     })
 }
 

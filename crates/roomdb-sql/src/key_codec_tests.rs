@@ -13,17 +13,21 @@ fn arb_value_of(data_type: DataType) -> BoxedStrategy<Value> {
             .prop_map(Value::Blob)
             .boxed(),
         DataType::Boolean => any::<bool>().prop_map(Value::Boolean).boxed(),
-        DataType::Timestamp | DataType::Null => Just(Value::Null).boxed(),
+        DataType::Timestamp => (crate::timestamp::TIMESTAMP_MIN..=crate::timestamp::TIMESTAMP_MAX)
+            .prop_map(Value::Timestamp)
+            .boxed(),
+        DataType::Null => Just(Value::Null).boxed(),
     };
     prop_oneof![1 => Just(Value::Null), 9 => value].boxed()
 }
 
-const STORED_TYPES: [DataType; 5] = [
+const STORED_TYPES: [DataType; 6] = [
     DataType::Integer,
     DataType::Real,
     DataType::Text,
     DataType::Blob,
     DataType::Boolean,
+    DataType::Timestamp,
 ];
 
 #[test]
@@ -34,6 +38,7 @@ fn each_type_round_trips_including_null() {
         (DataType::Text, Value::Text("héllo\0".to_owned())),
         (DataType::Blob, Value::Blob(vec![0, 1, 0xFF])),
         (DataType::Boolean, Value::Boolean(true)),
+        (DataType::Timestamp, Value::Timestamp(-1)),
     ];
     for (data_type, value) in samples {
         for candidate in [value, Value::Null] {
@@ -53,9 +58,24 @@ fn null_is_one_zero_byte_for_every_type() {
 }
 
 #[test]
-fn timestamp_and_null_types_have_no_key_encoding() {
-    assert_eq!(decode_key_value(DataType::Timestamp, &[0x00]), None);
+fn the_null_type_has_no_key_encoding() {
     assert_eq!(decode_key_value(DataType::Null, &[0x00]), None);
+}
+
+#[test]
+fn a_timestamp_key_is_the_integer_key_of_its_microseconds() {
+    for micros in [
+        crate::timestamp::TIMESTAMP_MIN,
+        -1,
+        0,
+        1,
+        crate::timestamp::TIMESTAMP_MAX,
+    ] {
+        assert_eq!(
+            encode_key_value(&Value::Timestamp(micros)),
+            encode_key_value(&Value::Integer(micros))
+        );
+    }
 }
 
 #[test]
@@ -124,8 +144,9 @@ proptest! {
         t in arb_value_of(DataType::Text),
         b in arb_value_of(DataType::Blob),
         f in arb_value_of(DataType::Boolean),
+        s in arb_value_of(DataType::Timestamp),
     ) {
-        let values = vec![i, r, t, b, f];
+        let values = vec![i, r, t, b, f, s];
         let bytes = encode_key_values(&values);
         let (decoded, used) = decode_key_values(&STORED_TYPES, &bytes).unwrap();
         prop_assert_eq!(decoded, values);

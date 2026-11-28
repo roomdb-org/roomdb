@@ -1,0 +1,294 @@
+# TIMESTAMP: microseconds since 1970-01-01 00:00:00 UTC, years 0001 to 9999, no time zones.
+# Literals, CAST to and from TEXT, comparison, ordering, aggregates, keys and indexes, and the
+# refusals.
+
+# Literals and their canonical text.
+
+query T
+SELECT CAST(TIMESTAMP '2024-02-29 12:34:56' AS TEXT)
+----
+2024-02-29 12:34:56
+
+query T
+SELECT TIMESTAMP '2024-02-29'
+----
+2024-02-29 00:00:00
+
+query T
+SELECT TIMESTAMP '2024-02-29T01:02:03.5'
+----
+2024-02-29 01:02:03.500000
+
+query T
+SELECT TIMESTAMP '1969-12-31 23:59:59.999999'
+----
+1969-12-31 23:59:59.999999
+
+query T
+SELECT TIMESTAMP '1970-01-01 00:00:00.000000'
+----
+1970-01-01 00:00:00
+
+query TT
+SELECT TIMESTAMP '0001-01-01', TIMESTAMP '9999-12-31 23:59:59.999999'
+----
+0001-01-01 00:00:00 9999-12-31 23:59:59.999999
+
+# A literal that is not a timestamp fails when the statement is parsed.
+
+statement error (22003)
+SELECT TIMESTAMP '2023-02-29'
+
+statement error (22003)
+SELECT TIMESTAMP '2024-13-01'
+
+statement error (22003)
+SELECT TIMESTAMP '2024-01-01 24:00:00'
+
+statement error (22003)
+SELECT TIMESTAMP '2024-01-01 00:00:00+05:00'
+
+statement error (22003)
+SELECT TIMESTAMP '0000-01-01'
+
+statement error (0A000)
+SELECT TIMESTAMP WITH TIME ZONE '2024-01-01'
+
+statement error (0A000)
+SELECT DATE '2024-01-01'
+
+# CAST from TEXT parses at run time.
+
+query T
+SELECT CAST('  1900-03-01 ' AS TIMESTAMP)
+----
+1900-03-01 00:00:00
+
+query T
+SELECT CAST(CAST('2000-02-29 23:59:59.000001' AS TIMESTAMP) AS TIMESTAMP)
+----
+2000-02-29 23:59:59.000001
+
+query T
+SELECT CAST(NULL AS TIMESTAMP)
+----
+NULL
+
+query error (22018)
+SELECT CAST('1900-02-29' AS TIMESTAMP)
+
+query error (22018)
+SELECT CAST('yesterday' AS TIMESTAMP)
+
+# No conversion between TIMESTAMP and INTEGER, REAL or BOOLEAN.
+
+statement error (0A000)
+SELECT CAST(TIMESTAMP '2024-01-01' AS INTEGER)
+
+statement error (0A000)
+SELECT CAST(TIMESTAMP '2024-01-01' AS REAL)
+
+statement error (0A000)
+SELECT CAST(TIMESTAMP '2024-01-01' AS BOOLEAN)
+
+statement error (0A000)
+SELECT CAST(1 AS TIMESTAMP)
+
+statement error (0A000)
+SELECT CAST(1.5 AS TIMESTAMP)
+
+statement error (0A000)
+SELECT CAST(TRUE AS TIMESTAMP)
+
+# No arithmetic, and no comparison with TEXT or INTEGER.
+
+statement error (42804)
+SELECT TIMESTAMP '2024-01-01' + 1
+
+statement error (42804)
+SELECT -TIMESTAMP '2024-01-01'
+
+statement error (42804)
+SELECT TIMESTAMP '2024-01-01' = '2024-01-01'
+
+statement error (42804)
+SELECT TIMESTAMP '2024-01-01' < 5
+
+# Comparison.
+
+query IIII
+SELECT TIMESTAMP '1969-12-31 23:59:59.999999' < TIMESTAMP '1970-01-01', TIMESTAMP '2024-01-01' = CAST('2024-01-01 00:00:00' AS TIMESTAMP), TIMESTAMP '2024-01-01 00:00:00.000001' > TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-01' <> TIMESTAMP '2024-01-02'
+----
+1 1 1 1
+
+query I
+SELECT TIMESTAMP '2024-01-01' = NULL IS NULL
+----
+1
+
+# A table keyed by TIMESTAMP, with a TIMESTAMP column under a secondary index.
+
+statement ok
+CREATE TABLE events (at TIMESTAMP PRIMARY KEY, name TEXT NOT NULL, due TIMESTAMP, kind TEXT)
+
+statement ok
+CREATE INDEX events_due ON events (due)
+
+statement count 6
+INSERT INTO events VALUES (TIMESTAMP '2024-03-01 09:00:00', 'standup', TIMESTAMP '2024-03-01 09:15:00', 'meet'), (TIMESTAMP '1969-07-20 20:17:40', 'landing', NULL, 'space'), (TIMESTAMP '2000-01-01', 'y2k', TIMESTAMP '1999-12-31 23:59:59.999999', 'bug'), (CAST('1970-01-01' AS TIMESTAMP), 'epoch', TIMESTAMP '1970-01-01', 'bug'), (TIMESTAMP '0001-01-01', 'first', TIMESTAMP '9999-12-31', 'edge'), (TIMESTAMP '2024-03-01 09:00:00.000001', 'late', TIMESTAMP '2024-03-01 09:15:00', 'meet')
+
+query TT
+SELECT at, name FROM events ORDER BY at
+----
+0001-01-01 00:00:00 first
+1969-07-20 20:17:40 landing
+1970-01-01 00:00:00 epoch
+2000-01-01 00:00:00 y2k
+2024-03-01 09:00:00 standup
+2024-03-01 09:00:00.000001 late
+
+query T
+SELECT name FROM events ORDER BY at DESC LIMIT 2
+----
+late
+standup
+
+query T
+SELECT name FROM events WHERE at >= TIMESTAMP '1970-01-01' AND at < TIMESTAMP '2024-03-01 09:00:00.000001' ORDER BY at
+----
+epoch
+y2k
+standup
+
+query T
+SELECT name FROM events WHERE at BETWEEN TIMESTAMP '1969-01-01' AND TIMESTAMP '1970-01-01' ORDER BY name
+----
+epoch
+landing
+
+query T
+SELECT name FROM events WHERE due IN (TIMESTAMP '1970-01-01', TIMESTAMP '9999-12-31') ORDER BY name
+----
+epoch
+first
+
+query TT
+SELECT name, due FROM events ORDER BY due, name
+----
+landing NULL
+epoch 1970-01-01 00:00:00
+y2k 1999-12-31 23:59:59.999999
+late 2024-03-01 09:15:00
+standup 2024-03-01 09:15:00
+first 9999-12-31 00:00:00
+
+# A duplicate primary key, and a TEXT or INTEGER value in a TIMESTAMP column.
+
+statement error (23505)
+INSERT INTO events VALUES (TIMESTAMP '2000-01-01 00:00:00', 'again', NULL, NULL)
+
+statement error (42804)
+INSERT INTO events VALUES ('2030-01-01', 'text', NULL, NULL)
+
+statement error (42804)
+INSERT INTO events VALUES (5, 'int', NULL, NULL)
+
+statement error (42804)
+UPDATE events SET due = '2030-01-01' WHERE name = 'y2k'
+
+statement count 1
+UPDATE events SET due = CAST('2030-01-01 12:00:00' AS TIMESTAMP) WHERE name = 'y2k'
+
+query T
+SELECT due FROM events WHERE name = 'y2k'
+----
+2030-01-01 12:00:00
+
+# MIN, MAX, COUNT, DISTINCT and GROUP BY.
+
+query TTI
+SELECT MIN(at), MAX(at), COUNT(due) FROM events
+----
+0001-01-01 00:00:00 2024-03-01 09:00:00.000001 5
+
+query T
+SELECT DISTINCT due FROM events ORDER BY due
+----
+NULL
+1970-01-01 00:00:00
+2024-03-01 09:15:00
+2030-01-01 12:00:00
+9999-12-31 00:00:00
+
+query TI
+SELECT due, COUNT(*) FROM events GROUP BY due ORDER BY due
+----
+NULL 1
+1970-01-01 00:00:00 1
+2024-03-01 09:15:00 2
+2030-01-01 12:00:00 1
+9999-12-31 00:00:00 1
+
+query I
+SELECT COUNT(DISTINCT due) FROM events
+----
+4
+
+query TT
+SELECT kind, MAX(due) FROM events GROUP BY kind HAVING MAX(due) > TIMESTAMP '2000-01-01' ORDER BY kind
+----
+bug 2030-01-01 12:00:00
+edge 9999-12-31 00:00:00
+meet 2024-03-01 09:15:00
+
+statement error (42804)
+SELECT SUM(at) FROM events
+
+statement error (42804)
+SELECT AVG(due) FROM events
+
+# A UNIQUE TIMESTAMP column.
+
+statement ok
+CREATE TABLE shifts (id INTEGER PRIMARY KEY, starts TIMESTAMP UNIQUE)
+
+statement count 2
+INSERT INTO shifts VALUES (1, TIMESTAMP '2024-01-01 08:00:00'), (2, TIMESTAMP '2024-01-01 08:00:00.5')
+
+statement error (23505)
+INSERT INTO shifts VALUES (3, CAST('2024-01-01T08:00:00' AS TIMESTAMP))
+
+statement count 1
+INSERT INTO shifts VALUES (3, NULL)
+
+statement count 1
+DELETE FROM shifts WHERE starts < TIMESTAMP '2024-01-01 08:00:00.1'
+
+query IT
+SELECT id, CAST(starts AS TEXT) FROM shifts ORDER BY id
+----
+2 2024-01-01 08:00:00.500000
+3 NULL
+
+# CASE results and CHECK constraints take TIMESTAMP.
+
+query T
+SELECT CASE WHEN id = 2 THEN starts ELSE TIMESTAMP '1970-01-01' END FROM shifts ORDER BY id
+----
+2024-01-01 08:00:00.500000
+1970-01-01 00:00:00
+
+statement ok
+CREATE TABLE windows (id INTEGER PRIMARY KEY, opens TIMESTAMP NOT NULL, closes TIMESTAMP, CHECK (closes > opens), CHECK (opens >= TIMESTAMP '2000-01-01'))
+
+statement count 1
+INSERT INTO windows VALUES (1, TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02')
+
+statement error (23514)
+INSERT INTO windows VALUES (2, TIMESTAMP '2024-01-02', TIMESTAMP '2024-01-01')
+
+statement error (23514)
+INSERT INTO windows VALUES (3, TIMESTAMP '1999-12-31 23:59:59.999999', NULL)
+
+statement error (23502)
+INSERT INTO windows VALUES (4, NULL, NULL)

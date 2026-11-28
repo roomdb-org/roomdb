@@ -133,6 +133,7 @@ mod stored_index;
 mod stored_table;
 mod table;
 mod table_ref;
+mod timestamp;
 mod update;
 mod value;
 
@@ -159,6 +160,7 @@ pub use session_error::{SessionError, SessionResult};
 pub use session_output::SessionOutput;
 pub use stored_catalog::StoredCatalog;
 pub use table::Table;
+pub use timestamp::{TIMESTAMP_MAX, TIMESTAMP_MIN, format_timestamp, parse_timestamp};
 pub use value::Value;
 
 /// Binds one parsed statement against a catalog.

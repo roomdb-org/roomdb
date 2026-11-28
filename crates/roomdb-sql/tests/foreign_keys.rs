@@ -753,3 +753,76 @@ fn a_check_with_in_case_and_cast_is_stored_and_enforced_after_reopen() {
     );
     tree.rollback(txn).unwrap();
 }
+
+#[test]
+fn timestamp_keys_foreign_keys_and_checks_are_stored_and_enforced_after_reopen() {
+    let vfs = SimVfs::new();
+    let mut tree = new_tree(&vfs);
+    let txn = tree.begin().unwrap();
+    ok(
+        &mut tree,
+        txn,
+        "CREATE TABLE days (day TIMESTAMP PRIMARY KEY, CHECK (day >= TIMESTAMP '2000-01-01'))",
+    );
+    ok(
+        &mut tree,
+        txn,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, day TIMESTAMP REFERENCES days (day))",
+    );
+    ok(
+        &mut tree,
+        txn,
+        "INSERT INTO days VALUES (TIMESTAMP '2024-02-29'), (TIMESTAMP '2000-01-01')",
+    );
+    ok(
+        &mut tree,
+        txn,
+        "INSERT INTO notes VALUES (1, TIMESTAMP '2024-02-29')",
+    );
+    tree.commit(txn).unwrap();
+    drop(tree);
+
+    let mut tree = BTree::open(&vfs, PATH, CACHE).unwrap();
+    let txn = tree.begin().unwrap();
+    assert_eq!(
+        rows(&mut tree, txn, "SELECT day FROM days ORDER BY day"),
+        vec![
+            vec![Value::Timestamp(946_684_800_000_000)],
+            vec![Value::Timestamp(1_709_164_800_000_000)],
+        ]
+    );
+    let error = refused(
+        &mut tree,
+        txn,
+        "INSERT INTO days VALUES (TIMESTAMP '1999-12-31 23:59:59.999999')",
+    );
+    assert!(
+        matches!(error, ExecError::Row(RowError::CheckViolation { .. })),
+        "{error:?}"
+    );
+    let error = refused(
+        &mut tree,
+        txn,
+        "INSERT INTO notes VALUES (2, TIMESTAMP '2024-02-28')",
+    );
+    assert!(
+        matches!(
+            error,
+            ExecError::Row(RowError::ForeignKeyMissingParent { .. })
+        ),
+        "{error:?}"
+    );
+    let error = refused(
+        &mut tree,
+        txn,
+        "DELETE FROM days WHERE day > TIMESTAMP '2001-01-01'",
+    );
+    assert!(
+        matches!(
+            error,
+            ExecError::Row(RowError::ForeignKeyStillReferenced { .. })
+        ),
+        "{error:?}"
+    );
+    tree.rollback(txn).unwrap();
+}
