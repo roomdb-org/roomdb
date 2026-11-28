@@ -14,6 +14,10 @@
 //! Number rules. REAL to INTEGER truncates toward zero, and fails when the truncated value is out of
 //! the i64 range. INTEGER and BOOLEAN to REAL give 1.0, 0.0 and the value as a float. REAL to TEXT
 //! uses Rust's shortest round-trip form with a fraction, such as `1.0`, `1.5` or `1e30`.
+//!
+//! BLOB rules. TEXT to BLOB gives the UTF-8 bytes of the text. BLOB to TEXT gives the text whose
+//! UTF-8 bytes are the blob, and fails when the bytes are not valid UTF-8. BLOB to BLOB is the
+//! identity. The binder refuses BLOB with any other type.
 
 use crate::ast::DataType;
 use crate::eval::normal_real;
@@ -26,6 +30,8 @@ pub(crate) fn cast_value(value: &Value, target: DataType) -> Result<Value, EvalE
         return Ok(Value::Null);
     }
     match (value, target) {
+        (Value::Blob(bytes), DataType::Text) => blob_to_text(bytes).map(Value::Text),
+        (Value::Blob(bytes), DataType::Blob) => Ok(Value::Blob(bytes.clone())),
         (Value::Blob(_), _) => Err(EvalError::TypeMismatch { operator: "CAST" }),
         (Value::Integer(i), DataType::Integer) => Ok(Value::Integer(*i)),
         (Value::Integer(i), DataType::Real) => Ok(Value::Real(*i as f64)),
@@ -39,6 +45,7 @@ pub(crate) fn cast_value(value: &Value, target: DataType) -> Result<Value, EvalE
         (Value::Text(s), DataType::Real) => parse_real(s).map(Value::Real),
         (Value::Text(s), DataType::Text) => Ok(Value::Text(s.clone())),
         (Value::Text(s), DataType::Boolean) => parse_boolean(s).map(Value::Boolean),
+        (Value::Text(s), DataType::Blob) => Ok(Value::Blob(s.as_bytes().to_vec())),
         (Value::Boolean(b), DataType::Integer) => Ok(Value::Integer(i64::from(*b))),
         (Value::Boolean(b), DataType::Real) => Ok(Value::Real(if *b { 1.0 } else { 0.0 })),
         (Value::Boolean(b), DataType::Text) => Ok(Value::Text(b.to_string())),
@@ -48,6 +55,16 @@ pub(crate) fn cast_value(value: &Value, target: DataType) -> Result<Value, EvalE
         }
         (Value::Null, _) => Ok(Value::Null),
     }
+}
+
+/// BLOB to TEXT. The bytes must be valid UTF-8.
+fn blob_to_text(bytes: &[u8]) -> Result<String, EvalError> {
+    String::from_utf8(bytes.to_vec()).map_err(|error| EvalError::InvalidCast {
+        message: format!(
+            "BLOB is not valid UTF-8 at byte {}, so it cannot be cast to TEXT",
+            error.utf8_error().valid_up_to()
+        ),
+    })
 }
 
 /// REAL to INTEGER, truncating toward zero. The result must fit in i64.
@@ -147,3 +164,7 @@ fn invalid(text: &str, target: &str) -> EvalError {
         message: format!("cannot cast {text:?} to {target}"),
     }
 }
+
+#[cfg(test)]
+#[path = "eval_cast_tests.rs"]
+mod tests;

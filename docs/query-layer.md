@@ -9,13 +9,13 @@ The M4 status in milestones.md lists what is built. Parts of the subset below ar
 - DDL: `CREATE/DROP TABLE`, `CREATE/DROP INDEX`, constraints (PK, UNIQUE, NOT NULL, FK, CHECK).
 - DML: `INSERT`, `UPDATE`, `DELETE`, `SELECT` with `WHERE`, `JOIN` (inner/left), `GROUP BY`, `ORDER BY`, `LIMIT`, aggregates.
 - Transactions: `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `SET TRANSACTION ISOLATION LEVEL`. REPEATABLE READ and READ UNCOMMITTED are refused by name.
+- Types: `INTEGER` (i64), `REAL` (f64), `TEXT`, `BLOB`, `BOOLEAN`, `TIMESTAMP`, `NULL`.
 
 **SET TRANSACTION** (M4 slice 30). `SET TRANSACTION ISOLATION LEVEL {SERIALIZABLE | SNAPSHOT | READ COMMITTED}` sets the level of the open explicit transaction. It is allowed only before the transaction's first statement, and it overrides a level named in BEGIN. When several are given, the last one wins. After any statement it fails with `SetTransactionTooLate`, even if that statement failed, and a SAVEPOINT counts as a statement. That error does not doom the transaction, which stays open at its level. Outside an explicit transaction it fails with `NoTransaction`, since RoomDB has no warnings. The session begins a new storage transaction at the new level and rolls back the one BEGIN started, which has done nothing. So the snapshot and the age-limit clock start at the SET TRANSACTION.
-- Types: `INTEGER` (i64), `REAL` (f64), `TEXT`, `BLOB`, `BOOLEAN`, `TIMESTAMP`, `NULL`.
 
 **Pipeline**
 
-1. Parse: `sqlparser-rs` into an AST, using a custom RoomDB dialect and an exact pinned version, then lowered into RoomDB's own smaller AST so upstream breaking changes stay inside one module. Built as roomdb-sql (M4 slice 1), with identifiers folded to lowercase unless quoted. Refused by name: 1abc, 0x1F, 0o17, 0b101 and ORDER BY ALL. HAVING, DISTINCT, OFFSET, IN, BETWEEN, CASE and CAST are supported (M4 slice 17). LIKE and string aliases stay refused.
+1. Parse: `sqlparser-rs` into an AST, using a custom RoomDB dialect and an exact pinned version, then lowered into RoomDB's own smaller AST so upstream breaking changes stay inside one module. Built as roomdb-sql (M4 slice 1), with identifiers folded to lowercase unless quoted. Refused by name: 1abc, 0x1F, 0o17, 0b101 and ORDER BY ALL. HAVING, DISTINCT, OFFSET, IN, BETWEEN, CASE and CAST are supported (M4 slice 17). CAST between TEXT and BLOB is supported (M4 slice 29). TEXT to BLOB gives the UTF-8 bytes, and BLOB to TEXT fails at run time on bytes that are not valid UTF-8. CAST between BLOB and INTEGER, REAL or BOOLEAN is refused by name, and so is CAST to NULL. LIKE and string aliases stay refused.
 2. Bind: resolve names and types against the catalog. Built.
 3. Plan: logical plan, rule-based rewrites (predicate pushdown, constant folding), then index selection. Not built: every read scans the whole table in primary key order, then filters.
 4. Execute: physical operators (SeqScan, IndexScan, Filter, Project, NestedLoopJoin, HashJoin, Sort, HashAggregate, Insert/Update/Delete) pulled via `next()`.

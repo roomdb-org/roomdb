@@ -120,7 +120,7 @@ fn refuses_joins_outside_inner_and_left() {
 fn refuses_expression_forms_outside_the_subset() {
     let cases = [
         ("SELECT a FROM t WHERE a LIKE 'x%'", "LIKE"),
-        ("SELECT CAST(a AS BLOB) FROM t", "CAST to BLOB"),
+        ("SELECT CAST(a AS NULL) FROM t", "CAST to NULL"),
         ("SELECT CAST(a AS TIMESTAMP) FROM t", "CAST to TIMESTAMP"),
         ("SELECT TRY_CAST(a AS INTEGER) FROM t", "TRY_CAST"),
         ("SELECT a::INTEGER FROM t", "the :: cast operator"),

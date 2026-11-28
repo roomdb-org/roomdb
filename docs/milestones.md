@@ -131,9 +131,10 @@ Not built in M4. Each item has a git-bug ticket, labelled m4:
 - Joins. The binder accepts them and the executor refuses them (80de53b).
 - A planner. Every read scans the whole table in primary key order and then filters, and no read uses an index (0a0740f). Predicate pushdown and constant folding are also not built (3743134).
 - SQL through the public roomdb facade. roomdb does not depend on roomdb-sql, and Session runs on a raw BTree (06e04dc).
-- The TIMESTAMP type (cc95fc0), the % operator (e1a5559), CAST to and from BLOB (78a5ec7), and the SET DEFAULT foreign key action (da6cb0b).
+- The TIMESTAMP type (cc95fc0), the % operator (e1a5559), and the SET DEFAULT foreign key action (da6cb0b).
+- Parser fuzzing (7db1f59).
 
 Built after slice 24, one git-bug ticket each:
 
 - SET TRANSACTION ISOLATION LEVEL (c997979, slice 30). It is allowed before the first statement of an explicit transaction and fails after one. It is refused outside a transaction. See query-layer.md.
-- Parser fuzzing (7db1f59).
+- CAST to and from BLOB (78a5ec7, slice 29). TEXT to BLOB gives UTF-8 bytes. BLOB to TEXT works only for valid UTF-8 and otherwise fails at run time. BLOB to BLOB is the identity. BLOB with INTEGER, REAL or BOOLEAN is refused by name.

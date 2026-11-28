@@ -39,7 +39,7 @@ pub enum EvalError {
         column: usize,
     },
     /// A CAST has no value of the target type for its input: text that is not a number of that
-    /// type, or a REAL outside the range of INTEGER.
+    /// type, a REAL outside the range of INTEGER, or a BLOB that is not valid UTF-8 cast to TEXT.
     #[error("{message}")]
     InvalidCast {
         /// What failed, naming the value and the target type.

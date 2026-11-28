@@ -413,7 +413,7 @@ fn cast_target(data_type: ast::DataType) -> Result<ast::DataType> {
         | ast::DataType::Real
         | ast::DataType::Text
         | ast::DataType::Boolean => Ok(data_type),
-        ast::DataType::Blob => unsupported("CAST to BLOB"),
+        ast::DataType::Blob => Ok(data_type),
         ast::DataType::Timestamp => unsupported("CAST to TIMESTAMP"),
         ast::DataType::Null => unsupported("CAST to NULL"),
     }
