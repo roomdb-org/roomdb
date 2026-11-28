@@ -59,12 +59,13 @@ pub use roomdb_storage::{Isolation, PurgeStats, TxnId};
 
 pub use crate::database::Database;
 pub use crate::options::Options;
+pub use crate::output::{Output, OutputKind};
 pub use crate::read_only::ReadOnly;
+pub use crate::result_set::ResultSet;
 pub use crate::snapshot::Snapshot;
 pub use crate::sql_error::{SqlError, SqlErrorKind};
 pub use crate::transaction::Transaction;
-pub use roomdb_sql::ast::DataType;
-pub use roomdb_sql::{Output, ResultSet, Value};
+pub use crate::value::{DataType, Value};
 use roomdb_storage::BTree;
 
 pub(crate) fn lock<V: Vfs>(tree: &Mutex<BTree<V>>) -> MutexGuard<'_, BTree<V>> {
@@ -73,8 +74,11 @@ pub(crate) fn lock<V: Vfs>(tree: &Mutex<BTree<V>>) -> MutexGuard<'_, BTree<V>> {
 
 mod database;
 mod options;
+mod output;
 mod read_only;
+mod result_set;
 mod snapshot;
 mod sql_error;
 mod sql_script;
 mod transaction;
+mod value;

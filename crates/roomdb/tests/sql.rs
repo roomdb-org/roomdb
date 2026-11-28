@@ -1,7 +1,7 @@
 //! SQL through the public API: transactions, autocommit, snapshots and read-only handles. Every
 //! test drives the database through `roomdb` alone, on a simulated file system.
 
-use roomdb::{Database, Isolation, Options, Output, SqlErrorKind, Value};
+use roomdb::{Database, Isolation, Options, Output, OutputKind, ResultSet, SqlErrorKind, Value};
 use roomdb_sim::{CrashMode, SimVfs};
 
 const SCHEMA: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)";
@@ -12,16 +12,39 @@ fn create(vfs: &SimVfs) -> Database<SimVfs> {
 
 /// The ids in `t`, in order, read with `query` on the latest committed data.
 fn ids(db: &Database<SimVfs>) -> Vec<i64> {
-    int_column(db.query("SELECT id FROM t ORDER BY id").unwrap().rows)
+    int_column(db.query("SELECT id FROM t ORDER BY id").unwrap().rows())
 }
 
-fn int_column(rows: Vec<Vec<Value>>) -> Vec<i64> {
-    rows.into_iter()
+fn int_column(rows: &[Vec<Value>]) -> Vec<i64> {
+    rows.iter()
         .map(|row| match row.as_slice() {
-            [Value::Integer(id)] => *id,
+            [id] => id
+                .as_integer()
+                .unwrap_or_else(|| panic!("expected an integer, got {id:?}")),
             other => panic!("expected one integer, got {other:?}"),
         })
         .collect()
+}
+
+/// Each row of `set` as one line of SQL text: its values separated by ", ", NULL as NULL and text
+/// in quotes. Lets a test compare whole rows.
+fn rows_text(set: &ResultSet) -> Vec<String> {
+    set.rows()
+        .iter()
+        .map(|row| row.iter().map(cell_text).collect::<Vec<_>>().join(", "))
+        .collect()
+}
+
+fn cell_text(value: &Value) -> String {
+    if value.is_null() {
+        "NULL".to_owned()
+    } else if let Some(text) = value.as_text() {
+        format!("'{text}'")
+    } else if let Some(integer) = value.as_integer() {
+        integer.to_string()
+    } else {
+        format!("{:?}", value.data_type())
+    }
 }
 
 #[test]
@@ -34,19 +57,16 @@ fn ddl_and_dml_run_inside_a_transaction_and_commit() {
             "{SCHEMA}; INSERT INTO t VALUES (1, 'a'), (2, 'b'); UPDATE t SET name = 'c' WHERE id = 2"
         ))
         .unwrap();
+    let kinds: Vec<OutputKind> = outputs.iter().map(Output::kind).collect();
     assert_eq!(
-        outputs,
-        vec![Output::Ddl, Output::Affected(2), Output::Affected(1)]
+        kinds,
+        vec![OutputKind::Ddl, OutputKind::Affected, OutputKind::Affected]
     );
+    let counts: Vec<Option<u64>> = outputs.iter().map(Output::affected).collect();
+    assert_eq!(counts, vec![None, Some(2), Some(1)]);
     let rows = tx.query("SELECT id, name FROM t ORDER BY id").unwrap();
-    assert_eq!(rows.columns, vec!["id".to_owned(), "name".to_owned()]);
-    assert_eq!(
-        rows.rows,
-        vec![
-            vec![Value::Integer(1), Value::Text("a".into())],
-            vec![Value::Integer(2), Value::Text("c".into())],
-        ]
-    );
+    assert_eq!(rows.columns(), &["id".to_owned(), "name".to_owned()]);
+    assert_eq!(rows_text(&rows), ["1, 'a'", "2, 'c'"]);
     // Not committed yet: a snapshot does not see the table.
     let err = db.query("SELECT id FROM t").unwrap_err();
     assert_eq!(err.kind(), SqlErrorKind::Bind, "{err}");
@@ -92,7 +112,7 @@ fn a_failed_statement_leaves_the_transaction_usable() {
     // The first statement kept its row, the failed one left nothing, and the transaction goes on.
     tx.execute("INSERT INTO t VALUES (4, 'd')").unwrap();
     assert_eq!(
-        int_column(tx.query("SELECT id FROM t ORDER BY id").unwrap().rows),
+        int_column(tx.query("SELECT id FROM t ORDER BY id").unwrap().rows()),
         vec![1, 2, 4]
     );
     tx.commit().unwrap();
@@ -135,7 +155,7 @@ fn syntax_errors_and_transaction_control_are_refused() {
     let err = tx.query("INSERT INTO t VALUES (2, 'b')").unwrap_err();
     assert_eq!(err.kind(), SqlErrorKind::NotAQuery);
     assert_eq!(
-        int_column(tx.query("SELECT id FROM t").unwrap().rows),
+        int_column(tx.query("SELECT id FROM t").unwrap().rows()),
         vec![1],
         "a refused query runs nothing"
     );
@@ -164,8 +184,8 @@ fn a_write_conflict_between_two_transactions_is_retryable() {
     first.commit().unwrap();
     // The retry runs once the holder has ended.
     db.execute("UPDATE t SET name = 'c' WHERE id = 1").unwrap();
-    let rows = db.query("SELECT name FROM t").unwrap().rows;
-    assert_eq!(rows, vec![vec![Value::Text("c".into())]]);
+    let rows = db.query("SELECT name FROM t").unwrap();
+    assert_eq!(rows_text(&rows), ["'c'"]);
 }
 
 #[test]
@@ -176,7 +196,7 @@ fn a_doomed_snapshot_transaction_refuses_later_statements_and_its_commit() {
         .unwrap();
     let tx = db.begin_with(Isolation::Snapshot).unwrap();
     assert_eq!(
-        int_column(tx.query("SELECT id FROM t").unwrap().rows),
+        int_column(tx.query("SELECT id FROM t").unwrap().rows()),
         vec![1]
     );
     db.execute("UPDATE t SET name = 'other' WHERE id = 1")
@@ -189,8 +209,8 @@ fn a_doomed_snapshot_transaction_refuses_later_statements_and_its_commit() {
     assert!(err.is_conflict(), "the transaction is doomed: {err}");
     let err = tx.commit().unwrap_err();
     assert!(matches!(err, roomdb::Error::Conflict(_)), "{err}");
-    let rows = db.query("SELECT name FROM t").unwrap().rows;
-    assert_eq!(rows, vec![vec![Value::Text("other".into())]]);
+    let rows = db.query("SELECT name FROM t").unwrap();
+    assert_eq!(rows_text(&rows), ["'other'"]);
 }
 
 #[test]
@@ -202,11 +222,11 @@ fn read_committed_sees_commits_made_after_it_began() {
     let snapshot = db.begin_with(Isolation::Snapshot).unwrap();
     db.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
     assert_eq!(
-        int_column(committed.query("SELECT id FROM t").unwrap().rows),
+        int_column(committed.query("SELECT id FROM t").unwrap().rows()),
         vec![1]
     );
     assert_eq!(
-        int_column(snapshot.query("SELECT id FROM t").unwrap().rows),
+        int_column(snapshot.query("SELECT id FROM t").unwrap().rows()),
         Vec::<i64>::new()
     );
 }
@@ -225,7 +245,7 @@ fn a_snapshot_sees_the_rows_and_schema_at_its_start() {
         .unwrap();
     assert_eq!(outputs.len(), 2);
     assert_eq!(
-        int_column(snap.query("SELECT id FROM t").unwrap().rows),
+        int_column(snap.query("SELECT id FROM t").unwrap().rows()),
         vec![1]
     );
     let err = snap.query("SELECT id FROM u").unwrap_err();
@@ -272,10 +292,7 @@ fn a_read_only_handle_runs_select_beside_the_writer() {
     // A second handle on the same files stands for another process.
     let reader = Database::open_read_only(&vfs, "db", Options::default()).unwrap();
     let rows = reader.query("SELECT id, name FROM t").unwrap();
-    assert_eq!(
-        rows.rows,
-        vec![vec![Value::Integer(1), Value::Text("a".into())]]
-    );
+    assert_eq!(rows_text(&rows), ["1, 'a'"]);
 
     let err = reader.execute("INSERT INTO t VALUES (2, 'b')").unwrap_err();
     assert_eq!(err.kind(), SqlErrorKind::ReadOnly, "{err}");
@@ -290,10 +307,14 @@ fn a_read_only_handle_runs_select_beside_the_writer() {
     tx.commit().unwrap();
 
     let outputs = reader.execute("SELECT id FROM t ORDER BY id").unwrap();
-    let [Output::Rows(rows)] = outputs.as_slice() else {
-        panic!("expected one row set, got {outputs:?}");
+    let [output] = outputs.as_slice() else {
+        panic!("expected one output, got {outputs:?}");
     };
-    assert_eq!(int_column(rows.rows.clone()), vec![1, 2]);
+    assert_eq!(output.kind(), OutputKind::Rows);
+    let rows = output
+        .rows()
+        .unwrap_or_else(|| panic!("expected a row set, got {output:?}"));
+    assert_eq!(int_column(rows.rows()), vec![1, 2]);
     assert_eq!(ids(&db), vec![1, 2], "the refused writes changed nothing");
 }
 
@@ -313,6 +334,6 @@ fn committed_sql_rows_survive_a_crash() {
 
     let db = Database::open(&vfs, "db", Options::default()).unwrap();
     assert_eq!(ids(&db), vec![1, 2, 3]);
-    let rows = db.query("SELECT id FROM t WHERE name = 'b'").unwrap().rows;
-    assert_eq!(int_column(rows), vec![2]);
+    let rows = db.query("SELECT id FROM t WHERE name = 'b'").unwrap();
+    assert_eq!(int_column(rows.rows()), vec![2]);
 }

@@ -3,10 +3,10 @@
 
 use roomdb_common::Vfs;
 use roomdb_sql::ast::Statement;
-use roomdb_sql::{Output, ResultSet};
 use roomdb_storage::{BTree, TxnId};
 
 use crate::sql_error::SqlError;
+use crate::{Output, ResultSet};
 
 /// Parses a script.
 pub(crate) fn parse(sql: &str) -> Result<Vec<Statement>, SqlError> {
@@ -53,16 +53,16 @@ pub(crate) fn run<V: Vfs>(
     for (index, statement) in statements.iter().enumerate() {
         let output =
             roomdb_sql::execute(tree, txn, statement).map_err(|e| SqlError::exec(e).at(index))?;
-        outputs.push(output);
+        outputs.push(Output::from_sql(output));
     }
     Ok(outputs)
 }
 
 /// The rows of the single output of a script that [`check_query`] accepted.
 pub(crate) fn into_rows(outputs: Vec<Output>) -> ResultSet {
-    match outputs.into_iter().next() {
-        Some(Output::Rows(rows)) => rows,
+    match outputs.into_iter().next().and_then(Output::into_rows) {
+        Some(rows) => rows,
         // `check_query` accepted exactly one SELECT, and a SELECT returns rows.
-        _ => unreachable!("a checked query returns one row set"),
+        None => unreachable!("a checked query returns one row set"),
     }
 }

@@ -24,7 +24,7 @@ fn db_with_accounts(vfs: &SimVfs) -> Database<SimVfs> {
 fn account_rows(db: &Database<SimVfs>) -> Vec<Vec<Value>> {
     db.query("SELECT id, name FROM accounts ORDER BY id")
         .unwrap()
-        .rows
+        .into_rows()
 }
 
 #[test]

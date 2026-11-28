@@ -130,7 +130,6 @@ Not built in M4. Each item has a git-bug ticket, labelled m4:
 
 - A Connection type, for BEGIN, COMMIT and savepoints in SQL text through the facade (e5ccfd1). Session owns a BTree by value, and the facade shares one behind a mutex.
 - Key-value writes into the table and index id-prefix ranges. Writes to the 0xff catalog prefix are refused (44a7a29, slice 43), but ordinary keys can share the id-prefix bytes of a table, and that needs a design choice. See the open ticket.
-- Opaque facade result types (08b1d8f). Output, ResultSet and Value are plain public types, so a new variant breaks exhaustive matches.
 
 Built after slice 24, one git-bug ticket each:
 
@@ -146,3 +145,4 @@ Built after slice 24, one git-bug ticket each:
 - Fuzz targets for the parser, binder, page decoder and WAL reader (7db1f59, slices 32 and 36). Each target ran for 60 seconds with no crash after the fixes. Two bugs were fixed: a damaged WAL header overflowed during recovery, and deep FROM nesting overflowed the stack in debug builds (fcb67f8). Seeds are committed in fuzz/seeds, and generated corpus is ignored.
 - Follow-up fixes (slices 37 to 41): key narrowing is gated on fallible predicates (2c62b8b), deep FROM nesting is refused before sqlparser (fcb67f8), frame lengths are checked before allocating in reads (486627f, 6f92cd1), and constant TIMESTAMP casts narrow again (1fd3f26).
 - Key-value put and delete refuse keys that start with 0xff, returning Error::ReservedKey, through roomdb_sql::check_user_key (44a7a29, slice 43). Reads are not refused. A test shows a refused write leaves a SQL table unchanged.
+- Opaque facade result types (08b1d8f, slice 44). Output, ResultSet, Value and DataType are facade types with accessors. Output, OutputKind and DataType are non_exhaustive. The roomdb-sql types are unchanged.
