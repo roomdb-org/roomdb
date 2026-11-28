@@ -11,7 +11,7 @@ not in the root `[workspace.dependencies]`.
 | `parse` | arbitrary bytes; non-UTF-8 input is skipped | `roomdb_sql::parse` never panics |
 | `bind`  | arbitrary bytes; non-UTF-8 input is skipped | `parse`, then `bind` of each statement against a fixed in-memory catalog, never panics |
 | `page`  | one control byte, then a page (zero-padded to its size) | `Pager`'s page decoder never panics: size check, CRC32C check, then `Node::decode` |
-| `wal`   | one control byte, then a log file | recovery's log scan (`Wal::open`) never panics, and `read_range` returns the same records it found |
+| `wal`   | one control byte, then a log file | recovery's log scan (`Wal::open`) never panics, `read_range` returns the same records it found, and the single-record reads (`Wal::read`, `Wal::record_in`) agree with the scan |
 
 The `bind` catalog has `users`, `orders`, `tags` and `events`, with a plain, a unique and a
 composite index. It is the same catalog as in `crates/roomdb-sql/tests/parser_fuzz.rs`. The
@@ -21,7 +21,8 @@ composite index. It is the same catalog as in `crates/roomdb-sql/tests/parser_fu
 ### How the storage targets reach the decoders
 
 The decoders are crate-private. `roomdb-storage` has a `fuzzing` feature that compiles one module,
-`src/fuzz_hooks.rs`, with four functions: `decode_page`, `seal_page`, `scan_log` and `seal_log`.
+`src/fuzz_hooks.rs`, with five functions: `decode_page`, `seal_page`, `scan_log`, `seal_log` and
+`read_records_singly`.
 The feature is off by default, so the public API does not change. This crate enables it. The
 functions take bytes and return errors for bad input.
 
@@ -32,7 +33,10 @@ checksums:
   KiB). The top bit makes the target write a valid CRC32C before decoding. Without it, almost every
   input stops at the checksum.
 - `wal`: bit 0 makes the target write a valid CRC32C into each complete frame before the scan.
-  Without it, the scan stops at the first frame.
+  Without it, the scan stops at the first frame. The single-record reads run on every input, after
+  the scan. `read_records_singly` reads the base record with `Wal::record_in`, the path that reads
+  a frame with no end-of-log guard, so a damaged length reaches `read_frame_at` even when the scan
+  has stopped.
 
 ## Running
 
@@ -77,7 +81,9 @@ A valid seed is well formed once its control byte is applied: the `page` seeds a
 node pages at 4 KiB, 8 KiB, 16 KiB and 64 KiB, and the `wal` seeds are logs with `Begin`, `Op`,
 `Update`, `Checkpoint`, `FullPage`, `Clr`, `Compensate`, `Commit` and `Abort` records. A corrupt seed is
 refused or stops the scan: a bad checksum, an unknown node or record type, a count or length past
-the end, a bad magic, a bad presence flag, trailing bytes, or a truncated frame.
+the end, a bad magic, a bad presence flag, trailing bytes, or a truncated frame. `corrupt-huge-length.bin`
+is an unsealed log whose first frame claims 0xFFFF_FFF0 bytes. Its length must be refused against
+the bytes left in the log, before the reader allocates.
 
 libFuzzer adds the inputs it finds to these directories during a run. Those files have hash names
 and are not seeds. Commit only the ones worth keeping, and only after checking that they add
@@ -96,5 +102,5 @@ Each target has a stable proptest form that runs in every `cargo test`, with no 
 
 - `crates/roomdb-storage/tests/decode_fuzz.rs` covers `page` and `wal`: arbitrary bytes, node-shaped
   pages, well-formed and damaged log frames, and the base LSN near `u64::MAX`. It also replays the
-  input the `wal` target crashed on. The hooks it calls need the `fuzzing` feature, which the
+  input the `wal` target crashed on, and the huge-length seed. The hooks it calls need the `fuzzing` feature, which the
   crate's own dev-dependencies turn on, so a plain `cargo test` runs it.
