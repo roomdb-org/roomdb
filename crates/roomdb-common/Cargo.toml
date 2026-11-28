@@ -2,6 +2,9 @@
 name = "roomdb-common"
 version = "0.1.0"
 edition = "2024"
+description = "Shared traits and error types for roomdb. Internal: use the roomdb crate."
+license = "MIT"
+repository = "https://github.com/roomdb-org/roomdb"
 
 [dependencies]
 thiserror = { workspace = true }

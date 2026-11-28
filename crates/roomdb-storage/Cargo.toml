@@ -2,6 +2,9 @@
 name = "roomdb-storage"
 version = "0.1.0"
 edition = "2024"
+description = "Storage engine for roomdb: pages, write-ahead log, MVCC and crash recovery. Internal: use the roomdb crate."
+license = "MIT"
+repository = "https://github.com/roomdb-org/roomdb"
 
 [features]
 # Exposes `fuzz_hooks`, the byte-level entry points for the fuzz targets. Off by default, so the
