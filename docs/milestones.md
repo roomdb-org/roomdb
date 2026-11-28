@@ -126,9 +126,7 @@ Tested: the power-loss harness writes overflow-sized values, about 60 per crash 
 - A Session type with BEGIN (naming the isolation level), COMMIT, ROLLBACK and savepoints.
 - A sqllogictest gate: thirteen suites, including joins, timestamp, modulo and BLOB casts, plus three negative suites that check the runner fails on a wrong result.
 
-Not built in M4. Each item has a git-bug ticket, labelled m4:
-
-- Key-value writes into the table and index id-prefix ranges (5a4dfcf). Writes to the 0xff catalog prefix are refused (44a7a29, slice 43), but ordinary keys can share the id-prefix bytes of a table, and that needs a design choice. See the open ticket.
+Not built in M4: nothing. Every M4 ticket is closed.
 
 Built after slice 24, one git-bug ticket each:
 
