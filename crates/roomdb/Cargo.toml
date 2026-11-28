@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 roomdb-common = { version = "0.1.0", path = "../roomdb-common" }
 roomdb-storage = { version = "0.1.0", path = "../roomdb-storage" }
+roomdb-sql = { version = "0.1.0", path = "../roomdb-sql" }
 
 [lints]
 workspace = true

@@ -61,7 +61,10 @@ pub use crate::database::Database;
 pub use crate::options::Options;
 pub use crate::read_only::ReadOnly;
 pub use crate::snapshot::Snapshot;
+pub use crate::sql_error::{SqlError, SqlErrorKind};
 pub use crate::transaction::Transaction;
+pub use roomdb_sql::ast::DataType;
+pub use roomdb_sql::{Output, ResultSet, Value};
 use roomdb_storage::BTree;
 
 pub(crate) fn lock<V: Vfs>(tree: &Mutex<BTree<V>>) -> MutexGuard<'_, BTree<V>> {
@@ -72,4 +75,6 @@ mod database;
 mod options;
 mod read_only;
 mod snapshot;
+mod sql_error;
+mod sql_script;
 mod transaction;

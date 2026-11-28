@@ -1,5 +1,8 @@
 use crate::lock;
+use crate::sql_error::SqlError;
+use crate::sql_script;
 use roomdb_common::{Result, Vfs};
+use roomdb_sql::{Output, ResultSet};
 use roomdb_storage::BTree;
 use roomdb_storage::TxnId;
 use std::sync::{Arc, Mutex};
@@ -45,6 +48,41 @@ impl<V: Vfs> Transaction<V> {
     /// Removes `key`. Returns whether it was present. Locks the key until the transaction ends.
     pub fn delete(&self, key: &[u8]) -> Result<bool> {
         lock(&self.tree).delete(self.id, key)
+    }
+
+    /// Runs a script of `;`-separated SQL statements in this transaction, in order, and returns
+    /// one output per statement. The script stops at the first statement that fails.
+    ///
+    /// Each statement is atomic: one that fails leaves nothing written, and the transaction stays
+    /// open. The script is not atomic: the statements before a failing one keep their effects, so
+    /// roll back to discard them. DDL is transactional and is seen by the later statements of the
+    /// transaction. The database is locked while the script runs.
+    ///
+    /// A conflict ([`SqlError::is_conflict`]) can doom the transaction. Then every later statement
+    /// fails with a conflict and the commit is refused, so roll back and retry the transaction.
+    ///
+    /// # Errors
+    ///
+    /// A [`SqlError`]. BEGIN, COMMIT, ROLLBACK, savepoints and SET TRANSACTION are refused with
+    /// [`crate::SqlErrorKind::TransactionControl`]: use [`Transaction::commit`] and
+    /// [`Transaction::rollback`].
+    pub fn execute(&self, sql: &str) -> std::result::Result<Vec<Output>, SqlError> {
+        let statements = sql_script::parse(sql)?;
+        sql_script::run(&mut lock(&self.tree), self.id, &statements)
+    }
+
+    /// Runs exactly one SELECT in this transaction and returns its rows. It sees the transaction's
+    /// own changes.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::SqlErrorKind::NotAQuery`] for anything but one SELECT, and otherwise as
+    /// [`Transaction::execute`].
+    pub fn query(&self, sql: &str) -> std::result::Result<ResultSet, SqlError> {
+        let statements = sql_script::parse(sql)?;
+        sql_script::check_query(&statements)?;
+        let outputs = sql_script::run(&mut lock(&self.tree), self.id, &statements)?;
+        Ok(sql_script::into_rows(outputs))
     }
 
     /// Makes the transaction's changes durable. Returns once they are in the log on disk.

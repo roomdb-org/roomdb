@@ -1,6 +1,9 @@
 use crate::Snapshot;
 use crate::lock;
+use crate::sql_error::SqlError;
+use crate::sql_script;
 use roomdb_common::{Result, Vfs};
+use roomdb_sql::{Output, ResultSet};
 use roomdb_storage::BTree;
 use std::sync::{Arc, Mutex};
 
@@ -51,6 +54,44 @@ impl<V: Vfs> ReadOnly<V> {
     /// wait on the lock it runs under and never return.
     pub fn get_chunks(&self, key: &[u8], visit: impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
         self.snapshot()?.get_chunks(key, visit)
+    }
+
+    /// Runs a script of SELECT statements in its own snapshot of the latest committed data, and
+    /// returns one output per statement. Every statement of the script reads the same snapshot.
+    ///
+    /// # Errors
+    ///
+    /// A [`SqlError`]. A statement that writes is refused with [`crate::SqlErrorKind::ReadOnly`],
+    /// and transaction control with [`crate::SqlErrorKind::TransactionControl`], before a snapshot
+    /// is taken. While a write transaction is open in any process the snapshot cannot be taken, and
+    /// the call fails with a conflict ([`SqlError::is_conflict`]); retry after it ends.
+    pub fn execute(&self, sql: &str) -> std::result::Result<Vec<Output>, SqlError> {
+        let statements = sql_script::parse(sql)?;
+        sql_script::check_read_only(&statements)?;
+        self.execute_parsed(&statements)
+    }
+
+    /// Runs exactly one SELECT in its own snapshot of the latest committed data, and returns its
+    /// rows.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::SqlErrorKind::NotAQuery`] for anything but one SELECT, and otherwise as
+    /// [`ReadOnly::execute`].
+    pub fn query(&self, sql: &str) -> std::result::Result<ResultSet, SqlError> {
+        let statements = sql_script::parse(sql)?;
+        sql_script::check_query(&statements)?;
+        Ok(sql_script::into_rows(self.execute_parsed(&statements)?))
+    }
+
+    fn execute_parsed(
+        &self,
+        statements: &[roomdb_sql::ast::Statement],
+    ) -> std::result::Result<Vec<Output>, SqlError> {
+        let snapshot = self.snapshot().map_err(SqlError::storage)?;
+        let outputs = snapshot.run_read_only(statements)?;
+        snapshot.end().map_err(SqlError::storage)?;
+        Ok(outputs)
     }
 
     /// Bytes held by undo pages, as the snapshot this handle reads sees them: the newest open
