@@ -1,0 +1,10 @@
+# Deliberately wrong: the duplicate key fails with 23505, not 42703.
+
+statement ok
+CREATE TABLE t (id INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement error (42703)
+INSERT INTO t VALUES (1)

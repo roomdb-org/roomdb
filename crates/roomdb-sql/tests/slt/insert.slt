@@ -1,0 +1,37 @@
+# INSERT with and without a column list, the row counts it reports, and the errors that leave the
+# table unchanged.
+
+statement ok
+CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, qty INTEGER, price REAL)
+
+statement count 1
+INSERT INTO items VALUES (1, 'apple', 3, 0.5)
+
+statement count 2
+INSERT INTO items (id, name, qty, price) VALUES (2, 'pear', 0, 1.25), (3, 'fig', 10, 2.0)
+
+statement count 1
+INSERT INTO items (id, name) VALUES (4, 'kiwi')
+
+statement error (23505)
+INSERT INTO items VALUES (1, 'dup', 1, 1.0)
+
+statement error (23502)
+INSERT INTO items (id, name) VALUES (5, NULL)
+
+statement error (42601)
+INSERT INTO items (id, name) VALUES (6)
+
+statement error (42804)
+INSERT INTO items VALUES ('seven', 'bad', 1, 1.0)
+
+statement error (42703)
+INSERT INTO items (id, nope) VALUES (7, 'x')
+
+query ITIR
+SELECT id, name, qty, price FROM items ORDER BY id
+----
+1 apple 3 0.500
+2 pear 0 1.250
+3 fig 10 2.000
+4 kiwi NULL NULL

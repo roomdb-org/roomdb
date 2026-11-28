@@ -1,0 +1,90 @@
+name: Prepare Release
+
+# Bumps the version of every crate and opens a release pull request. Merging that
+# pull request runs Publish Release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Branch to release from: main for a new minor version, or release/X.Y for a patch"
+        required: true
+        default: main
+      version:
+        description: "Exact version to release, for example 0.2.0"
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: prepare-${{ inputs.base }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    env:
+      # A token that can push and open pull requests. Pull requests opened with the default token
+      # do not start the CI workflow, so set RELEASE_TOKEN to a token with repo scope.
+      GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+      VERSION: ${{ inputs.version }}
+      BASE: ${{ inputs.base }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base }}
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Check the version is x.y.z and newer than the current one
+        run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "not an x.y.z version: $VERSION" >&2
+            exit 1
+          fi
+          current=$(grep -m1 '^version' crates/roomdb/Cargo.toml | cut -d'"' -f2)
+          if [ "$current" = "$VERSION" ]; then
+            echo "$BASE is already at $VERSION" >&2
+            exit 1
+          fi
+
+      - name: Set the version in every crate and internal pin
+        run: |
+          python3 - "$VERSION" <<'PY'
+          import pathlib, re, sys
+          version = sys.argv[1]
+          crates = ["roomdb-common", "roomdb-sim", "roomdb-storage", "roomdb-sql", "roomdb"]
+          for name in crates:
+              path = pathlib.Path("crates") / name / "Cargo.toml"
+              text = path.read_text()
+              text, n = re.subn(r'(?m)^version = "[^"]+"', f'version = "{version}"', text, count=1)
+              if n != 1:
+                  sys.exit(f"no package version in {path}")
+              path.write_text(text)
+          root = pathlib.Path("Cargo.toml")
+          text = root.read_text()
+          text = re.sub(r'(roomdb-[a-z]+ = \{ version = ")[^"]+(")', lambda m: m.group(1) + version + m.group(2), text)
+          root.write_text(text)
+          for name in crates:
+              path = pathlib.Path("crates") / name / "Cargo.toml"
+              text = path.read_text()
+              text = re.sub(r'(roomdb-[a-z]+ = \{ version = ")[^"]+(")', lambda m: m.group(1) + version + m.group(2), text)
+              path.write_text(text)
+          PY
+          # Refresh Cargo.lock for the new versions of the path crates.
+          cargo metadata --format-version 1 > /dev/null
+
+      - name: Commit, push and open the release pull request
+        run: |
+          branch="release-prep/v$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add Cargo.toml Cargo.lock crates/*/Cargo.toml
+          git commit -m "Release v$VERSION"
+          git push -f origin "$branch"
+          gh label create release --color 0e8a16 --description "Release pull request" --force
+          gh pr create --base "$BASE" --head "$branch" --label release \
+            --title "Release v$VERSION" \
+            --body "Bumps every crate to $VERSION. Merging this pull request tags v$VERSION and publishes the crates."

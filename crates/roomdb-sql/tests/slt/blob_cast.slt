@@ -1,0 +1,69 @@
+# CAST to and from BLOB. TEXT to BLOB gives the UTF-8 bytes, BLOB to TEXT decodes UTF-8 and fails
+# with 22018 on bytes that are not valid UTF-8, and BLOB to BLOB is the identity. BLOB with
+# INTEGER, REAL or BOOLEAN is refused by name (0A000). A BLOB result is written as lowercase hex.
+
+statement ok
+CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT, body BLOB)
+
+statement count 3
+INSERT INTO files VALUES (1, 'ab', CAST('ab' AS BLOB)), (2, '', X''), (3, NULL, NULL)
+
+query ?
+SELECT CAST('héllo' AS BLOB)
+----
+68c3a96c6c6f
+
+query T
+SELECT CAST(X'68C3A96C6C6F' AS TEXT)
+----
+héllo
+
+query IT
+SELECT id, CAST(body AS TEXT) FROM files ORDER BY id
+----
+1 ab
+2 (empty)
+3 NULL
+
+query I?
+SELECT id, CAST(name AS BLOB) FROM files ORDER BY id
+----
+1 6162
+2 (empty)
+3 NULL
+
+query ?
+SELECT CAST(X'00FF' AS BLOB)
+----
+00ff
+
+query ?
+SELECT CAST(NULL AS BLOB)
+----
+NULL
+
+query T
+SELECT CAST(CAST('round trip' AS BLOB) AS TEXT)
+----
+round trip
+
+query error (22018)
+SELECT CAST(X'FF' AS TEXT)
+
+query error (22018)
+SELECT CAST(X'61E282' AS TEXT)
+
+query error (0A000)
+SELECT CAST(body AS INTEGER) FROM files
+
+query error (0A000)
+SELECT CAST(X'01' AS BOOLEAN)
+
+query error (0A000)
+SELECT CAST(1 AS BLOB)
+
+query error (0A000)
+SELECT CAST(1.5 AS BLOB)
+
+query error (0A000)
+SELECT CAST(NULL AS NULL)

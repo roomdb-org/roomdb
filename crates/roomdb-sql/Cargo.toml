@@ -1,0 +1,22 @@
+[package]
+name = "roomdb-sql"
+version = "0.1.0"
+edition = "2024"
+description = "SQL layer for roomdb: parser, binder, catalog and executor. Internal: use the roomdb crate."
+license = "MIT"
+repository = "https://github.com/roomdb-org/roomdb"
+
+[dependencies]
+roomdb-common = { workspace = true }
+roomdb-storage = { workspace = true }
+sqlparser = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+roomdb-sim = { workspace = true }
+sqllogictest = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

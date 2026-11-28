@@ -1,0 +1,1 @@
+DELETE FROM log WHERE level IS NULL

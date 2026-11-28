@@ -1,0 +1,103 @@
+# Constant folding and predicate pushdown. Constant forms give their values, a constant that fails
+# still fails where it did, a WHERE on the padded side of a LEFT JOIN keeps the NULL padding, an ON
+# conjunct on one side filters only where that is valid, and a predicate that can fail stops any
+# pushdown so its error is still raised.
+
+query I
+SELECT 1 + 2 * 3
+----
+7
+
+query I
+SELECT CAST('5' AS INTEGER) + 1
+----
+6
+
+query T
+SELECT CASE WHEN NOT TRUE THEN 'yes' ELSE 'no' END
+----
+no
+
+query T
+SELECT CASE WHEN NULL IN (1, 2) THEN 'yes' ELSE 'not yes' END
+----
+not yes
+
+# The ELSE is never evaluated, so its division does not fail.
+query I
+SELECT CASE WHEN TRUE THEN 1 ELSE 1 / 0 END
+----
+1
+
+query error (22012)
+SELECT 1 / 0
+
+statement ok
+CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL, country TEXT)
+
+statement ok
+CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER, title TEXT NOT NULL, pages INTEGER)
+
+statement count 4
+INSERT INTO authors VALUES (1, 'ada', 'uk'), (2, 'bo', 'se'), (3, 'cy', NULL), (4, 'di', 'uk')
+
+statement count 5
+INSERT INTO books VALUES (10, 1, 'engines', 300), (11, 1, 'notes', 120), (12, 2, 'ships', 200), (13, NULL, 'anon', 50), (14, 9, 'orphan', 80)
+
+# A failing constant in WHERE is raised on the first row that reaches it, so an empty result has
+# no error.
+statement ok
+CREATE TABLE no_rows (id INTEGER PRIMARY KEY)
+
+query I
+SELECT id FROM no_rows WHERE id = 1 / 0
+----
+
+query error (22012)
+SELECT id FROM authors WHERE id = 1 / 0
+
+# The constant 100 + 100 folds to 200, and the filter on books is pushed below the join.
+query TT
+SELECT a.name, b.title FROM authors a JOIN books b ON b.author_id = a.id WHERE b.pages > 100 + 100 ORDER BY b.title
+----
+ada engines
+
+# Authors with no book. A WHERE on the padded books side must see the NULL padding, so it is not
+# pushed into books.
+query T
+SELECT a.name FROM authors a LEFT JOIN books b ON b.author_id = a.id WHERE b.id IS NULL
+----
+cy
+di
+
+# An ON conjunct on the right table filters only the books that match, and the authors with none
+# are still padded.
+query TT
+SELECT a.name, b.title FROM authors a LEFT JOIN books b ON b.author_id = a.id AND b.pages > 150 ORDER BY a.name, b.title
+----
+ada engines
+bo ships
+cy NULL
+di NULL
+
+# An ON conjunct on the left table must not drop authors from a LEFT JOIN: bo and cy are padded.
+query TT
+SELECT a.name, b.title FROM authors a LEFT JOIN books b ON b.author_id = a.id AND a.country = 'uk' ORDER BY a.name, b.title
+----
+ada engines
+ada notes
+bo NULL
+cy NULL
+di NULL
+
+# An ON conjunct on an earlier INNER-joined table filters that table's rows.
+query TT
+SELECT a.name, b.title FROM authors a JOIN books b ON b.author_id = a.id AND a.country = 'uk' ORDER BY b.title
+----
+ada engines
+ada notes
+
+# The WHERE is not pushed past its division, so the division still fails on the ada rows, even
+# though no book has 999 pages.
+query error (22012)
+SELECT a.name, b.title FROM authors a JOIN books b ON b.author_id = a.id WHERE b.pages = 999 AND a.id / (a.id - 1) = 2
