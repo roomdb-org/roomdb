@@ -1,0 +1,71 @@
+name: Backport
+
+# Cherry-picks a merged pull request onto each release branch named by a "backport X.Y" label
+# and opens a pull request for it. A conflict fails the job and comments on the original pull
+# request. Backport pull requests do not get the release label, since the version bump is made
+# by Prepare Release.
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  backport:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    env:
+      # A token that can push and open pull requests, so CI runs on the backport pull requests.
+      # Set RELEASE_TOKEN to a token with repo scope; the default token does not start CI.
+      GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+      PR: ${{ github.event.pull_request.number }}
+      MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Cherry-pick onto each release branch named by a label
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          minors=$(gh pr view "$PR" --json labels -q '.labels[].name' \
+            | sed -n 's/^backport \([0-9]*\.[0-9]*\)$/\1/p')
+          if [ -z "$minors" ]; then
+            echo "no backport label on #$PR"
+            exit 0
+          fi
+
+          # A merge commit has two parents, so the listing has three words. Cherry-pick a merge
+          # against its first parent, which is main.
+          words=$(git rev-list --parents -n1 "$MERGE_SHA" | wc -w)
+          if [ "$words" -gt 2 ]; then pick="-m 1 $MERGE_SHA"; else pick="$MERGE_SHA"; fi
+
+          failed=0
+          for minor in $minors; do
+            base="release/$minor"
+            branch="backport-$PR-$minor"
+            if ! git fetch origin "$base"; then
+              echo "release branch $base does not exist" >&2
+              failed=1
+              continue
+            fi
+            git checkout -B "$branch" "origin/$base"
+            if git cherry-pick $pick; then
+              git push -f origin "$branch"
+              gh pr create --base "$base" --head "$branch" \
+                --title "Backport #$PR to $base" \
+                --body "Cherry-picks #$PR onto $base."
+            else
+              git cherry-pick --abort
+              gh pr comment "$PR" --body "Backport to $base failed: the cherry-pick conflicts. Resolve it by hand on a branch from $base."
+              failed=1
+            fi
+          done
+          exit "$failed"

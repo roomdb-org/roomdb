@@ -15,7 +15,7 @@ fuzzing = ["dep:roomdb-sim"]
 crc32c = { workspace = true }
 libc = { workspace = true }
 roomdb-common = { version = "0.1.0", path = "../roomdb-common" }
-roomdb-sim = { path = "../roomdb-sim", optional = true }
+roomdb-sim = { version = "0.1.0", path = "../roomdb-sim", optional = true }
 
 [dev-dependencies]
 loom = { workspace = true }
