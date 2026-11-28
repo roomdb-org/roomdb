@@ -1,0 +1,30 @@
+[package]
+name = "roomdb-sql-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# This crate is outside the RoomDB workspace (the root Cargo.toml excludes it), so it declares
+# its own dependencies and its own empty workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+roomdb-sql = { path = "../crates/roomdb-sql" }
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bind"
+path = "fuzz_targets/bind.rs"
+test = false
+doc = false
+bench = false

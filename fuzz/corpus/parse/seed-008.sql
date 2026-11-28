@@ -1,0 +1,1 @@
+SELECT name FROM users WHERE age IN (1, 2, 3) OR age BETWEEN 10 AND 20
