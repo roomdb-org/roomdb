@@ -1,8 +1,8 @@
 use crate::lock;
 use crate::sql_error::SqlError;
 use crate::sql_script;
+use crate::{Output, ResultSet};
 use roomdb_common::{Result, Vfs};
-use roomdb_sql::{Output, ResultSet};
 use roomdb_storage::BTree;
 use roomdb_storage::TxnId;
 use std::sync::{Arc, Mutex};
