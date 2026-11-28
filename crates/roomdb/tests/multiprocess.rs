@@ -569,7 +569,9 @@ fn absent_key_reads_are_never_wrong_while_another_process_splits_the_tree_and_ex
         let running_at_start = writer.is_running();
         let snapshot = match reader.snapshot() {
             Ok(snapshot) => snapshot,
-            Err(Error::Conflict(_)) => {
+            // A reader can expire under load (its age limit is 50 ms), so SnapshotTooOld is a refused
+            // snapshot, the same as a conflict.
+            Err(Error::Conflict(_) | Error::SnapshotTooOld) => {
                 conflicts += 1;
                 if !running_at_start {
                     break false;
