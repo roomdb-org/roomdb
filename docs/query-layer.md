@@ -2,7 +2,7 @@
 
 v1 supports a pragmatic SQL subset, executed by a Volcano-style iterator pipeline. Vectorized execution can come later without changing the planner interface. As built, the executor is not a pipeline: each statement reads its rows into memory, then filters, groups, sorts and projects them in turn.
 
-The M4 status in milestones.md lists what is built. Parts of the subset below are not built yet: the planner.
+The M4 status in milestones.md lists what is built. Parts of the subset below are not built yet: predicate pushdown and constant folding.
 
 **SQL subset (v1)**
 
@@ -42,8 +42,8 @@ Known limits: `Output`, `ResultSet`, `Value` and `DataType` are re-exported from
 
 1. Parse: `sqlparser-rs` into an AST, using a custom RoomDB dialect and an exact pinned version, then lowered into RoomDB's own smaller AST so upstream breaking changes stay inside one module. Built as roomdb-sql (M4 slice 1), with identifiers folded to lowercase unless quoted. Refused by name: 1abc, 0x1F, 0o17, 0b101 and ORDER BY ALL. HAVING, DISTINCT, OFFSET, IN, BETWEEN, CASE and CAST are supported (M4 slice 17). CAST between TEXT and BLOB is supported (M4 slice 29). TEXT to BLOB gives the UTF-8 bytes, and BLOB to TEXT fails at run time on bytes that are not valid UTF-8. CAST between BLOB and INTEGER, REAL or BOOLEAN is refused by name, and so is CAST to NULL. The `%` operator is supported (M4 slice 28). It takes INTEGER operands only, and a REAL or other operand is a bind-time type error. The result is the truncated remainder, whose sign follows the dividend as in Rust, PostgreSQL and SQLite: 7 % -3 is 1, and -7 % 3 is -1. `x % 0` is a division-by-zero error, `i64::MIN % -1` is 0, and NULL in either operand gives NULL before the zero test. `%` in LIMIT and OFFSET expressions is still refused. LIKE and string aliases stay refused.
 2. Bind: resolve names and types against the catalog. Built.
-3. Plan: logical plan, rule-based rewrites (predicate pushdown, constant folding), then index selection. Not built: every read scans the whole table in primary key order, then filters.
-4. Execute: physical operators (SeqScan, IndexScan, Filter, Project, NestedLoopJoin, HashJoin, Sort, HashAggregate, Insert/Update/Delete) pulled via `next()`.
+3. Plan: each base-table read picks an access path (`access_path.rs`), built in M4 slice 33. Conjuncts of WHERE of the forms `col = c`, `<`, `<=`, `>`, `>=`, BETWEEN, IN and IS NULL, with `c` a constant evaluated once, give key ranges on a primary key prefix or a secondary index prefix. A constant is used only when its key order equals SQL order: the same type, or an INTEGER for a REAL column. A REAL for an INTEGER column falls back to a scan. The choice, first match wins: the full primary key fixed by equality; then a fully fixed UNIQUE index with no NULL; then the longest equality prefix, primary key first and then indexes in creation order; then a bound on a first column; else a full scan. The base table and INNER-joined tables are narrowed, and an INNER-joined table also by its own ON conjuncts. LEFT-joined tables are not narrowed. Rows come back in primary key order, the whole WHERE is still applied, and a run-time error that WHERE would raise only on a row outside the ranges is not raised. A serializable read records only the ranges and rows it read. Not built: a logical plan tree, and predicate pushdown and constant folding (3743134).
+4. Execute: the access paths are the SeqScan and IndexScan of the design, but they are chosen per table read, not as pipeline operators. Joins are a NestedLoopJoin. HashJoin, Sort and HashAggregate are not built as separate operators.
 
 **Joins** (M4 slice 25). INNER and LEFT [OUTER] joins with ON run as a nested-loop join, and any number can appear in one query.
 
