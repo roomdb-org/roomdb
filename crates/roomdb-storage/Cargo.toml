@@ -3,14 +3,21 @@ name = "roomdb-storage"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Exposes `fuzz_hooks`, the byte-level entry points for the fuzz targets. Off by default, so the
+# public API does not change. The fuzz crate and this crate's own tests enable it.
+fuzzing = ["dep:roomdb-sim"]
+
 [dependencies]
 crc32c = { workspace = true }
 libc = { workspace = true }
 roomdb-common = { version = "0.1.0", path = "../roomdb-common" }
+roomdb-sim = { path = "../roomdb-sim", optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
 roomdb-sim = { path = "../roomdb-sim" }
+roomdb-storage = { path = ".", features = ["fuzzing"] }
 tempfile = { workspace = true }
 
 [lints]

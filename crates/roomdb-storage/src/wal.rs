@@ -384,9 +384,14 @@ impl<F: VfsFile> Wal<F> {
             let Ok(record) = Record::decode(&payload) else {
                 break;
             };
+            // The header's base LSN has no checksum. A base this close to u64::MAX is not a real
+            // log, so refuse it rather than drop the records after it.
+            let next = lsn.checked_add(8 + len).ok_or_else(|| {
+                corrupt("log LSNs overflow u64: the header's base LSN is damaged")
+            })?;
             records.push((lsn, record));
             offset += 8 + len;
-            lsn += 8 + len;
+            lsn = next;
         }
         let wal = Self {
             files,
