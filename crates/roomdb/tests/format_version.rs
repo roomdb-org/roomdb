@@ -12,7 +12,7 @@ const VERSION_OFFSET: usize = 24;
 
 fn db_path(dir: &TempDir) -> String {
     dir.path()
-        .join("format.room")
+        .join("format.roomdb")
         .to_str()
         .expect("temporary path is UTF-8")
         .to_owned()

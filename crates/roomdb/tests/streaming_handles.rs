@@ -14,7 +14,7 @@ const LARGE: usize = 100 * 1024;
 
 fn db_file(dir: &TempDir) -> String {
     dir.path()
-        .join("stream.room")
+        .join("stream.roomdb")
         .to_str()
         .expect("temporary path is UTF-8")
         .to_owned()

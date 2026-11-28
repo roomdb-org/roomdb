@@ -13,7 +13,7 @@ fn open_files() -> usize {
 
 fn db_path(dir: &TempDir) -> String {
     dir.path()
-        .join("handles.room")
+        .join("handles.roomdb")
         .to_str()
         .expect("temporary path is UTF-8")
         .to_owned()

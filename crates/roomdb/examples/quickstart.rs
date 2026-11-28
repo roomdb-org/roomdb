@@ -6,7 +6,7 @@ use roomdb::{Database, Options, OsVfs, Result, Vfs};
 fn main() -> Result<()> {
     let vfs = OsVfs;
     let path = std::env::temp_dir()
-        .join(format!("roomdb-quickstart-{}.room", std::process::id()))
+        .join(format!("roomdb-quickstart-{}.roomdb", std::process::id()))
         .to_string_lossy()
         .into_owned();
 

@@ -68,7 +68,7 @@ fn child_count() -> u32 {
 
 fn db_file(dir: &TempDir) -> String {
     dir.path()
-        .join("mp.room")
+        .join("mp.roomdb")
         .to_str()
         .expect("temporary path is UTF-8")
         .to_owned()
@@ -321,7 +321,8 @@ fn snapshot_reads_during_writer_expiry_are_whole_or_too_old_in_another_process()
         let running_at_start = writer.is_running();
         let snapshot = match reader.snapshot() {
             Ok(snapshot) => snapshot,
-            Err(Error::Conflict(_)) => {
+            // A reader can expire under load, so SnapshotTooOld is a refused snapshot too.
+            Err(Error::Conflict(_) | Error::SnapshotTooOld) => {
                 conflicts += 1;
                 if !running_at_start {
                     break;
@@ -410,6 +411,9 @@ fn snapshot_reads_during_writer_expiry_are_whole_or_too_old_in_another_process()
 const ABSENT_PAGE_SIZE: u32 = 4096;
 /// Maximum transaction and snapshot age for the absent-key test, in milliseconds. Short, so that
 /// snapshots expire while the writer keeps checkpointing.
+// The reader's age limit. The test accepts every refused snapshot (conflict or SnapshotTooOld) and
+// checks only that reads are never wrong. Expiry itself is pinned on the simulated clock in
+// tests/snapshot_expiry.rs.
 const ABSENT_AGE_MS: u64 = 50;
 /// Keys per commit in the absent-key test. Each commit writes one key in every slot, and each slot
 /// is a separate region of the key space, so every commit touches leaves across the whole tree.
@@ -569,7 +573,9 @@ fn absent_key_reads_are_never_wrong_while_another_process_splits_the_tree_and_ex
         let running_at_start = writer.is_running();
         let snapshot = match reader.snapshot() {
             Ok(snapshot) => snapshot,
-            Err(Error::Conflict(_)) => {
+            // A reader can expire under load (its age limit is 50 ms), so SnapshotTooOld is a refused
+            // snapshot, the same as a conflict.
+            Err(Error::Conflict(_) | Error::SnapshotTooOld) => {
                 conflicts += 1;
                 if !running_at_start {
                     break false;

@@ -40,7 +40,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn db_file(dir: &TempDir) -> String {
     dir.path()
-        .join("reentry.room")
+        .join("reentry.roomdb")
         .to_str()
         .expect("temporary path is UTF-8")
         .to_owned()

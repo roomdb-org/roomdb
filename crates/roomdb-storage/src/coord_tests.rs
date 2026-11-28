@@ -633,7 +633,7 @@ mod os_backend {
     fn coordination_is_shared_between_open_handles() {
         use crate::coord::Coord;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.room");
+        let path = dir.path().join("db.roomdb");
         let p = path.to_str().unwrap();
         let vfs = OsVfs;
         // Two attachments in one process are two open files, so they are two processes
