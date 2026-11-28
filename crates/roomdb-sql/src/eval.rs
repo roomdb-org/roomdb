@@ -202,7 +202,7 @@ fn comparison(
 }
 
 /// The order of two non-NULL values. INTEGER and REAL compare as REAL. TEXT and BLOB compare
-/// bytewise, and BOOLEAN puts false before true.
+/// bytewise, BOOLEAN puts false before true, and TIMESTAMP compares in time order.
 fn order(left: &Value, right: &Value) -> Result<Option<Ordering>, EvalError> {
     Ok(match (left, right) {
         (Value::Integer(a), Value::Integer(b)) => Some(a.cmp(b)),
@@ -212,6 +212,7 @@ fn order(left: &Value, right: &Value) -> Result<Option<Ordering>, EvalError> {
         (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
         (Value::Blob(a), Value::Blob(b)) => Some(a.cmp(b)),
         (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
+        (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
         _ => {
             return Err(EvalError::TypeMismatch {
                 operator: "comparison",

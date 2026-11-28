@@ -13,6 +13,10 @@ Nine design questions were settled on 2026-11-26. Later decisions are listed und
 | Version storage | Newest version in place; older versions in a WAL-logged undo log. |
 | Undo retention | Default max transaction age 10 minutes (older transactions abort); alert when undo passes 1 GiB. Both configurable. |
 | SQL parser | `sqlparser-rs` (v0.64.0), pinned, with a custom RoomDB dialect. |
+| TIMESTAMP (2026-11-28) | An i64 count of microseconds since 1970-01-01 00:00:00 UTC, proleptic Gregorian, years 0001 to 9999. No time zones, offsets or leap seconds. Keys use the i64 order-preserving encoding. Date conversion is hand-written. No timestamp arithmetic in v1. |
+| Modulo (2026-11-28) | `%` takes INTEGER operands only and gives the truncated remainder, whose sign follows the dividend. Modulo by zero is a division-by-zero error. |
+| BLOB casts (2026-11-28) | TEXT and BLOB convert both ways through UTF-8, and BLOB to TEXT fails on invalid UTF-8. BLOB with INTEGER, REAL or BOOLEAN is refused. |
+| SET TRANSACTION (2026-11-28) | Supported before the first statement of an explicit transaction, overriding the BEGIN level. Refused after a statement and outside a transaction. |
 
 **Still open**
 

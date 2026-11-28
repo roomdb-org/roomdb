@@ -7,9 +7,9 @@ use crate::key_codec::encode_key_value;
 
 /// A value in a row or a key. NULL is a value of every column type.
 ///
-/// The row layer stores TEXT, BLOB, BOOLEAN, INTEGER and REAL. A TIMESTAMP column or a column of
-/// type NULL can be created, but the row layer refuses to read or write its rows, so no `Value` has
-/// those types.
+/// The row layer stores TEXT, BLOB, BOOLEAN, INTEGER, REAL and TIMESTAMP. A column of type NULL
+/// can be created, but the row layer refuses to read or write its rows, so no `Value` has that
+/// type.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     /// NULL.
@@ -24,6 +24,9 @@ pub enum Value {
     Blob(Vec<u8>),
     /// A BOOLEAN value.
     Boolean(bool),
+    /// A TIMESTAMP: microseconds since 1970-01-01 00:00:00 UTC, within
+    /// [`TIMESTAMP_MIN`](crate::TIMESTAMP_MIN) to [`TIMESTAMP_MAX`](crate::TIMESTAMP_MAX).
+    Timestamp(i64),
 }
 
 impl Value {
@@ -36,6 +39,7 @@ impl Value {
             Self::Text(_) => DataType::Text,
             Self::Blob(_) => DataType::Blob,
             Self::Boolean(_) => DataType::Boolean,
+            Self::Timestamp(_) => DataType::Timestamp,
         }
     }
 

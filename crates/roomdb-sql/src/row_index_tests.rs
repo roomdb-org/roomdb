@@ -5,12 +5,13 @@ use crate::key_codec::encode_key_values;
 use crate::value::Value;
 use proptest::prelude::*;
 
-const TYPES: [DataType; 5] = [
+const TYPES: [DataType; 6] = [
     DataType::Integer,
     DataType::Real,
     DataType::Text,
     DataType::Blob,
     DataType::Boolean,
+    DataType::Timestamp,
 ];
 
 /// A non-NULL value of the stored type `data_type`.
@@ -26,7 +27,10 @@ fn non_null(data_type: DataType) -> BoxedStrategy<Value> {
             .prop_map(Value::Blob)
             .boxed(),
         DataType::Boolean => any::<bool>().prop_map(Value::Boolean).boxed(),
-        DataType::Timestamp | DataType::Null => Just(Value::Null).boxed(),
+        DataType::Timestamp => (crate::timestamp::TIMESTAMP_MIN..=crate::timestamp::TIMESTAMP_MAX)
+            .prop_map(Value::Timestamp)
+            .boxed(),
+        DataType::Null => Just(Value::Null).boxed(),
     }
 }
 

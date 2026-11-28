@@ -1,26 +1,24 @@
 //! Checks and conversions of one value for one column, run before any row or key is written.
 //!
 //! INTEGER widens to REAL, as the binder decides for every other context. A REAL is stored with
-//! `-0.0` turned into `0.0`, so that the two are one value in every row and key. NaN is refused.
+//! `-0.0` turned into `0.0`, so that the two are one value in every row and key. NaN is refused, and so is a
+//! TIMESTAMP outside the years 0001 to 9999.
 
 use crate::ast::DataType;
 use crate::bind_types::{assignable, type_name};
 use crate::column::Column;
 use crate::error::Error;
 use crate::row_error::{RowError, RowResult};
+use crate::timestamp::{TIMESTAMP_MAX, TIMESTAMP_MIN};
 use crate::value::Value;
 
 /// Refuses a column whose type the row layer cannot store.
 ///
 /// # Errors
 ///
-/// [`Error::Unsupported`] for TIMESTAMP and for the NULL column type.
+/// [`Error::Unsupported`] for the NULL column type.
 pub(crate) fn storable(table: &str, column: &Column) -> RowResult<()> {
     match column.data_type {
-        DataType::Timestamp => Err(Error::Unsupported {
-            construct: format!("TIMESTAMP column `{table}.{}`", column.name),
-        }
-        .into()),
         DataType::Null => Err(Error::Unsupported {
             construct: format!("column `{table}.{}` of type NULL", column.name),
         }
@@ -29,7 +27,8 @@ pub(crate) fn storable(table: &str, column: &Column) -> RowResult<()> {
         | DataType::Real
         | DataType::Text
         | DataType::Blob
-        | DataType::Boolean => Ok(()),
+        | DataType::Boolean
+        | DataType::Timestamp => Ok(()),
     }
 }
 
@@ -39,7 +38,7 @@ pub(crate) fn storable(table: &str, column: &Column) -> RowResult<()> {
 /// # Errors
 ///
 /// - [`Error::TypeMismatch`] when the value's type cannot be stored in the column.
-/// - [`RowError::InvalidValue`] for NaN.
+/// - [`RowError::InvalidValue`] for NaN, and for a TIMESTAMP outside its range.
 pub(crate) fn coerce_typed(table: &str, column: &Column, value: Value) -> RowResult<Value> {
     storable(table, column)?;
     // The binder's rule decides which types may go into a column, so INTEGER widens to REAL in one
@@ -60,6 +59,7 @@ pub(crate) fn coerce_typed(table: &str, column: &Column, value: Value) -> RowRes
         (DataType::Text, value @ Value::Text(_)) => Ok(value),
         (DataType::Blob, value @ Value::Blob(_)) => Ok(value),
         (DataType::Boolean, value @ Value::Boolean(_)) => Ok(value),
+        (DataType::Timestamp, Value::Timestamp(t)) => timestamp(column, t),
         (expected, found) => Err(Error::TypeMismatch {
             context: format!("column `{table}.{}`", column.name),
             expected: type_name(expected).to_owned(),
@@ -97,5 +97,16 @@ fn real(column: &Column, value: f64) -> RowResult<Value> {
         Ok(Value::Real(0.0))
     } else {
         Ok(Value::Real(value))
+    }
+}
+
+fn timestamp(column: &Column, micros: i64) -> RowResult<Value> {
+    if (TIMESTAMP_MIN..=TIMESTAMP_MAX).contains(&micros) {
+        Ok(Value::Timestamp(micros))
+    } else {
+        Err(RowError::InvalidValue {
+            column: column.name.clone(),
+            message: format!("TIMESTAMP {micros} is outside the years 0001 to 9999"),
+        })
     }
 }

@@ -2,7 +2,7 @@
 
 v1 supports a pragmatic SQL subset, executed by a Volcano-style iterator pipeline. Vectorized execution can come later without changing the planner interface. As built, the executor is not a pipeline: each statement reads its rows into memory, then filters, groups, sorts and projects them in turn.
 
-The M4 status in milestones.md lists what is built. Parts of the subset below are not built yet: joins, TIMESTAMP, the SET DEFAULT foreign key action, and the planner.
+The M4 status in milestones.md lists what is built. Parts of the subset below are not built yet: joins, the SET DEFAULT foreign key action, and the planner.
 
 **SQL subset (v1)**
 
@@ -10,6 +10,14 @@ The M4 status in milestones.md lists what is built. Parts of the subset below ar
 - DML: `INSERT`, `UPDATE`, `DELETE`, `SELECT` with `WHERE`, `JOIN` (inner/left), `GROUP BY`, `ORDER BY`, `LIMIT`, aggregates.
 - Transactions: `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `SET TRANSACTION ISOLATION LEVEL`. REPEATABLE READ and READ UNCOMMITTED are refused by name.
 - Types: `INTEGER` (i64), `REAL` (f64), `TEXT`, `BLOB`, `BOOLEAN`, `TIMESTAMP`, `NULL`.
+
+**TIMESTAMP** (M4 slice 27). A TIMESTAMP is an i64 count of microseconds since 1970-01-01 00:00:00 UTC, for years 0001 to 9999, with no time zones.
+
+- **Literals:** `TIMESTAMP 'YYYY-MM-DD[( |T)HH:MM:SS[.f{1,6}]]'` is checked at parse time and lowered to `CAST(text AS TIMESTAMP)`. `TIMESTAMP WITH TIME ZONE`, `DATE` and other typed literals are refused by name.
+- **Casts:** TEXT and TIMESTAMP convert both ways, and bad text is a run-time cast error. The text form is `YYYY-MM-DD HH:MM:SS`, with `.ffffff` only when the fraction is not zero. TIMESTAMP with INTEGER, REAL or BOOLEAN is refused by name.
+- **Columns:** a TIMESTAMP column refuses TEXT and INTEGER values, so use a literal or a CAST.
+- **What works:** comparison (with TIMESTAMP only), ORDER BY, MIN, MAX, DISTINCT, GROUP BY, keys, UNIQUE, indexes, foreign keys and CHECK. SUM, AVG and arithmetic are refused.
+- **Storage:** rows use tag `0x06` with 8 bytes big-endian, and keys use the INTEGER encoding of the microseconds.
 
 **SET TRANSACTION** (M4 slice 30). `SET TRANSACTION ISOLATION LEVEL {SERIALIZABLE | SNAPSHOT | READ COMMITTED}` sets the level of the open explicit transaction. It is allowed only before the transaction's first statement, and it overrides a level named in BEGIN. When several are given, the last one wins. After any statement it fails with `SetTransactionTooLate`, even if that statement failed, and a SAVEPOINT counts as a statement. That error does not doom the transaction, which stays open at its level. Outside an explicit transaction it fails with `NoTransaction`, since RoomDB has no warnings. The session begins a new storage transaction at the new level and rolls back the one BEGIN started, which has done nothing. So the snapshot and the age-limit clock start at the SET TRANSACTION.
 

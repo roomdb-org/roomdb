@@ -13,11 +13,13 @@
 //!   and an empty value would otherwise vanish from its line.
 //! - BLOB is lowercase hex, and an empty BLOB is `(empty)`, as for TEXT. `blob_cast.slt` reads
 //!   BLOB values.
+//! - TIMESTAMP is its canonical text, as `2024-02-29 12:00:00` or `1969-12-31 23:59:59.999999`.
 //!
 //! A column's type letter is taken from its values: any REAL makes it `R`, any INTEGER or BOOLEAN
-//! makes it `I`, any TEXT makes it `T`, and a column with only NULL or BLOB values is `?`.
+//! makes it `I`, any TEXT or TIMESTAMP makes it `T`, and a column with only NULL or BLOB values is
+//! `?`.
 
-use roomdb_sql::Value;
+use roomdb_sql::{Value, format_timestamp};
 use sqllogictest::DefaultColumnType;
 
 /// Writes one value as the text a script expects.
@@ -32,6 +34,7 @@ pub fn render_value(value: &Value) -> String {
         Value::Text(text) => text.clone(),
         Value::Blob(bytes) if bytes.is_empty() => "(empty)".to_owned(),
         Value::Blob(bytes) => bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+        Value::Timestamp(micros) => format_timestamp(*micros),
     }
 }
 
@@ -56,8 +59,10 @@ fn column_type<'a>(values: impl Iterator<Item = &'a Value>) -> DefaultColumnType
         match value {
             Value::Real(_) => return DefaultColumnType::FloatingPoint,
             Value::Integer(_) | Value::Boolean(_) => kind = DefaultColumnType::Integer,
-            Value::Text(_) if kind == DefaultColumnType::Any => kind = DefaultColumnType::Text,
-            Value::Text(_) | Value::Null | Value::Blob(_) => {}
+            Value::Text(_) | Value::Timestamp(_) if kind == DefaultColumnType::Any => {
+                kind = DefaultColumnType::Text
+            }
+            Value::Text(_) | Value::Timestamp(_) | Value::Null | Value::Blob(_) => {}
         }
     }
     kind

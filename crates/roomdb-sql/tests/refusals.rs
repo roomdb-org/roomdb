@@ -121,7 +121,14 @@ fn refuses_expression_forms_outside_the_subset() {
     let cases = [
         ("SELECT a FROM t WHERE a LIKE 'x%'", "LIKE"),
         ("SELECT CAST(a AS NULL) FROM t", "CAST to NULL"),
-        ("SELECT CAST(a AS TIMESTAMP) FROM t", "CAST to TIMESTAMP"),
+        (
+            "SELECT CAST(a AS TIMESTAMP WITH TIME ZONE) FROM t",
+            "TIMESTAMP WITH TIME ZONE",
+        ),
+        (
+            "SELECT TIMESTAMP WITH TIME ZONE '2020-01-01'",
+            "TIMESTAMP WITH TIME ZONE",
+        ),
         ("SELECT TRY_CAST(a AS INTEGER) FROM t", "TRY_CAST"),
         ("SELECT a::INTEGER FROM t", "the :: cast operator"),
         (
