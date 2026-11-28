@@ -13,6 +13,17 @@ The M4 status in milestones.md lists what is built. Parts of the subset below ar
 
 **SET TRANSACTION** (M4 slice 30). `SET TRANSACTION ISOLATION LEVEL {SERIALIZABLE | SNAPSHOT | READ COMMITTED}` sets the level of the open explicit transaction. It is allowed only before the transaction's first statement, and it overrides a level named in BEGIN. When several are given, the last one wins. After any statement it fails with `SetTransactionTooLate`, even if that statement failed, and a SAVEPOINT counts as a statement. That error does not doom the transaction, which stays open at its level. Outside an explicit transaction it fails with `NoTransaction`, since RoomDB has no warnings. The session begins a new storage transaction at the new level and rolls back the one BEGIN started, which has done nothing. So the snapshot and the age-limit clock start at the SET TRANSACTION.
 
+**Facade** (M4 slice 26). SQL runs through the public `roomdb` handles:
+
+- `Transaction::execute(sql)` runs a script in the caller's transaction, at its level. Each statement is atomic; the script as a whole is not, and stops at its first failure.
+- `Database::execute(sql)` is autocommit. The script runs in one serializable transaction, and any failure rolls back the whole script, a refused commit included.
+- `Snapshot` and `ReadOnly` run SELECT only. A script with any write is refused with `SqlErrorKind::ReadOnly` before any statement runs. `ReadOnly` takes one snapshot per call, and fails with a retryable conflict while a writer transaction is open.
+- `query(sql)` on each handle runs exactly one SELECT and returns its `ResultSet`.
+- Transaction control in SQL text (BEGIN, COMMIT, ROLLBACK, SAVEPOINT, SET TRANSACTION) is refused with `SqlErrorKind::TransactionControl`. Use `begin_with`, `commit` and `rollback`. There is no `Connection` type yet, so SQL savepoints are not reachable through the facade.
+- `SqlError::is_conflict` marks retryable conflicts. `statement_index` names the failed statement.
+
+Known limits: `Output`, `ResultSet`, `Value` and `DataType` are re-exported from roomdb-sql as plain enums and a struct with public fields, not opaque handles, so a new variant breaks an exhaustive match in user code. Key-value `put` and `delete` share one keyspace with SQL. SQL uses keys that start with `0xff` for the catalog, and 4-byte id prefixes for tables and indexes. A key-value write to those keys can corrupt SQL data, and nothing refuses it yet.
+
 **Pipeline**
 
 1. Parse: `sqlparser-rs` into an AST, using a custom RoomDB dialect and an exact pinned version, then lowered into RoomDB's own smaller AST so upstream breaking changes stay inside one module. Built as roomdb-sql (M4 slice 1), with identifiers folded to lowercase unless quoted. Refused by name: 1abc, 0x1F, 0o17, 0b101 and ORDER BY ALL. HAVING, DISTINCT, OFFSET, IN, BETWEEN, CASE and CAST are supported (M4 slice 17). CAST between TEXT and BLOB is supported (M4 slice 29). TEXT to BLOB gives the UTF-8 bytes, and BLOB to TEXT fails at run time on bytes that are not valid UTF-8. CAST between BLOB and INTEGER, REAL or BOOLEAN is refused by name, and so is CAST to NULL. LIKE and string aliases stay refused.

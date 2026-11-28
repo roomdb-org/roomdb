@@ -3,7 +3,10 @@ use crate::Snapshot;
 use crate::Transaction;
 use crate::lock;
 use crate::options::Options;
+use crate::sql_error::SqlError;
+use crate::sql_script;
 use roomdb_common::{Result, Vfs};
+use roomdb_sql::{Output, ResultSet};
 use roomdb_storage::BTree;
 use roomdb_storage::{Isolation, PurgeStats};
 use std::sync::{Arc, Mutex};
@@ -130,6 +133,46 @@ impl<V: Vfs> Database<V> {
         let removed = tx.delete(key)?;
         tx.commit()?;
         Ok(removed)
+    }
+
+    /// Runs a script of `;`-separated SQL statements in autocommit: one serializable transaction
+    /// for the whole script, which commits when every statement succeeds. If a statement fails,
+    /// or the commit is refused, the whole script is rolled back and leaves nothing behind. An
+    /// empty script begins no transaction. Returns one output per statement.
+    ///
+    /// For another isolation level, or to mix SQL with key-value calls in one transaction, use
+    /// [`Database::begin_with`] and [`Transaction::execute`].
+    ///
+    /// # Errors
+    ///
+    /// A [`SqlError`]. A conflict ([`SqlError::is_conflict`]), from a statement or from the
+    /// commit, is retryable: run the script again. Transaction control in the text is refused with
+    /// [`crate::SqlErrorKind::TransactionControl`].
+    pub fn execute(&self, sql: &str) -> std::result::Result<Vec<Output>, SqlError> {
+        let statements = sql_script::parse(sql)?;
+        if statements.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.begin().map_err(SqlError::storage)?;
+        // The lock is released before `tx` is committed, or dropped and so rolled back.
+        let run = {
+            let mut tree = lock(&self.tree);
+            sql_script::run(&mut tree, tx.id, &statements)
+        };
+        let outputs = run?;
+        tx.commit().map_err(SqlError::storage)?;
+        Ok(outputs)
+    }
+
+    /// Runs exactly one SELECT in its own snapshot of the latest committed data, and returns its
+    /// rows. It never conflicts with a writer.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::SqlErrorKind::NotAQuery`] for anything but one SELECT, and otherwise as
+    /// [`Snapshot::query`].
+    pub fn query(&self, sql: &str) -> std::result::Result<ResultSet, SqlError> {
+        self.snapshot().map_err(SqlError::storage)?.query(sql)
     }
 
     /// Writes a checkpoint. This bounds how much log recovery must replay after a crash.
