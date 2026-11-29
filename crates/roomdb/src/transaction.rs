@@ -96,7 +96,7 @@ impl<V: Vfs> Transaction<V> {
     /// Makes the transaction's changes durable. Returns once they are in the log on disk.
     pub fn commit(mut self) -> Result<()> {
         self.finished = true;
-        commit_txn(&self.tree, self.id)
+        commit_txn(&self.tree, self.id).map_err(roomdb_sql::CommitFailure::into_error)
     }
 
     /// Discards the transaction's changes.

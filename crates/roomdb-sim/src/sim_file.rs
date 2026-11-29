@@ -92,6 +92,17 @@ impl VfsFile for SimFile {
     }
 
     fn sync(&mut self) -> io::Result<()> {
+        // An armed sync fault fails this sync and leaves the pending operations pending, so none
+        // of them becomes durable.
+        {
+            let mut disk = self
+                .disk
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if std::mem::take(&mut disk.fail_next_sync) {
+                return Err(io::Error::other("injected fault: log sync failed"));
+            }
+        }
         // Applying only the pending operations keeps sync proportional to the
         // data written, not to the file size.
         self.with_state_mut(|s| {

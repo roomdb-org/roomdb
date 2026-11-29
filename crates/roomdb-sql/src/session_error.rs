@@ -27,6 +27,10 @@ pub enum SessionError {
         /// The name as written.
         name: String,
     },
+    /// The open transaction was aborted when its COMMIT's log sync failed, and storage has ended it.
+    /// Only ROLLBACK is accepted; it ends the transaction, and the statement is not run.
+    #[error("the transaction was aborted by a failed log sync; ROLLBACK ends it")]
+    TransactionAborted,
     /// SET TRANSACTION was given after a statement had run in the open transaction. The level is
     /// unchanged, and the transaction stays open and usable.
     #[error(
@@ -39,7 +43,8 @@ pub enum SessionError {
     Exec(#[from] ExecError),
     /// The storage layer failed on BEGIN, COMMIT, ROLLBACK, a savepoint mark or a rollback to one.
     /// A [`roomdb_common::Error::Conflict`] from COMMIT means the transaction was refused and has
-    /// ended.
+    /// ended. A COMMIT whose log sync failed also ends it in storage, and the session then accepts
+    /// only ROLLBACK (see [`SessionError::TransactionAborted`]).
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -54,7 +59,8 @@ impl SessionError {
             Self::TransactionAlreadyOpen
             | Self::NoTransaction
             | Self::SavepointNotFound { .. }
-            | Self::SetTransactionTooLate => false,
+            | Self::SetTransactionTooLate
+            | Self::TransactionAborted => false,
         }
     }
 }

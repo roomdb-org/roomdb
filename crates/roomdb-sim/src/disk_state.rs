@@ -25,4 +25,7 @@ pub(crate) struct DiskState {
     /// Armed fault: how many more mutating operations may succeed before the next one fails.
     /// `None` when no fault is armed. See [`SimVfs::fail_after`].
     pub(crate) fail_budget: Option<u64>,
+    /// Armed one-shot fault: the next file sync fails and changes nothing, then this clears.
+    /// See [`SimVfs::fail_next_sync`].
+    pub(crate) fail_next_sync: bool,
 }
