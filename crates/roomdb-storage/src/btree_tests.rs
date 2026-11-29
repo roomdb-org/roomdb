@@ -6431,7 +6431,7 @@ pub(crate) fn a_stale_mark_never_undoes_writes_before_it() {
 }
 
 mod vacuum {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use proptest::prelude::*;
     use roomdb_common::{Error, Vfs, VfsFile};
@@ -6439,6 +6439,9 @@ mod vacuum {
 
     use super::{PAGE, PATH, model_entries};
     use crate::BTree;
+    use crate::engine::View;
+    use crate::node::Node;
+    use crate::pager::PageId;
 
     /// Cache for the writer. Large enough that no checkpoint runs on its own.
     const BIG: usize = 1 << 14;
@@ -6571,50 +6574,15 @@ mod vacuum {
     /// mode. The reopened tree must check out, hold the kept rows, and never be shorter than its
     /// header claims. A vacuum that finishes must leave the file exactly its header's length.
     fn crash_at_every_operation_of_a_vacuum(mode: impl Fn(u64) -> CrashMode) {
-        let build = || {
-            let vfs = SimVfs::new();
-            let (w, kept) = holey(&vfs);
-            (vfs, w, kept)
-        };
-
-        // Counting run: how many operations the vacuum takes, checkpoint included.
-        let (vfs, mut w, kept) = build();
-        let start = vfs.mutating_ops();
-        let before = w.page_count();
-        w.vacuum().unwrap();
-        let total = vfs.mutating_ops() - start;
-        assert!(
-            w.page_count() < before,
-            "the counted vacuum must shrink the file"
+        sweep_vacuum(
+            || {
+                let vfs = SimVfs::new();
+                let (w, kept) = holey(&vfs);
+                (vfs, w, kept)
+            },
+            mode,
+            |_| {},
         );
-        assert!(total > 0);
-        drop(w);
-        let model = kept;
-
-        for k in 0..total {
-            let (vfs, mut w, _) = build();
-            vfs.fail_after(k);
-            assert!(
-                w.vacuum().is_err(),
-                "k={k}: an injected fault was swallowed"
-            );
-            drop(w);
-            vfs.crash(mode(k));
-            let context = format!("{:?} interrupted at k={k} of {total}", mode(k));
-            let mut w = BTree::open(&vfs, PATH, CACHE)
-                .unwrap_or_else(|e| panic!("{context}: reopen failed: {e:?}"));
-            w.check()
-                .unwrap_or_else(|e| panic!("{context}: check failed: {e:?}"));
-            assert_eq!(
-                w.entries().unwrap(),
-                model_entries(&model),
-                "{context}: entries"
-            );
-            assert!(
-                file_len(&vfs) >= w.page_count() * PAGE as u64,
-                "{context}: the file is shorter than the header claims"
-            );
-        }
     }
 
     #[test]
@@ -6640,6 +6608,86 @@ mod vacuum {
         }
     }
 
+    /// A tree with overflow chains. A crash at every operation of the vacuum, in every mode, must
+    /// keep every row and pass the check.
+    #[test]
+    fn overflow_chains_survive_a_crash_at_every_vacuum_operation() {
+        sweep_every_crash_mode(
+            || {
+                let vfs = SimVfs::new();
+                let (w, kept) = overflowed(&vfs);
+                (vfs, w, kept)
+            },
+            |_| {},
+        );
+    }
+
+    /// The chain head of the last kept row names a page in the middle of the file, so a vacuum
+    /// moves it, and the row still reads back in full.
+    #[test]
+    fn overflow_chain_heads_move_under_a_vacuum_and_still_read() {
+        let vfs = SimVfs::new();
+        let (mut w, kept) = overflowed(&vfs);
+        let last = key(OVF_N - 1);
+        let head = |w: &mut BTree<SimVfs>| w.version_chain(&last).unwrap()[0].0.overflow;
+        let before = head(&mut w);
+        assert_ne!(before, 0, "the last row should sit in an overflow chain");
+        let stats = w.vacuum().unwrap();
+        assert!(stats.pages_moved > 0);
+        assert_ne!(head(&mut w), before, "the chain head should have moved");
+        w.check().unwrap();
+        assert_eq!(w.entries().unwrap(), model_entries(&kept));
+    }
+
+    /// A tree with undo chains. A crash at every operation of the vacuum, in every mode, must
+    /// keep every row, pass the check, and leave each undo chain readable.
+    #[test]
+    fn undo_chains_survive_a_crash_at_every_vacuum_operation() {
+        sweep_every_crash_mode(
+            || {
+                let vfs = SimVfs::new();
+                let (w, model) = undone(&vfs);
+                (vfs, w, model)
+            },
+            check_chains,
+        );
+    }
+
+    /// A four-level tree. A crash at every operation of the vacuum, in every mode, must keep every
+    /// row, pass the check, and leave the tree four levels deep.
+    #[test]
+    fn deep_tree_survives_a_crash_at_every_vacuum_operation() {
+        sweep_every_crash_mode(
+            || {
+                let vfs = SimVfs::new();
+                let (w, kept) = deepened(&vfs);
+                (vfs, w, kept)
+            },
+            |w| assert!(levels(w) >= 3, "the reopened tree lost its depth"),
+        );
+    }
+
+    /// Internal nodes move under a vacuum in a deep tree. Several change page, and the tree keeps
+    /// its depth and its rows.
+    #[test]
+    fn internal_nodes_move_under_a_vacuum_in_a_deep_tree() {
+        let vfs = SimVfs::new();
+        let (mut w, kept) = deepened(&vfs);
+        let depth = levels(&mut w);
+        assert!(depth >= 3, "the tree has {depth} levels, too shallow");
+        let before = internal_pages(&mut w);
+        let stats = w.vacuum().unwrap();
+        assert!(stats.pages_moved > 0);
+        let after = internal_pages(&mut w);
+        assert_eq!(after.len(), before.len());
+        // A node that moved is now at a page that was free, so it is absent from `before`.
+        let moved = before.difference(&after).count();
+        assert!(moved >= 2, "only {moved} internal nodes moved");
+        assert_eq!(levels(&mut w), depth);
+        w.check().unwrap();
+        assert_eq!(w.entries().unwrap(), model_entries(&kept));
+    }
+
     /// The value of key `i` at generation `g`. Generations differ in their fill byte.
     fn gen_value(i: u32, g: u8) -> Vec<u8> {
         vec![g; 60 + (i as usize % 40)]
@@ -6650,13 +6698,12 @@ mod vacuum {
         (0..N).filter(|i| *i < N / 6 || *i >= N * 5 / 6)
     }
 
-    /// Undo pages that a reader keeps alive, with their links, move under a vacuum. The chain
-    /// must still read back each superseded version, so the undo pages' `prev` links, the leaves'
-    /// undo pointers and the header's undo tail must all follow the moves.
-    #[test]
-    fn undo_pages_and_their_links_survive_a_vacuum() {
-        let vfs = SimVfs::new();
-        let mut w = BTree::create(&vfs, PATH, PAGE, BIG).unwrap();
+    /// The undo setup. Every key is loaded at generation 0 and the middle band is deleted. A
+    /// snapshot then keeps generation 0 readable while every kept key is superseded at generation
+    /// 1, so the undo chains are live. Purge frees the band below them. Returns the tree and the
+    /// generation-1 rows.
+    fn undone(vfs: &SimVfs) -> (BTree<SimVfs>, Model) {
+        let mut w = BTree::create(vfs, PATH, PAGE, BIG).unwrap();
         let t = w.begin().unwrap();
         for i in 0..N {
             w.put(t, &key(i), &gen_value(i, 0)).unwrap();
@@ -6679,14 +6726,12 @@ mod vacuum {
         // Everyone sees the band deleted, so the purge removes it and frees its leaves below the undo pages.
         w.purge().unwrap();
         w.commit(s).unwrap();
-
-        let before = w.page_count();
-        let stats = w.vacuum().unwrap();
-        assert!(stats.pages_moved > 0);
-        assert!(w.page_count() < before);
-        w.check().unwrap();
         let model: Model = kept_range().map(|i| (key(i), gen_value(i, 1))).collect();
-        assert_eq!(w.entries().unwrap(), model_entries(&model));
+        (w, model)
+    }
+
+    /// Every kept row reads back as its two versions, newest first.
+    fn check_chains(w: &mut BTree<SimVfs>) {
         for i in kept_range() {
             let chain: Vec<Vec<u8>> = w
                 .version_chain(&key(i))
@@ -6696,6 +6741,22 @@ mod vacuum {
                 .collect();
             assert_eq!(chain, vec![gen_value(i, 1), gen_value(i, 0)], "key {i}");
         }
+    }
+
+    /// Undo pages that a reader keeps alive, with their links, move under a vacuum. The chain
+    /// must still read back each superseded version, so the undo pages' `prev` links, the leaves'
+    /// undo pointers and the header's undo tail must all follow the moves.
+    #[test]
+    fn undo_pages_and_their_links_survive_a_vacuum() {
+        let vfs = SimVfs::new();
+        let (mut w, model) = undone(&vfs);
+        let before = w.page_count();
+        let stats = w.vacuum().unwrap();
+        assert!(stats.pages_moved > 0);
+        assert!(w.page_count() < before);
+        w.check().unwrap();
+        assert_eq!(w.entries().unwrap(), model_entries(&model));
+        check_chains(&mut w);
     }
 
     /// When the free pages are all below the root, the root moves, and the tree reads back from its new page.
@@ -6727,6 +6788,174 @@ mod vacuum {
         w.check().unwrap();
         let model: Model = (0..N).map(|i| (key(i), value(i))).collect();
         assert_eq!(w.entries().unwrap(), model_entries(&model));
+    }
+
+    /// Levels from the root down to a leaf. A lone leaf is one level.
+    fn levels(w: &mut BTree<SimVfs>) -> usize {
+        let mut id = w.eng.header().root;
+        let mut n = 1;
+        loop {
+            let image = w.eng.read(id, View::Current).unwrap();
+            match Node::decode(&image).unwrap() {
+                Node::Leaf { .. } => return n,
+                Node::Internal { children, .. } => {
+                    id = children[0];
+                    n += 1;
+                }
+            }
+        }
+    }
+
+    /// The page of every internal node in the tree.
+    fn internal_pages(w: &mut BTree<SimVfs>) -> BTreeSet<PageId> {
+        fn walk(w: &mut BTree<SimVfs>, id: PageId, out: &mut BTreeSet<PageId>) {
+            let image = w.eng.read(id, View::Current).unwrap();
+            if let Node::Internal { children, .. } = Node::decode(&image).unwrap() {
+                out.insert(id);
+                for child in children {
+                    walk(w, child, out);
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        let root = w.eng.header().root;
+        walk(w, root, &mut out);
+        out
+    }
+
+    /// A value longer than a quarter page, so it is stored in an overflow chain. Lengths run from
+    /// 1500 to 6000 bytes, so some chains are one page and some are two.
+    fn big_value(i: u32) -> Vec<u8> {
+        vec![b'o'; 1500 + (i as usize * 97) % 4500]
+    }
+
+    /// Keys in the overflow tree. Fewer than `N`, since each value takes whole pages.
+    const OVF_N: u32 = 120;
+
+    /// Loads `OVF_N` overflow values, deletes the middle third, purges and checkpoints. The chains
+    /// that the purge frees sit below the chains that remain, so a vacuum moves them.
+    fn overflowed(vfs: &SimVfs) -> (BTree<SimVfs>, Model) {
+        let mut w = BTree::create(vfs, PATH, PAGE, BIG).unwrap();
+        let t = w.begin().unwrap();
+        for i in 0..OVF_N {
+            w.put(t, &key(i), &big_value(i)).unwrap();
+        }
+        w.commit(t).unwrap();
+        let t = w.begin().unwrap();
+        for i in OVF_N / 3..OVF_N * 2 / 3 {
+            assert!(w.delete(t, &key(i)).unwrap());
+        }
+        w.commit(t).unwrap();
+        w.purge().unwrap();
+        w.checkpoint().unwrap();
+        let kept = (0..OVF_N)
+            .filter(|i| *i < OVF_N / 3 || *i >= OVF_N * 2 / 3)
+            .map(|i| (key(i), big_value(i)))
+            .collect();
+        (w, kept)
+    }
+
+    /// Keys in the deep tree. Each is padded to `DEEP_KEY_LEN` bytes. A separator is a whole key,
+    /// so a page holds few children, and 400 such keys make a four-level tree.
+    const DEEP_N: u32 = 400;
+    const DEEP_KEY_LEN: usize = 400;
+
+    fn deep_key(i: u32) -> Vec<u8> {
+        let mut k = key(i);
+        k.resize(DEEP_KEY_LEN, b'x');
+        k
+    }
+
+    /// Loads `DEEP_N` long keys, deletes the middle half, purges and checkpoints. Pages freed by
+    /// the delete sit below the pages that remain.
+    fn deepened(vfs: &SimVfs) -> (BTree<SimVfs>, Model) {
+        let mut w = BTree::create(vfs, PATH, PAGE, BIG).unwrap();
+        let t = w.begin().unwrap();
+        for i in 0..DEEP_N {
+            w.put(t, &deep_key(i), &value(i)).unwrap();
+        }
+        w.commit(t).unwrap();
+        let t = w.begin().unwrap();
+        for i in DEEP_N / 4..DEEP_N * 3 / 4 {
+            assert!(w.delete(t, &deep_key(i)).unwrap());
+        }
+        w.commit(t).unwrap();
+        w.purge().unwrap();
+        w.checkpoint().unwrap();
+        let kept = (0..DEEP_N)
+            .filter(|i| *i < DEEP_N / 4 || *i >= DEEP_N * 3 / 4)
+            .map(|i| (deep_key(i), value(i)))
+            .collect();
+        (w, kept)
+    }
+
+    /// Runs a vacuum over `build()` with a fault at every mutating operation of it, then crashes
+    /// with `mode(k)`. The reopened tree must check out, hold the rows that `build` expects, and
+    /// pass `after_reopen`. A vacuum that finishes must leave the file exactly its header's length.
+    fn sweep_vacuum(
+        build: impl Fn() -> (SimVfs, BTree<SimVfs>, Model),
+        mode: impl Fn(u64) -> CrashMode,
+        after_reopen: impl Fn(&mut BTree<SimVfs>),
+    ) {
+        // Counting run: how many operations the vacuum takes, checkpoint included.
+        let (vfs, mut w, model) = build();
+        let start = vfs.mutating_ops();
+        let before = w.page_count();
+        w.vacuum().unwrap();
+        let total = vfs.mutating_ops() - start;
+        assert!(
+            w.page_count() < before,
+            "the counted vacuum must shrink the file"
+        );
+        assert!(total > 0);
+        drop(w);
+
+        for k in 0..total {
+            let (vfs, mut w, _) = build();
+            vfs.fail_after(k);
+            assert!(
+                w.vacuum().is_err(),
+                "k={k}: an injected fault was swallowed"
+            );
+            drop(w);
+            vfs.crash(mode(k));
+            let context = format!("{:?} interrupted at k={k} of {total}", mode(k));
+            let mut w = BTree::open(&vfs, PATH, CACHE)
+                .unwrap_or_else(|e| panic!("{context}: reopen failed: {e:?}"));
+            w.check()
+                .unwrap_or_else(|e| panic!("{context}: check failed: {e:?}"));
+            assert_eq!(
+                w.entries().unwrap(),
+                model_entries(&model),
+                "{context}: entries"
+            );
+            after_reopen(&mut w);
+            assert!(
+                file_len(&vfs) >= w.page_count() * PAGE as u64,
+                "{context}: the file is shorter than the header claims"
+            );
+        }
+    }
+
+    /// Sweeps `build` under every crash mode: all unsynced writes dropped, then random survival
+    /// and torn writes for three seeds each.
+    fn sweep_every_crash_mode(
+        build: impl Fn() -> (SimVfs, BTree<SimVfs>, Model) + Copy,
+        after_reopen: impl Fn(&mut BTree<SimVfs>) + Copy,
+    ) {
+        sweep_vacuum(build, |_| CrashMode::DropUnsynced, after_reopen);
+        for seed in 0..3u64 {
+            sweep_vacuum(
+                build,
+                move |k| CrashMode::KeepRandom(seed.wrapping_mul(0x9E37_79B9).wrapping_add(k)),
+                after_reopen,
+            );
+            sweep_vacuum(
+                build,
+                move |k| CrashMode::Torn(seed.wrapping_mul(0x9E37_79B9).wrapping_add(k)),
+                after_reopen,
+            );
+        }
     }
 
     #[derive(Debug, Clone)]
