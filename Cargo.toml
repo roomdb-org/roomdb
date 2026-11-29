@@ -22,6 +22,7 @@ roomdb-testutil = { version = "0.1.0", path = "crates/roomdb-testutil" }
 sqllogictest = "=0.29.1"
 sqlparser = "=0.64.0"
 thiserror = "2.0.21"
+windows-sys = "0.61.2"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

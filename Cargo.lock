@@ -903,6 +903,7 @@ dependencies = [
  "roomdb-sim",
  "roomdb-storage",
  "roomdb-testutil",
+ "windows-sys",
 ]
 
 [[package]]

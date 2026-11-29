@@ -58,6 +58,8 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use roomdb_common::{Error, LockMode, Result, SharedRegion, Vfs, VfsFile};
 
+use crate::parent_dir::parent_dir;
+
 /// Most processes that may have one database open at once.
 pub const MAX_SLOTS: usize = 64;
 
@@ -509,15 +511,6 @@ fn no_safe_snapshot() -> Error {
 /// Name of a process slot's lock file.
 fn slot_name(path: &str, index: usize) -> String {
     format!("{path}-slot-{index}")
-}
-
-/// Directory that holds `path`, for syncing its entries.
-fn parent_dir(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(0) => "/",
-        Some(i) => &path[..i],
-        None => ".",
-    }
 }
 
 #[cfg(test)]
