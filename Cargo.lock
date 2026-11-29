@@ -860,7 +860,7 @@ dependencies = [
  "roomdb-sim",
  "roomdb-sql",
  "roomdb-storage",
- "tempfile",
+ "roomdb-testutil",
 ]
 
 [[package]]
@@ -885,9 +885,9 @@ dependencies = [
  "roomdb-common",
  "roomdb-sim",
  "roomdb-storage",
+ "roomdb-testutil",
  "sqllogictest",
  "sqlparser",
- "tempfile",
  "thiserror",
 ]
 
@@ -902,8 +902,12 @@ dependencies = [
  "roomdb-common",
  "roomdb-sim",
  "roomdb-storage",
- "tempfile",
+ "roomdb-testutil",
 ]
+
+[[package]]
+name = "roomdb-testutil"
+version = "0.1.0"
 
 [[package]]
 name = "rustc_version"

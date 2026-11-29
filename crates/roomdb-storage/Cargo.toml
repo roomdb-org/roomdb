@@ -22,7 +22,7 @@ loom = { workspace = true }
 proptest = { workspace = true }
 roomdb-sim = { path = "../roomdb-sim" }
 roomdb-storage = { path = ".", features = ["fuzzing"] }
-tempfile = { workspace = true }
+roomdb-testutil = { workspace = true }
 
 [lints]
 workspace = true

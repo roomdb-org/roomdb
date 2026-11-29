@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use roomdb::{Connection, Database, Options};
-use tempfile::TempDir;
+use roomdb_testutil::TempDir;
 
 mod group_commit {
     pub(crate) mod slow_sync;

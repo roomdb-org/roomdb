@@ -16,7 +16,7 @@ thiserror = { workspace = true }
 proptest = { workspace = true }
 roomdb-sim = { workspace = true }
 sqllogictest = { workspace = true }
-tempfile = { workspace = true }
+roomdb-testutil = { workspace = true }
 
 [lints]
 workspace = true

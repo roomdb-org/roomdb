@@ -1501,7 +1501,7 @@ mod write_lease {
     #[allow(clippy::disallowed_methods)]
     #[test]
     fn two_real_handles_on_one_lock_file_conflict_then_release() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = roomdb_testutil::TempDir::new().unwrap();
         let path = dir.path().join("db.roomdb");
         let p = path.to_str().unwrap();
         let vfs = crate::os_vfs::OsVfs;

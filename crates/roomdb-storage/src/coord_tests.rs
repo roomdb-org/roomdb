@@ -687,7 +687,7 @@ mod os_backend {
     #[test]
     fn coordination_is_shared_between_open_handles() {
         use crate::coord::Coord;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = roomdb_testutil::TempDir::new().unwrap();
         let path = dir.path().join("db.roomdb");
         let p = path.to_str().unwrap();
         let vfs = OsVfs;

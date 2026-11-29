@@ -1,0 +1,11 @@
+[package]
+name = "roomdb-testutil"
+version = "0.1.0"
+edition = "2024"
+description = "Test helpers shared by roomdb's tests. Not published."
+license = "MIT"
+repository = "https://github.com/roomdb-org/roomdb"
+publish = false
+
+[lints]
+workspace = true
