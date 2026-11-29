@@ -167,7 +167,7 @@ pub use script_failure::ScriptFailure;
 pub use session::Session;
 pub use session_error::{SessionError, SessionResult};
 pub use session_output::SessionOutput;
-pub use session_state::SessionState;
+pub use session_state::{SessionState, SessionStep};
 pub use stored_catalog::StoredCatalog;
 pub use table::Table;
 pub use timestamp::{TIMESTAMP_MAX, TIMESTAMP_MIN, format_timestamp, parse_timestamp};
