@@ -1,8 +1,9 @@
 use std::sync::{Arc, Mutex};
 
-use crate::{Output, ResultSet};
+use crate::{Output, ResultSet, commit_txn};
 use roomdb_common::Vfs;
-use roomdb_sql::{SessionOutput, SessionState};
+use roomdb_sql::ast::Statement;
+use roomdb_sql::{ScriptFailure, SessionOutput, SessionState, SessionStep};
 use roomdb_storage::BTree;
 
 use crate::lock;
@@ -96,10 +97,7 @@ impl<V: Vfs> Connection<V> {
     /// See the type's docs for what a failure leaves open.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Output>, SqlError> {
         let statements = sql_script::parse(sql)?;
-        let run = {
-            let mut tree = lock(&self.tree);
-            self.state.run_script(&mut *tree, &statements)
-        };
+        let run = run_statements(&self.tree, &mut self.state, &statements);
         match run {
             Ok(outputs) => Ok(outputs
                 .into_iter()
@@ -123,12 +121,10 @@ impl<V: Vfs> Connection<V> {
         let [statement] = statements.as_slice() else {
             return Err(SqlError::not_a_query());
         };
-        let output = {
-            let mut tree = lock(&self.tree);
-            self.state.execute(&mut *tree, statement)
-        };
-        match output.map_err(SqlError::session)? {
-            SessionOutput::Statement(roomdb_sql::Output::Rows(rows)) => {
+        let outputs = run_statements(&self.tree, &mut self.state, std::slice::from_ref(statement))
+            .map_err(|failure| SqlError::session(failure.error))?;
+        match outputs.into_iter().next() {
+            Some(SessionOutput::Statement(roomdb_sql::Output::Rows(rows))) => {
                 Ok(ResultSet::from_sql(rows))
             }
             _ => Err(SqlError::not_a_query()),
@@ -148,6 +144,35 @@ impl<V: Vfs> Drop for Connection<V> {
             let _ = self.state.run_script(&mut *lock(&self.tree), &rollback);
         }
     }
+}
+
+/// Runs `statements` in order on `state`, over `tree`, and stops at the first error. The tree lock
+/// is held between statements. A commit releases it, and commits through [`commit_txn`] as
+/// `Transaction::commit` does, so commits from other connections can share its log sync.
+fn run_statements<V: Vfs>(
+    tree: &Mutex<BTree<V>>,
+    state: &mut SessionState,
+    statements: &[Statement],
+) -> Result<Vec<SessionOutput>, ScriptFailure> {
+    let mut outputs = Vec::with_capacity(statements.len());
+    let mut guard = lock(tree);
+    for statement in statements {
+        let result = match state.step(&mut *guard, statement) {
+            Ok(SessionStep::Done(output)) => Ok(output),
+            Ok(SessionStep::Commit { txn, on_success }) => {
+                drop(guard);
+                let outcome = commit_txn(tree, txn);
+                guard = lock(tree);
+                state.finish_commit(on_success, outcome)
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(output) => outputs.push(output),
+            Err(error) => return Err(ScriptFailure { outputs, error }),
+        }
+    }
+    Ok(outputs)
 }
 
 /// The output of a statement the executor ran. Transaction control has none.

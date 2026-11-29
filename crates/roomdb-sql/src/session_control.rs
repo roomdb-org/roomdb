@@ -53,7 +53,7 @@ use roomdb_storage::{BTree, Isolation, TxnId};
 use crate::ast::{IsolationLevel, Statement};
 use crate::session_error::{SessionError, SessionResult};
 use crate::session_output::SessionOutput;
-use crate::session_state::SessionState;
+use crate::session_state::{SessionState, SessionStep};
 
 impl SessionState {
     /// Runs transaction control, or hands any other statement to the statement path.
@@ -61,22 +61,24 @@ impl SessionState {
         &mut self,
         tree: &mut BTree<V>,
         statement: &Statement,
-    ) -> SessionResult<SessionOutput> {
+    ) -> SessionResult<SessionStep> {
         match statement {
-            Statement::Begin { isolation } => self.begin(tree, *isolation),
-            Statement::Commit => self.commit(tree),
-            Statement::Rollback { savepoint: None } => self.rollback(tree),
+            Statement::Begin { isolation } => self.begin(tree, *isolation).map(SessionStep::Done),
+            Statement::Commit => self.request_commit(),
+            Statement::Rollback { savepoint: None } => self.rollback(tree).map(SessionStep::Done),
             Statement::Rollback {
                 savepoint: Some(name),
-            } => self.rollback_to(tree, name),
+            } => self.rollback_to(tree, name).map(SessionStep::Done),
             Statement::Savepoint { name } => {
                 if self.txn.is_some() {
                     self.statement_run = true;
                 }
-                self.savepoint(tree, name)
+                self.savepoint(tree, name).map(SessionStep::Done)
             }
-            Statement::ReleaseSavepoint { name } => self.release(name),
-            Statement::SetTransaction { isolation } => self.set_transaction(tree, *isolation),
+            Statement::ReleaseSavepoint { name } => self.release(name).map(SessionStep::Done),
+            Statement::SetTransaction { isolation } => self
+                .set_transaction(tree, *isolation)
+                .map(SessionStep::Done),
             Statement::CreateTable(_)
             | Statement::DropTable(_)
             | Statement::CreateIndex(_)
@@ -124,14 +126,33 @@ impl SessionState {
         Ok(SessionOutput::TransactionSet)
     }
 
-    /// COMMIT: makes the open transaction durable and ends it. See the module docs for the failures.
-    pub(crate) fn commit<V: Vfs>(&mut self, tree: &mut BTree<V>) -> SessionResult<SessionOutput> {
+    /// COMMIT: asks the caller to commit the open transaction. Nothing is committed here, so the
+    /// caller can run the commit without holding the tree lock. See [`SessionState::finish_commit`].
+    pub(crate) fn request_commit(&mut self) -> SessionResult<SessionStep> {
         let txn = self.open_txn()?;
-        let result = tree.commit(txn);
-        match result {
+        Ok(SessionStep::Commit {
+            txn,
+            on_success: SessionOutput::Committed,
+        })
+    }
+
+    /// Ends a COMMIT whose commit the caller ran, with the storage result `outcome`. On success the
+    /// transaction ends and `on_success` is returned. On failure the transaction ends too if storage
+    /// ended it (see the module docs), and the error is returned. Any other failure leaves the
+    /// transaction open.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::SessionError::Storage`] for a failed commit.
+    pub fn finish_commit(
+        &mut self,
+        on_success: SessionOutput,
+        outcome: roomdb_common::Result<()>,
+    ) -> SessionResult<SessionOutput> {
+        match outcome {
             Ok(()) => {
                 self.end_transaction();
-                Ok(SessionOutput::Committed)
+                Ok(on_success)
             }
             Err(error) => {
                 if storage_ended(&error) {
