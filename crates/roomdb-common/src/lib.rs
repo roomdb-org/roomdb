@@ -7,9 +7,11 @@
 
 mod error;
 mod vfs;
+mod word;
 
 pub use error::{Error, Result};
 pub use vfs::{LockMode, SharedRegion, Vfs, VfsFile};
+pub use word::Word;
 
 /// Monotonic time source. Core code never reads the OS clock directly.
 pub trait Clock: Send + Sync {

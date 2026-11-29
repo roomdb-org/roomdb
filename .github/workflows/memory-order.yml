@@ -1,0 +1,36 @@
+name: Memory order
+
+# Memory-ordering mutants for the coordination region. The job is slow and only tests the
+# storage tests' ability to see weakened orderings, so it does not run on pull requests. It runs
+# nightly on main and on a manual dispatch.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: memory-order-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  memory-order:
+    name: memory-order mutants (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, ubuntu-26.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+
+      # The runner's rustup reads rust-toolchain.toml, so the first cargo call installs the pinned
+      # toolchain with the clippy and rustfmt components listed in that file.
+      - name: Install the pinned toolchain
+        run: cargo --version
+
+      - name: Memory-ordering mutants on coord.rs
+        run: bash .github/scripts/memory-order-mutants.sh

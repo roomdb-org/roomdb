@@ -18,9 +18,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-26.04, ubuntu-26.04-arm, xcode-27]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The runner's rustup reads rust-toolchain.toml, so the first cargo call installs the pinned
       # toolchain with the clippy and rustfmt components listed in that file.

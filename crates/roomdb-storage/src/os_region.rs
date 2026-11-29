@@ -1,5 +1,5 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
-use roomdb_common::SharedRegion;
+use roomdb_common::{SharedRegion, Word};
 use std::sync::atomic::AtomicU64;
 
 /// A `MAP_SHARED` mapping of a file's first bytes. Every process that maps the file
@@ -25,7 +25,7 @@ impl SharedRegion for OsRegion {
     }
 
     #[allow(unsafe_code)]
-    fn atomic_u64(&self, offset: usize) -> &AtomicU64 {
+    fn word(&self, offset: usize) -> &dyn Word {
         assert!(
             offset.is_multiple_of(8) && offset < self.len,
             "offset {offset} is misaligned or out of range"
