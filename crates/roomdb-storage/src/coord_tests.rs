@@ -237,6 +237,61 @@ fn held_pin_does_not_move_when_a_newer_safe_lsn_is_taken() {
     assert_eq!(w.read_horizon().unwrap(), 100);
 }
 
+/// The held path of `pin_safe`: a process that already holds a pin takes a snapshot at the
+/// safe LSN without touching its words, and refuses a safe LSN that is below the pin it holds.
+#[test]
+fn held_pin_accepts_a_safe_lsn_equal_to_the_pin() {
+    let vfs = SimVfs::new();
+    let w = attach(&vfs).unwrap();
+    let r = attach_reader(&vfs).unwrap();
+    w.set_stable(100);
+    w.set_safe(100);
+    let held = r.pin_safe(None, r.now()).unwrap();
+    assert_eq!(r.pin_safe(Some(held), r.now()).unwrap(), 100);
+    assert_eq!(read_word(&r), 100, "the held pin must stay where it was");
+}
+
+#[test]
+fn held_pin_refuses_a_safe_lsn_below_the_pin_and_keeps_the_pin() {
+    let vfs = SimVfs::new();
+    let w = attach(&vfs).unwrap();
+    let r = attach_reader(&vfs).unwrap();
+    w.set_stable(100);
+    w.set_safe(100);
+    let held = r.pin_safe(None, r.now()).unwrap();
+    // No writer moves the safe LSN below a durable snapshot in a normal run, so the safe LSN is
+    // set below the pin directly to reach the guard.
+    w.set_safe(50);
+    assert!(matches!(
+        r.pin_safe(Some(held), r.now()),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(read_word(&r), 100, "a refused held pin must keep the pin");
+    assert!(r.pin_valid(100));
+}
+
+#[test]
+fn held_pin_is_not_revived_once_the_writer_expires_it() {
+    let vfs = SimVfs::new();
+    let mut w = attach(&vfs).unwrap();
+    let r = attach_reader(&vfs).unwrap();
+    w.set_stable(50);
+    w.set_safe(50);
+    let held = r.pin_safe(None, r.now()).unwrap();
+    vfs.advance_clock(AGE + 1);
+    w.read_horizon().unwrap();
+    assert_eq!(read_word(&r), EXPIRED);
+    // The held path returns the safe LSN, and its caller checks the pin before it uses it. The
+    // path itself must not publish the pin again.
+    let _ = r.pin_safe(Some(held), r.now());
+    assert_eq!(
+        read_word(&r),
+        EXPIRED,
+        "the held path revived a pin the writer expired"
+    );
+    assert!(!r.pin_valid(held));
+}
+
 #[test]
 fn move_pin_refuses_a_pin_the_writer_expired() {
     let vfs = SimVfs::new();
