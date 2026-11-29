@@ -41,6 +41,7 @@ These come from the design doc.
 | `crates/roomdb-storage` | Pager, WAL, control file, engine, B+tree, coordination, and the OS backend (`os.rs`, `os_vfs.rs`, `os_file.rs`, `os_region.rs`, `system_clock.rs`) |
 | `crates/roomdb-sim` | Deterministic simulator: `SimVfs`, crash modes, `SplitMix64`, `SimClock` |
 | `crates/roomdb` | Public facade: `Database`, `Transaction`, `Snapshot`, `ReadOnly`, `Options` |
+| `crates/roomdb-testutil` | Test-only helpers: `TempDir`. Not published |
 
 Files for one database at `path`: `path` (data), `path-wal` and `path-wal-b` (two log files;
 the active one is named by the control file), `path-ctl` (control file), `path-lock` (write

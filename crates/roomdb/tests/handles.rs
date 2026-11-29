@@ -2,7 +2,7 @@
 //! a reader holds a few files, not one per coordination slot.
 
 use roomdb::{Database, Options, OsVfs};
-use tempfile::TempDir;
+use roomdb_testutil::TempDir;
 
 /// The number of files this process has open. Both macOS and Linux list them under `/dev/fd`.
 fn open_files() -> usize {

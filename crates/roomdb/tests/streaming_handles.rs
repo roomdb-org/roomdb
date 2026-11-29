@@ -4,7 +4,7 @@
 use std::process::Command;
 
 use roomdb::{Database, Error, Options, OsVfs, Result};
-use tempfile::TempDir;
+use roomdb_testutil::TempDir;
 
 const ROLE_VAR: &str = "ROOMDB_STREAM_ROLE";
 const PATH_VAR: &str = "ROOMDB_STREAM_PATH";

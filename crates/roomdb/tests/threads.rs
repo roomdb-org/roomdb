@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 
 use roomdb::{Database, Error, Options, OsVfs, Result};
-use tempfile::TempDir;
+use roomdb_testutil::TempDir;
 
 const ACCOUNTS: u32 = 6;
 const OPENING: u64 = 1_000;

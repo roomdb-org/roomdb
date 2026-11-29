@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use roomdb::{Database, Options, OsVfs, SystemClock};
 use roomdb_common::Clock;
-use tempfile::TempDir;
+use roomdb_testutil::TempDir;
 
 const ROLE_VAR: &str = "ROOMDB_REENTRY_ROLE";
 const PATH_VAR: &str = "ROOMDB_REENTRY_PATH";

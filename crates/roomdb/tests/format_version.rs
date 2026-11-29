@@ -4,7 +4,7 @@
 //! version field is then set back to the old value, because the old code is gone.
 
 use roomdb::{Database, Error, Options, OsVfs};
-use tempfile::TempDir;
+use roomdb_testutil::TempDir;
 
 /// The format version this build writes and expects.
 const CURRENT_VERSION: u32 = 6;

@@ -4,8 +4,8 @@
 use roomdb_sql::Output;
 use roomdb_storage::BTree;
 use roomdb_storage::os::OsVfs;
+use roomdb_testutil::TempDir;
 use sqllogictest::{DB, DBOutput, DefaultColumnType};
-use tempfile::TempDir;
 
 use crate::render::{column_types, render_row};
 use crate::slt_error::{SltError, exec_failure, parse_failure};

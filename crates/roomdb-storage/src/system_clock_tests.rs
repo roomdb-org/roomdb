@@ -6,7 +6,7 @@ mod os_backend {
 
     #[test]
     fn monotonic_clock_is_shared_and_never_goes_back() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = roomdb_testutil::TempDir::new().unwrap();
         let path = dir.path().join("clock.roomdb");
         std::fs::write(&path, b"x").unwrap();
         let p = path.to_str().unwrap();
