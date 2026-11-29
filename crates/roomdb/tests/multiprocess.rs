@@ -583,6 +583,7 @@ fn absent_key_reads_are_never_wrong_while_another_process_splits_the_tree_and_ex
                 if clock.now_nanos() - started > ABSENT_DEADLINE.as_nanos() as u64 {
                     break true;
                 }
+                std::thread::yield_now();
                 continue;
             }
             Err(e) => panic!("taking a snapshot failed unexpectedly: {e:?}"),
@@ -693,6 +694,35 @@ fn snapshots_start_while_every_file_is_paused_and_checkpoints_move_the_log() {
     run_rewrite_scenario(true);
 }
 
+/// Most `TransactionTooOld` refusals one writer commit takes before the child fails. A commit that
+/// keeps exceeding the age limit fails here, instead of leaving the parent to wait for it.
+const WRITER_ATTEMPTS: u32 = 10_000;
+/// Wall-clock limit on the rewrite writer's wait for an overlapped reader pass.
+const OVERLAP_WAIT: Duration = Duration::from_secs(30);
+
+/// Name of the marker file the rewrite reader writes after its first pass that overlaps the writer.
+fn overlap_path(path: &str) -> String {
+    format!("{path}-overlap")
+}
+
+/// Records that a reader pass overlapped the writer.
+fn publish_overlap(path: &str) {
+    std::fs::write(overlap_path(path), b"1").expect("publish overlap");
+}
+
+/// Child: waits until the reader has published an overlapped pass, or fails after `OVERLAP_WAIT`.
+fn await_overlap(path: &str) {
+    let clock = SystemClock::new();
+    let started = clock.now_nanos();
+    while !std::path::Path::new(&overlap_path(path)).exists() {
+        assert!(
+            clock.now_nanos() - started <= OVERLAP_WAIT.as_nanos() as u64,
+            "no reader pass overlapped the writer within {OVERLAP_WAIT:?}"
+        );
+        std::thread::yield_now();
+    }
+}
+
 /// Runs the rewrite scenario. The reader pauses every file when `all_files_paused` is set, and
 /// only the data file otherwise. See the two tests above.
 fn run_rewrite_scenario(all_files_paused: bool) {
@@ -754,6 +784,7 @@ fn run_rewrite_scenario(all_files_paused: bool) {
                 if clock.now_nanos() - started > deadline {
                     break true;
                 }
+                std::thread::yield_now();
                 continue;
             }
             // The pin expired while the header was reloaded: the same outcome as an expired read.
@@ -774,6 +805,9 @@ fn run_rewrite_scenario(all_files_paused: bool) {
                     absent_reads += u64::from(absent);
                     if running {
                         overlapped += 1;
+                        if overlapped == 1 {
+                            publish_overlap(&path);
+                        }
                     }
                 }
                 Err(Error::SnapshotTooOld) => {
@@ -1286,12 +1320,18 @@ fn child_absent_writer() {
     let (mut retries, mut slowest_failed, mut slowest_checkpoint) = (0u32, 0u64, 0u64);
     for n in 1..=child_count() {
         publish_attempted(&path, n);
+        let mut refusals = 0u32;
         loop {
             let attempt = clock.now_nanos();
             match absent_commit(&db, n, ABSENT_SLOTS) {
                 Ok(()) => break,
                 Err(Error::TransactionTooOld) => {
                     retries += 1;
+                    refusals += 1;
+                    assert!(
+                        refusals < WRITER_ATTEMPTS,
+                        "commit {n} was refused as too old {WRITER_ATTEMPTS} times in a row"
+                    );
                     slowest_failed = slowest_failed.max(clock.now_nanos() - attempt);
                 }
                 Err(e) => panic!("the absent-key writer failed unexpectedly: {e:?}"),
@@ -1329,11 +1369,24 @@ fn child_rewrite_writer() {
     println!("READY");
     let mut retries = 0u32;
     for n in 1..=child_count() {
+        if n == 2 {
+            // Hold the writer between commits until the reader has a pass that overlapped it, so the
+            // overlap check does not depend on how fast this machine runs the writer.
+            await_overlap(&path);
+        }
         publish_attempted(&path, n);
+        let mut refusals = 0u32;
         loop {
             match absent_commit(&db, n, REWRITE_SLOTS) {
                 Ok(()) => break,
-                Err(Error::TransactionTooOld) => retries += 1,
+                Err(Error::TransactionTooOld) => {
+                    retries += 1;
+                    refusals += 1;
+                    assert!(
+                        refusals < WRITER_ATTEMPTS,
+                        "commit {n} was refused as too old {WRITER_ATTEMPTS} times in a row"
+                    );
+                }
                 Err(e) => panic!("the rewrite writer failed unexpectedly: {e:?}"),
             }
         }
