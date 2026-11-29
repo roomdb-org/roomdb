@@ -2,25 +2,33 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use roomdb::OsFile;
 use roomdb_common::{LockMode, SharedRegion, VfsFile};
 
-/// Wraps an OS file. Each successful `sync` sleeps for `pause`, then bumps the shared count.
+/// Wraps an OS file. Each `sync` sleeps for `pause`. If `fail` is armed, the sync fails once instead
+/// of syncing. Otherwise it syncs, then bumps the shared count.
 pub(crate) struct SlowSyncFile {
     inner: OsFile,
     pause: Duration,
     syncs: Arc<AtomicU64>,
+    fail: Arc<AtomicBool>,
 }
 
 impl SlowSyncFile {
-    pub(crate) fn new(inner: OsFile, pause: Duration, syncs: Arc<AtomicU64>) -> Self {
+    pub(crate) fn new(
+        inner: OsFile,
+        pause: Duration,
+        syncs: Arc<AtomicU64>,
+        fail: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             inner,
             pause,
             syncs,
+            fail,
         }
     }
 }
@@ -46,6 +54,9 @@ impl VfsFile for SlowSyncFile {
     fn sync(&mut self) -> io::Result<()> {
         // The pause is what lets other commits append while this sync is running.
         std::thread::sleep(self.pause);
+        if self.fail.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other("injected sync failure"));
+        }
         self.inner.sync()?;
         self.syncs.fetch_add(1, Ordering::SeqCst);
         Ok(())
