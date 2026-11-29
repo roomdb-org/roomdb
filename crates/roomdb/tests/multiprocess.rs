@@ -414,7 +414,9 @@ const ABSENT_PAGE_SIZE: u32 = 4096;
 // The reader's age limit. The test accepts every refused snapshot (conflict or SnapshotTooOld) and
 // checks only that reads are never wrong. Expiry itself is pinned on the simulated clock in
 // tests/snapshot_expiry.rs.
-const ABSENT_AGE_MS: u64 = 50;
+// 200 ms, not 50: a 200-key commit on a 2-vCPU runner can take longer than 50 ms, and the writer
+// retries a commit that outlives the age, so a short age stopped the writer finishing.
+const ABSENT_AGE_MS: u64 = 200;
 /// Keys per commit in the absent-key test. Each commit writes one key in every slot, and each slot
 /// is a separate region of the key space, so every commit touches leaves across the whole tree.
 const ABSENT_SLOTS: u32 = 200;
@@ -577,7 +579,7 @@ fn absent_key_reads_are_never_wrong_while_another_process_splits_the_tree_and_ex
         let running_at_start = writer.is_running();
         let snapshot = match reader.snapshot() {
             Ok(snapshot) => snapshot,
-            // A reader can expire under load (its age limit is 50 ms), so SnapshotTooOld is a refused
+            // A reader can expire under load (its age limit is ABSENT_AGE_MS), so SnapshotTooOld is a refused
             // snapshot, the same as a conflict.
             Err(Error::Conflict(_) | Error::SnapshotTooOld) => {
                 conflicts += 1;
