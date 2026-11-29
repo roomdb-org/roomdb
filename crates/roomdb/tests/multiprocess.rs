@@ -846,10 +846,18 @@ fn run_rewrite_scenario(all_files_paused: bool) {
         "rewrite: {snapshots} snapshots, {expired_snapshots} expired, {passes} passes ok, \
          {absent_reads} absent keys read, {overlapped} passes while the writer ran"
     );
-    assert!(
-        !ended_by_deadline,
-        "the rewrite writer was still running after {REWRITE_DEADLINE:?}"
-    );
+    if ended_by_deadline {
+        // Diagnostics for a writer that does not exit: its exit status before the kill, then
+        // whatever it printed to stdout after READY. The pipe closes only when the child is gone.
+        let status = writer.process.try_wait().expect("poll the rewrite writer");
+        writer.kill();
+        let rest: Vec<String> = (&mut writer.stdout).lines().map_while(Result::ok).collect();
+        panic!(
+            "the rewrite writer was still running after {REWRITE_DEADLINE:?}; exit status before \
+             the kill: {status:?}; its output after READY:\n{}",
+            rest.join("\n")
+        );
+    }
     writer.finish();
 
     assert!(passes > 0, "no pass over a snapshot succeeded");
@@ -1399,6 +1407,8 @@ fn child_rewrite_writer() {
         db.checkpoint().unwrap();
     }
     eprintln!("rewrite writer: {retries} commits retried after TransactionTooOld");
+    drop(db);
+    eprintln!("rewrite writer: database closed");
 }
 
 #[test]
