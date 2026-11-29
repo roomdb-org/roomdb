@@ -1,20 +1,12 @@
 name: Memory order
 
 # Memory-ordering mutants for the coordination region. The job is slow and only tests the
-# storage tests' ability to see weakened orderings, so it does not run on every PR. It runs
-# nightly on main, on a manual dispatch, and on a PR that touches the coordination code, the
-# mutation script or its allow-list.
+# storage tests' ability to see weakened orderings, so it does not run on pull requests. It runs
+# nightly on main and on a manual dispatch.
 on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
-  pull_request:
-    branches: [main, "release/**"]
-    paths:
-      - "crates/roomdb-storage/src/coord*.rs"
-      - "crates/roomdb-common/src/word.rs"
-      - ".github/scripts/memory-order-*"
-      - ".github/workflows/memory-order.yml"
 
 env:
   CARGO_TERM_COLOR: always
