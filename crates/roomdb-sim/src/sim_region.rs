@@ -1,4 +1,4 @@
-use roomdb_common::SharedRegion;
+use roomdb_common::{SharedRegion, Word};
 use std::sync::{Arc, atomic::AtomicU64};
 
 /// Shared memory on a [`SimVfs`]. Clones of the region see the same words.
@@ -12,7 +12,7 @@ impl SharedRegion for SimRegion {
         self.words.len() * 8
     }
 
-    fn atomic_u64(&self, offset: usize) -> &AtomicU64 {
+    fn word(&self, offset: usize) -> &dyn Word {
         assert!(
             offset.is_multiple_of(8) && offset < self.len(),
             "offset {offset} is misaligned or out of range"

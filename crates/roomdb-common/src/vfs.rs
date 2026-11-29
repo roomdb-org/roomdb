@@ -1,5 +1,5 @@
+use crate::Word;
 use std::io;
-use std::sync::atomic::AtomicU64;
 
 /// The only way RoomDB reaches storage. Production uses `roomdb_storage::os::OsVfs`;
 /// tests use `roomdb_sim::SimVfs`, which can crash, drop unsynced writes and replay.
@@ -50,8 +50,8 @@ pub trait SharedRegion: Send + Sync {
         self.len() == 0
     }
 
-    /// Atomic word at a byte offset, which must be 8-byte aligned and in range.
-    fn atomic_u64(&self, offset: usize) -> &AtomicU64;
+    /// The word at a byte offset, which must be 8-byte aligned and in range.
+    fn word(&self, offset: usize) -> &dyn Word;
 }
 
 /// An open file.

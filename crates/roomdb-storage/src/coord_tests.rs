@@ -89,9 +89,7 @@ fn in_process_snapshots_do_not_hold_the_read_horizon() {
 
 /// The read word this process publishes, as the writer's sweeps see it.
 fn read_word(c: &Coord<SimVfs>) -> u64 {
-    c.region
-        .atomic_u64(slot_word(c.slot, READ_WORD))
-        .load(SeqCst)
+    c.region.word(slot_word(c.slot, READ_WORD)).load(SeqCst)
 }
 
 #[test]

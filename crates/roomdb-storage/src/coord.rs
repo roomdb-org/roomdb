@@ -126,6 +126,10 @@ fn run_pin_hook(point: PinPoint) {
     }
 }
 
+#[cfg(all(test, loom))]
+#[path = "coord_loom_tests.rs"]
+mod loom_tests;
+
 /// This process's attachment to a database's coordination state.
 pub(crate) struct Coord<V: Vfs> {
     region: Box<dyn SharedRegion>,
@@ -154,7 +158,16 @@ impl<V: Vfs> Coord<V> {
         };
         let region = shm.map_shared(REGION_LEN)?;
         drop(shm);
+        Self::attach_region(vfs, path, region, max_age)
+    }
 
+    /// Attaches as the lease holder over a mapped region. See `attach`.
+    fn attach_region(
+        vfs: &V,
+        path: &str,
+        region: Box<dyn SharedRegion>,
+        max_age: u64,
+    ) -> Result<Self> {
         // Every slot file is created once, here. A handle opens only the slot it claims, and the
         // others only when a liveness probe needs them.
         for index in 0..MAX_SLOTS {
@@ -165,26 +178,24 @@ impl<V: Vfs> Coord<V> {
         }
         vfs.sync_dir(parent_dir(path))?;
 
-        if region.atomic_u64(MAGIC_AT).load(SeqCst) != MAGIC {
+        if region.word(MAGIC_AT).load(SeqCst) != MAGIC {
             // A fresh or lost region: no process can hold a snapshot in it.
             for index in 0..MAX_SLOTS {
                 for which in [PURGE_WORD, READ_WORD] {
-                    region
-                        .atomic_u64(slot_word(index, which))
-                        .store(NONE, SeqCst);
+                    region.word(slot_word(index, which)).store(NONE, SeqCst);
                 }
             }
-            region.atomic_u64(STABLE_AT).store(0, SeqCst);
-            region.atomic_u64(DATA_WRITTEN_AT).store(0, SeqCst);
-            region.atomic_u64(MAGIC_AT).store(MAGIC, SeqCst);
+            region.word(STABLE_AT).store(0, SeqCst);
+            region.word(DATA_WRITTEN_AT).store(0, SeqCst);
+            region.word(MAGIC_AT).store(MAGIC, SeqCst);
         }
         // The stable LSN can move backwards after a recovery cuts a torn tail, so no
         // horizon from an earlier run can be trusted. Both start at zero.
-        region.atomic_u64(PURGE_HORIZON_AT).store(0, SeqCst);
-        region.atomic_u64(READ_HORIZON_AT).store(0, SeqCst);
+        region.word(PURGE_HORIZON_AT).store(0, SeqCst);
+        region.word(READ_HORIZON_AT).store(0, SeqCst);
         // No read-write transaction of an earlier run can be trusted to have ended, so no safe
         // snapshot exists until this writer publishes one.
-        region.atomic_u64(SAFE_AT).store(0, SeqCst);
+        region.word(SAFE_AT).store(0, SeqCst);
 
         let (slot, own) = claim(vfs, path)?;
         let coord = Self {
@@ -211,7 +222,12 @@ impl<V: Vfs> Coord<V> {
         let mut shm = vfs.open(&shm_name)?;
         let region = shm.map_shared(REGION_LEN)?;
         drop(shm);
-        if region.atomic_u64(MAGIC_AT).load(SeqCst) != MAGIC {
+        Self::attach_reader_region(vfs, path, region)
+    }
+
+    /// Attaches as a reader over a mapped region. See `attach_reader`.
+    fn attach_reader_region(vfs: &V, path: &str, region: Box<dyn SharedRegion>) -> Result<Self> {
+        if region.word(MAGIC_AT).load(SeqCst) != MAGIC {
             return Err(Error::Corrupt(
                 "coordination file is not initialized; open the database for writing first".into(),
             ));
@@ -234,7 +250,7 @@ impl<V: Vfs> Coord<V> {
     /// Records that every transaction committed before `lsn` is complete and no operation
     /// is half-logged. Used at open and after each commit, rollback and checkpoint.
     pub(crate) fn set_stable(&self, lsn: u64) {
-        self.region.atomic_u64(STABLE_AT).store(lsn, SeqCst);
+        self.region.word(STABLE_AT).store(lsn, SeqCst);
     }
 
     /// Publishes the safe LSN: the stable LSN while no read-write transaction is active, and
@@ -242,7 +258,7 @@ impl<V: Vfs> Coord<V> {
     /// processes read only the safe LSN, so the order of the two stores is not relied on across
     /// processes. The writer's own horizon reads see both stores, since it runs them in program order.
     pub(crate) fn set_safe(&self, lsn: u64) {
-        self.region.atomic_u64(SAFE_AT).store(lsn, SeqCst);
+        self.region.word(SAFE_AT).store(lsn, SeqCst);
     }
 
     /// Raises the data-written word to `lsn`. Called by the lease holder before a checkpoint
@@ -250,22 +266,20 @@ impl<V: Vfs> Coord<V> {
     /// first, and every page the flush writes is below it, since the flush runs before the
     /// checkpoint record is appended. The word never goes down, so a later attach cannot lower it.
     pub(crate) fn note_data_written(&self, lsn: u64) {
-        self.region
-            .atomic_u64(DATA_WRITTEN_AT)
-            .fetch_max(lsn, SeqCst);
+        self.region.word(DATA_WRITTEN_AT).fetch_max(lsn, SeqCst);
     }
 
     /// Sets the data-written word to zero. Used only by `create`, which starts a database that
     /// has no data file anyone can read, even if an old coordination file is still present.
     pub(crate) fn clear_data_written(&self) {
-        self.region.atomic_u64(DATA_WRITTEN_AT).store(0, SeqCst);
+        self.region.word(DATA_WRITTEN_AT).store(0, SeqCst);
     }
 
     /// Publishes the LSN of this process's oldest in-process snapshot, so purge keeps
     /// what it reads. Checkpoints ignore it: they never affect in-process readers.
     pub(crate) fn publish_snapshot(&self, lsn: u64) {
         self.region
-            .atomic_u64(slot_word(self.slot, PURGE_WORD))
+            .word(slot_word(self.slot, PURGE_WORD))
             .store(lsn, SeqCst);
     }
 
@@ -280,7 +294,7 @@ impl<V: Vfs> Coord<V> {
     /// computes a horizon concurrently either sees this pin or has already published a horizon
     /// that the check refuses, by the ordering argument in the module doc.
     pub(crate) fn pin_safe(&self, held: Option<u64>, started: u64) -> Result<u64> {
-        let safe = self.region.atomic_u64(SAFE_AT).load(SeqCst);
+        let safe = self.region.word(SAFE_AT).load(SeqCst);
         if safe == 0 {
             return Err(no_safe_snapshot());
         }
@@ -294,21 +308,21 @@ impl<V: Vfs> Coord<V> {
         #[cfg(test)]
         run_pin_hook(PinPoint::AfterSafeLoad);
         self.region
-            .atomic_u64(slot_word(self.slot, STARTED_WORD))
+            .word(slot_word(self.slot, STARTED_WORD))
             .store(started, SeqCst);
         self.region
-            .atomic_u64(slot_word(self.slot, PURGE_WORD))
+            .word(slot_word(self.slot, PURGE_WORD))
             .store(safe, SeqCst);
         self.region
-            .atomic_u64(slot_word(self.slot, READ_WORD))
+            .word(slot_word(self.slot, READ_WORD))
             .store(safe, SeqCst);
         #[cfg(test)]
         run_pin_hook(PinPoint::AfterReadStore);
         // The data-written word is loaded last, after both horizons, as the module doc's
         // ordering argument needs.
-        let purge = self.region.atomic_u64(PURGE_HORIZON_AT).load(SeqCst);
-        let read = self.region.atomic_u64(READ_HORIZON_AT).load(SeqCst);
-        let written = self.region.atomic_u64(DATA_WRITTEN_AT).load(SeqCst);
+        let purge = self.region.word(PURGE_HORIZON_AT).load(SeqCst);
+        let read = self.region.word(READ_HORIZON_AT).load(SeqCst);
+        let written = self.region.word(DATA_WRITTEN_AT).load(SeqCst);
         if purge <= safe && read <= safe && written <= safe {
             return Ok(safe);
         }
@@ -322,13 +336,13 @@ impl<V: Vfs> Coord<V> {
     /// when the swap fails. The caller then holds nothing and must clear the words.
     pub(crate) fn move_pin(&self, from: u64, to: u64, started: u64) -> bool {
         self.region
-            .atomic_u64(slot_word(self.slot, STARTED_WORD))
+            .word(slot_word(self.slot, STARTED_WORD))
             .store(started, SeqCst);
         self.region
-            .atomic_u64(slot_word(self.slot, PURGE_WORD))
+            .word(slot_word(self.slot, PURGE_WORD))
             .store(to, SeqCst);
         self.region
-            .atomic_u64(slot_word(self.slot, READ_WORD))
+            .word(slot_word(self.slot, READ_WORD))
             .compare_exchange(from, to, SeqCst, SeqCst)
             .is_ok()
     }
@@ -337,7 +351,7 @@ impl<V: Vfs> Coord<V> {
     pub(crate) fn clear_snapshot(&self) {
         for which in [PURGE_WORD, READ_WORD] {
             self.region
-                .atomic_u64(slot_word(self.slot, which))
+                .word(slot_word(self.slot, which))
                 .store(NONE, SeqCst);
         }
     }
@@ -346,7 +360,7 @@ impl<V: Vfs> Coord<V> {
     /// the lease holder expires the pin, so readers check it before and after each read.
     pub(crate) fn pin_valid(&self, snapshot: u64) -> bool {
         self.region
-            .atomic_u64(slot_word(self.slot, READ_WORD))
+            .word(slot_word(self.slot, READ_WORD))
             .load(SeqCst)
             == snapshot
     }
@@ -355,7 +369,7 @@ impl<V: Vfs> Coord<V> {
     #[cfg(test)]
     pub(crate) fn read_word_for_test(&self) -> u64 {
         self.region
-            .atomic_u64(slot_word(self.slot, READ_WORD))
+            .word(slot_word(self.slot, READ_WORD))
             .load(SeqCst)
     }
 
@@ -371,29 +385,29 @@ impl<V: Vfs> Coord<V> {
         let now = self.now();
         for index in 0..MAX_SLOTS {
             let read_at = slot_word(index, READ_WORD);
-            let read = self.region.atomic_u64(read_at).load(SeqCst);
+            let read = self.region.word(read_at).load(SeqCst);
             if read >= EXPIRED {
                 continue;
             }
             let started = self
                 .region
-                .atomic_u64(slot_word(index, STARTED_WORD))
+                .word(slot_word(index, STARTED_WORD))
                 .load(SeqCst);
             if now.saturating_sub(started) <= self.max_age {
                 continue;
             }
             let expired = self
                 .region
-                .atomic_u64(read_at)
+                .word(read_at)
                 .compare_exchange(read, EXPIRED, SeqCst, SeqCst)
                 .is_ok();
             if expired {
                 let purge_at = slot_word(index, PURGE_WORD);
-                let purge = self.region.atomic_u64(purge_at).load(SeqCst);
+                let purge = self.region.word(purge_at).load(SeqCst);
                 if purge < EXPIRED {
                     let _ = self
                         .region
-                        .atomic_u64(purge_at)
+                        .word(purge_at)
                         .compare_exchange(purge, NONE, SeqCst, SeqCst);
                 }
             }
@@ -419,7 +433,7 @@ impl<V: Vfs> Coord<V> {
     fn horizon(&mut self, which: usize, horizon_at: usize) -> Result<u64> {
         let mut candidate = self.lowest(which)?;
         loop {
-            self.region.atomic_u64(horizon_at).store(candidate, SeqCst);
+            self.region.word(horizon_at).store(candidate, SeqCst);
             // A process that published after the scan above either sees this horizon
             // or is seen by the rescan. Lower the candidate for any snapshot below it.
             let rescan = self.lowest(which)?;
@@ -432,9 +446,9 @@ impl<V: Vfs> Coord<V> {
 
     /// Lowest snapshot published in `which` by a live process, capped at the stable LSN.
     fn lowest(&mut self, which: usize) -> Result<u64> {
-        let mut lowest = self.region.atomic_u64(STABLE_AT).load(SeqCst);
+        let mut lowest = self.region.word(STABLE_AT).load(SeqCst);
         for index in 0..MAX_SLOTS {
-            let value = self.region.atomic_u64(slot_word(index, which)).load(SeqCst);
+            let value = self.region.word(slot_word(index, which)).load(SeqCst);
             if value >= EXPIRED || value >= lowest {
                 continue;
             }

@@ -19,6 +19,10 @@ mod ctl;
 mod engine;
 mod group_commit;
 mod group_state;
+#[cfg(all(test, loom))]
+mod loom_region;
+#[cfg(all(test, loom))]
+mod loom_word;
 mod node;
 mod overflow;
 mod pager;
