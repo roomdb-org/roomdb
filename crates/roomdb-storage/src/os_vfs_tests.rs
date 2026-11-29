@@ -9,7 +9,7 @@ mod os_backend {
 
     #[test]
     fn round_trips_through_the_real_file_system() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = roomdb_testutil::TempDir::new().unwrap();
         let path = dir.path().join("db.roomdb");
         let p = path.to_str().unwrap();
         let vfs = OsVfs;
@@ -35,7 +35,7 @@ mod os_backend {
 
     #[test]
     fn committed_work_survives_reopen_without_a_checkpoint() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = roomdb_testutil::TempDir::new().unwrap();
         let path = dir.path().join("db.roomdb");
         let p = path.to_str().unwrap();
         let vfs = OsVfs;
@@ -54,7 +54,7 @@ mod os_backend {
 
     #[test]
     fn corrupted_page_is_reported_not_returned() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = roomdb_testutil::TempDir::new().unwrap();
         let path = dir.path().join("db.roomdb");
         let p = path.to_str().unwrap();
         let vfs = OsVfs;

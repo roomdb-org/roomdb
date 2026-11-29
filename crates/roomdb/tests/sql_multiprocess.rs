@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use roomdb::{Database, Options, OsVfs, SystemClock, Value};
 use roomdb_common::Clock;
-use tempfile::TempDir;
+use roomdb_testutil::TempDir;
 
 const ROLE_VAR: &str = "ROOMDB_SQL_MP_ROLE";
 const PATH_VAR: &str = "ROOMDB_SQL_MP_PATH";

@@ -6,6 +6,7 @@ members = [
     "crates/roomdb-sim",
     "crates/roomdb",
     "crates/roomdb-sql",
+    "crates/roomdb-testutil",
 ]
 exclude = ["fuzz"]
 
@@ -17,9 +18,9 @@ proptest = "1.12.0"
 roomdb-common = { version = "0.1.0", path = "crates/roomdb-common" }
 roomdb-sim = { version = "0.1.0", path = "crates/roomdb-sim" }
 roomdb-storage = { version = "0.1.0", path = "crates/roomdb-storage" }
+roomdb-testutil = { version = "0.1.0", path = "crates/roomdb-testutil" }
 sqllogictest = "=0.29.1"
 sqlparser = "=0.64.0"
-tempfile = "3.27.0"
 thiserror = "2.0.21"
 
 [workspace.lints.rust]

@@ -88,8 +88,8 @@ M3 step 8: facade (2026-11-27). A Database is now a shared handle: clones refer 
 **Known limits carried out of M3:**
 
 - Memory ordering on the coordination region is not tested. The store-order and relaxed-atomics mutants survive on arm64, and x86 is untested. Closing this needs weakly ordered hardware runs, or loom and shuttle once there is latch code.
-- The snapshot-start retry's argument, that a copy into the file being read always changes the checkpoint field inside the retry window, is untested. A single-attempt mutant survives the multi-process test. The atomicity of refresh_log has no direct test.
-- The create-path reset of the data-written word, and the held-pin path in pin_safe, are untested.
+- The snapshot-start retry is tested in one scenario: a checkpoint pair inside a snapshot start overwrites the file being read, the start retries, and the snapshot is whole. Removing the retry, or allowing one attempt only, is killed by a_snapshot_start_retries_when_a_copy_overwrites_the_file_it_reads. The general claim that a copy into the file being read always changes the checkpoint field is not tested. Refresh atomicity has no direct test.
+- The held-pin path in pin_safe and the create-path reset of the data-written word are tested. Killed mutants: the guard boundary, the guard disabled, the held branch storing the read word, the expired-pin arm in begin_reader_snapshot disabled, and clear_data_written removed from create. The held-pin guard is reachable only by setting the safe LSN below the pin directly.
 - A truncated chain, one that ends early with a zero next pointer, returns a shorter value without error. Fixing it needs a length field, which is a format change. Decision pending.
 - The Keep and Torn crash families share one schedule and seed, so their results are correlated, not independent.
 - A streaming closure that calls back into its own database deadlocks. This is tested on macOS only.

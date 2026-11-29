@@ -1501,7 +1501,7 @@ mod write_lease {
     #[allow(clippy::disallowed_methods)]
     #[test]
     fn two_real_handles_on_one_lock_file_conflict_then_release() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = roomdb_testutil::TempDir::new().unwrap();
         let path = dir.path().join("db.roomdb");
         let p = path.to_str().unwrap();
         let vfs = crate::os_vfs::OsVfs;
@@ -2040,6 +2040,80 @@ mod read_expiry {
             Err(e) => panic!("a read of the started snapshot failed: {e:?}"),
         }
         r.rollback(s).unwrap();
+    }
+
+    /// The snapshot start retries when the log moves under it. Inside the start, the hook expires
+    /// the reader's pin and checkpoints twice, so the second copy overwrites the file the start was
+    /// reading. The start must retry, and a snapshot taken afterwards must show every commit, so
+    /// the state the retry built is whole.
+    #[test]
+    fn a_snapshot_start_retries_when_a_copy_overwrites_the_file_it_reads() {
+        let (vfs, w, mut r, limit) = setup();
+        let writer = Rc::new(RefCell::new(w));
+        {
+            let mut w = writer.borrow_mut();
+            let t = w.begin().unwrap();
+            w.put(t, b"j", b"fresh").unwrap();
+            w.commit(t).unwrap();
+        }
+
+        let ran = Rc::new(Cell::new(false));
+        {
+            let writer = Rc::clone(&writer);
+            let ran = Rc::clone(&ran);
+            let vfs = vfs.clone();
+            crate::engine::after_next_log_refresh(Box::new(move || {
+                let mut w = writer.borrow_mut();
+                vfs.advance_clock(2 * limit);
+                for round in 0..2u8 {
+                    let t = w.begin().unwrap();
+                    w.put(t, format!("f{round}").as_bytes(), b"fresh").unwrap();
+                    w.commit(t).unwrap();
+                    w.checkpoint().unwrap();
+                }
+                ran.set(true);
+            }));
+        }
+
+        let before = crate::engine::log_read_attempts();
+        let s = r.begin_snapshot().unwrap();
+        assert!(
+            ran.get(),
+            "the hook did not run inside the snapshot's start"
+        );
+        let attempts = crate::engine::log_read_attempts() - before;
+        assert!(
+            attempts >= 2,
+            "the start read the log {attempts} time(s); the retry did not run"
+        );
+        r.rollback(s).unwrap();
+
+        let s2 = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s2, b"k").unwrap(), Some(b"old".to_vec()));
+        assert_eq!(r.get(s2, b"j").unwrap(), Some(b"fresh".to_vec()));
+        assert_eq!(r.get(s2, b"f0").unwrap(), Some(b"fresh".to_vec()));
+        assert_eq!(r.get(s2, b"f1").unwrap(), Some(b"fresh".to_vec()));
+        r.commit(s2).unwrap();
+    }
+
+    /// A reader holds a snapshot, and the writer expires its pin and checkpoints. A new snapshot on
+    /// the same handle must take a fresh pin. It must not reuse the expired one, which the writer
+    /// no longer honours.
+    #[test]
+    fn a_new_snapshot_does_not_reuse_an_expired_pin() {
+        let (vfs, mut w, mut r, limit) = setup();
+        let old = r.begin_snapshot().unwrap();
+        let t = w.begin().unwrap();
+        w.put(t, b"k", b"new").unwrap();
+        w.commit(t).unwrap();
+        vfs.advance_clock(2 * limit);
+        w.checkpoint().unwrap();
+
+        let s = r.begin_snapshot().unwrap();
+        assert_eq!(r.get(s, b"k").unwrap(), Some(b"new".to_vec()));
+        r.commit(s).unwrap();
+        assert!(matches!(r.get(old, b"k"), Err(Error::SnapshotTooOld)));
+        r.rollback(old).unwrap();
     }
 
     /// The writer expires the snapshot after the pre-check, before the read.
@@ -3450,6 +3524,13 @@ pub(crate) mod power {
             v
         }
 
+        /// A value of three overflow pages and a little more, so a write of it leaves a torn multi-page
+        /// chain for the sweep to crash through.
+        fn chained_value() -> Vec<u8> {
+            let len = 3 * crate::overflow::capacity(PAGE as usize) + 5;
+            (0..len).map(|i| (i as u8).wrapping_mul(7)).collect()
+        }
+
         /// Commits one transaction that writes keys `keys`, and records the writes in `committed`.
         fn commit_batch(
             w: &mut BTree<SimVfs>,
@@ -3487,7 +3568,7 @@ pub(crate) mod power {
                     // Left open at the crash. Its write must be gone after recovery. A second
                     // transaction writes and commits after it, so the tail holds committed records.
                     let open = w.begin().unwrap();
-                    w.put(open, &key(45), &sweep_value(1000)).unwrap();
+                    w.put(open, &key(45), &chained_value()).unwrap();
                     let t = w.begin().unwrap();
                     seq += 1;
                     let v = sweep_value(seq);
@@ -3499,7 +3580,7 @@ pub(crate) mod power {
                     // The chain pages of this put are freed by the rollback, and they sit at the end
                     // of the file, so the checkpoint has trailing free pages to trim.
                     let t = w.begin().unwrap();
-                    w.put(t, &key(45), &sweep_value(1000)).unwrap();
+                    w.put(t, &key(45), &chained_value()).unwrap();
                     w.rollback(t).unwrap();
                 }
             }
@@ -4257,13 +4338,28 @@ mod overflow_values {
         assert_corrupt(&mut tree, b"k");
     }
 
-    /// Known format limit, pinned on purpose. An overflow page stores no total length, so a chain
-    /// whose next pointer is zero before its last page reads back as a shorter value, with no error.
-    /// `get` and `get_chunks` both return the prefix. `check` then reports the pages after the cut as
-    /// neither reachable nor free. The format is not changed here. If a length field is added, this
-    /// test must change with it.
+    /// Writes `total` as the length the first page `id` of a chain records.
+    fn set_total(tree: &mut BTree<SimVfs>, id: PageId, total: u32) {
+        rewrite_page(tree, id, |image| {
+            image[overflow::TOTAL_AT..overflow::TOTAL_AT + 4].copy_from_slice(&total.to_le_bytes());
+        });
+    }
+
+    /// The total length recorded in page `id`.
+    fn total_field(tree: &mut BTree<SimVfs>, id: PageId) -> u32 {
+        let image = tree.eng.read(id, View::Current).unwrap();
+        u32::from_le_bytes(
+            image[overflow::TOTAL_AT..overflow::TOTAL_AT + 4]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    /// A chain whose next pointer is zero before its last page is corrupt. It is not read back as a
+    /// shorter value: `get` and `get_chunks` both fail, and `get_chunks` passes on no chunk. The
+    /// pages after the cut are unreachable, and `check` is the only place that reports them.
     #[test]
-    fn a_truncated_chain_is_returned_short_as_a_known_limit() {
+    fn a_truncated_chain_is_corrupt_on_get_and_get_chunks() {
         let (_vfs, mut tree) = tree();
         let cap = overflow::capacity(PAGE as usize);
         let v = value(3 * cap + 17, 14);
@@ -4274,16 +4370,7 @@ mod overflow_values {
         rewrite_page(&mut tree, pages[1], |image| {
             image[overflow::NEXT_AT..overflow::NEXT_AT + 8].copy_from_slice(&0u64.to_le_bytes());
         });
-        let prefix = &v[..2 * cap];
-        assert_eq!(read(&mut tree, b"k"), Some(prefix.to_vec()), "get");
-        let r = tree.begin().unwrap();
-        let (found, parts) = chunks(&mut tree, r, b"k");
-        assert!(found, "get_chunks found no value");
-        let lens: Vec<usize> = parts.iter().map(Vec::len).collect();
-        assert_eq!(lens, vec![cap, cap], "get_chunks chunk lengths");
-        assert_eq!(parts.concat(), prefix, "get_chunks");
-        tree.commit(r).unwrap();
-        // The pages after the cut are unreachable, and check is the only place that reports them.
+        assert_corrupt(&mut tree, b"k");
         let report = tree
             .check()
             .expect_err("check should report the pages after the cut");
@@ -4291,6 +4378,79 @@ mod overflow_values {
             format!("{report:?}").contains("neither reachable nor free"),
             "check reported {report:?}"
         );
+    }
+
+    #[test]
+    fn a_recorded_total_below_the_data_is_corrupt() {
+        let (_vfs, mut tree) = tree();
+        let cap = overflow::capacity(PAGE as usize);
+        commit_put(&mut tree, b"k", &value(3 * cap + 17, 15));
+        let first = chain_of(&mut tree, b"k")[0];
+        // Two full pages make 2 * cap bytes, so the third page would pass the recorded total.
+        set_total(&mut tree, first, (2 * cap) as u32);
+        assert_corrupt(&mut tree, b"k");
+    }
+
+    #[test]
+    fn a_recorded_total_above_the_data_is_corrupt() {
+        let (_vfs, mut tree) = tree();
+        let cap = overflow::capacity(PAGE as usize);
+        commit_put(&mut tree, b"k", &value(3 * cap + 17, 16));
+        let first = chain_of(&mut tree, b"k")[0];
+        // The chain ends at 3 * cap + 17 bytes, one short of what the first page now records.
+        set_total(&mut tree, first, (3 * cap + 18) as u32);
+        assert_corrupt(&mut tree, b"k");
+    }
+
+    #[test]
+    fn a_page_with_no_data_in_the_middle_of_a_chain_is_corrupt() {
+        let (_vfs, mut tree) = tree();
+        let cap = overflow::capacity(PAGE as usize);
+        commit_put(&mut tree, b"k", &value(3 * cap + 17, 18));
+        let middle = chain_of(&mut tree, b"k")[1];
+        rewrite_page(&mut tree, middle, |image| {
+            image[overflow::USED_AT..overflow::USED_AT + 4].copy_from_slice(&0u32.to_le_bytes());
+        });
+        assert_corrupt(&mut tree, b"k");
+    }
+
+    #[test]
+    fn the_first_page_records_the_total_length_and_the_others_record_none() {
+        let (_vfs, mut tree) = tree();
+        let cap = overflow::capacity(PAGE as usize);
+        let len = 3 * cap + 17;
+        commit_put(&mut tree, b"k", &value(len, 19));
+        let pages = chain_of(&mut tree, b"k");
+        assert_eq!(total_field(&mut tree, pages[0]) as usize, len);
+        for &id in &pages[1..] {
+            assert_eq!(total_field(&mut tree, id), 0, "page {id}");
+        }
+    }
+
+    #[test]
+    fn values_at_whole_page_multiples_round_trip() {
+        let (_vfs, mut tree) = tree();
+        let cap = overflow::capacity(PAGE as usize);
+        let mut lengths = Vec::new();
+        for pages in 1..=3 {
+            lengths.extend([pages * cap - 1, pages * cap, pages * cap + 1]);
+        }
+        for (i, len) in lengths.into_iter().enumerate() {
+            let key = format!("p{i}");
+            let v = value(len, i as u8);
+            commit_put(&mut tree, key.as_bytes(), &v);
+            assert_eq!(
+                read(&mut tree, key.as_bytes()),
+                Some(v.clone()),
+                "get {len}"
+            );
+            let r = tree.begin().unwrap();
+            let (found, parts) = chunks(&mut tree, r, key.as_bytes());
+            assert!(found, "length {len}");
+            assert_eq!(parts.concat(), v, "get_chunks {len}");
+            tree.commit(r).unwrap();
+        }
+        tree.check().unwrap();
     }
 
     #[test]
@@ -7064,5 +7224,44 @@ proptest! {
                 }
             }
         }
+    }
+}
+
+/// Creating a database over a coordination file that an old database left behind. The old
+/// data-written word is high, and the new database's safe LSN is low.
+mod create_reset {
+    use super::*;
+
+    #[test]
+    fn create_zeroes_a_data_written_word_an_old_database_left_behind() {
+        let vfs = SimVfs::new();
+        let mut old = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let t = old.begin().unwrap();
+        for i in 0..200u32 {
+            old.put(t, &i.to_be_bytes(), &[b'x'; 64]).unwrap();
+        }
+        old.commit(t).unwrap();
+        // Flushes pages up to the log end, so the data-written word is set high.
+        old.checkpoint().unwrap();
+        drop(old);
+
+        // Every file goes except the coordination file, which the new database attaches to.
+        for name in [
+            PATH.to_owned(),
+            format!("{PATH}-wal"),
+            format!("{PATH}-wal-b"),
+            format!("{PATH}-ctl"),
+            format!("{PATH}-lock"),
+        ] {
+            vfs.remove(&name).unwrap();
+        }
+        vfs.sync_dir(".").unwrap();
+
+        let _fresh = BTree::create(&vfs, PATH, PAGE, 8).unwrap();
+        let mut r = BTree::open_read_only(&vfs, PATH, 8).unwrap();
+        let s = r
+            .begin_snapshot()
+            .expect("a stale data-written word refused the first pin of a new database");
+        r.commit(s).unwrap();
     }
 }

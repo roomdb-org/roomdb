@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use roomdb::{Database, Error, Options, OsVfs, ReadOnly, Snapshot, SystemClock, Vfs};
 use roomdb_common::Clock;
-use tempfile::TempDir;
+use roomdb_testutil::TempDir;
 
 mod slow_vfs;
 use slow_vfs::Slow;
