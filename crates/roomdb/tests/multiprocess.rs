@@ -1409,6 +1409,9 @@ fn child_rewrite_writer() {
     eprintln!("rewrite writer: {retries} commits retried after TransactionTooOld");
     drop(db);
     eprintln!("rewrite writer: database closed");
+    // Exit here rather than return to the test harness. On Windows CI the harness did not report
+    // this child's result after the function returned, so the child never exited.
+    std::process::exit(0);
 }
 
 #[test]
