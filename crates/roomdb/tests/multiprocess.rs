@@ -425,6 +425,9 @@ const ABSENT_COMMITS: u32 = 60;
 const ABSENT_AHEAD: u32 = 3;
 /// Wall-clock guard for the absent-key reader's loop, against a hung writer.
 const ABSENT_DEADLINE: Duration = Duration::from_secs(60);
+/// How long a reader waits after a refused snapshot. Without it, the readers' refusals starve the
+/// writer on a 2-vCPU CI runner, so the writer does not finish inside `ABSENT_DEADLINE`.
+const REFUSAL_BACKOFF: Duration = Duration::from_micros(100);
 
 /// The key that commit `commit` writes in `slot`. Commit 0 is the base, present in every snapshot.
 fn slot_key(slot: u32, commit: u32) -> Vec<u8> {
@@ -526,6 +529,7 @@ fn read_round<V: Vfs>(snapshot: &Snapshot<V>, bound: u32, slots: u32) -> Result<
 /// holds is never read as absent, that an absent key is never read as a value, and that a snapshot
 /// either answers or fails with `SnapshotTooOld`.
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn absent_key_reads_are_never_wrong_while_another_process_splits_the_tree_and_expires_snapshots() {
     let dir = TempDir::new().expect("temporary directory");
     let path = db_file(&dir);
@@ -583,7 +587,7 @@ fn absent_key_reads_are_never_wrong_while_another_process_splits_the_tree_and_ex
                 if clock.now_nanos() - started > ABSENT_DEADLINE.as_nanos() as u64 {
                     break true;
                 }
-                std::thread::yield_now();
+                std::thread::sleep(REFUSAL_BACKOFF);
                 continue;
             }
             Err(e) => panic!("taking a snapshot failed unexpectedly: {e:?}"),
