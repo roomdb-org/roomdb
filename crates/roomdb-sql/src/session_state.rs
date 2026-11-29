@@ -14,6 +14,23 @@ use crate::script_failure::ScriptFailure;
 use crate::session_error::SessionResult;
 use crate::session_output::SessionOutput;
 
+/// What one statement leaves for its caller to do. See [`SessionState::step`].
+#[derive(Debug)]
+pub enum SessionStep {
+    /// The statement finished, with this output.
+    Done(SessionOutput),
+    /// The transaction `txn` must commit before the statement is finished. The caller commits it
+    /// and passes the storage result to [`SessionState::finish_commit`], with `on_success` as the
+    /// output of a successful commit. A caller that shares its tree commits without holding the
+    /// tree lock, so that concurrent commits share a log sync.
+    Commit {
+        /// The transaction to commit.
+        txn: TxnId,
+        /// The output of the statement when the commit succeeds.
+        on_success: SessionOutput,
+    },
+}
+
 /// The transaction state of one session. See [`crate::Session`] for the rules, which apply to every
 /// caller of this type.
 #[derive(Debug, Default)]
@@ -32,6 +49,8 @@ impl SessionState {
     }
 
     /// Runs one parsed statement on `tree` and returns its output. See [`crate::Session::execute`].
+    /// The commit of a COMMIT, or of an autocommit statement, runs here with `tree` held. A caller
+    /// that shares its tree uses [`SessionState::step`] instead.
     ///
     /// # Errors
     ///
@@ -41,6 +60,28 @@ impl SessionState {
         tree: &mut BTree<V>,
         statement: &Statement,
     ) -> SessionResult<SessionOutput> {
+        match self.step(tree, statement)? {
+            SessionStep::Done(output) => Ok(output),
+            SessionStep::Commit { txn, on_success } => {
+                let outcome = tree.commit(txn);
+                self.finish_commit(on_success, outcome)
+            }
+        }
+    }
+
+    /// Runs one parsed statement on `tree`. A statement that ends in a commit, which is COMMIT or
+    /// an autocommit statement that succeeded, returns [`SessionStep::Commit`] without committing.
+    /// The caller then commits the transaction, with the tree lock released if it shares the tree,
+    /// and calls [`SessionState::finish_commit`] with the result. Nothing else is left to the caller.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Session::execute`].
+    pub fn step<V: Vfs>(
+        &mut self,
+        tree: &mut BTree<V>,
+        statement: &Statement,
+    ) -> SessionResult<SessionStep> {
         self.dispatch(tree, statement)
     }
 
@@ -70,32 +111,33 @@ impl SessionState {
         &mut self,
         tree: &mut BTree<V>,
         statement: &Statement,
-    ) -> SessionResult<SessionOutput> {
+    ) -> SessionResult<SessionStep> {
         match self.txn {
             Some(txn) => {
                 self.statement_run = true;
-                Ok(SessionOutput::Statement(crate::execute::execute(
-                    tree, txn, statement,
-                )?))
+                Ok(SessionStep::Done(SessionOutput::Statement(
+                    crate::execute::execute(tree, txn, statement)?,
+                )))
             }
             None => self.autocommit(tree, statement),
         }
     }
 
     /// Runs one statement in its own serializable transaction. The transaction is recorded as the
-    /// open one while it runs, so that a failure that leaves it open is visible to the caller.
+    /// open one while it runs, so that a failure that leaves it open is visible to the caller. When
+    /// the statement succeeds, the commit is left to the caller as [`SessionStep::Commit`].
     fn autocommit<V: Vfs>(
         &mut self,
         tree: &mut BTree<V>,
         statement: &Statement,
-    ) -> SessionResult<SessionOutput> {
+    ) -> SessionResult<SessionStep> {
         let txn = tree.begin()?;
         self.txn = Some(txn);
         match crate::execute::execute(tree, txn, statement) {
-            Ok(output) => {
-                self.commit(tree)?;
-                Ok(SessionOutput::Statement(output))
-            }
+            Ok(output) => Ok(SessionStep::Commit {
+                txn,
+                on_success: SessionOutput::Statement(output),
+            }),
             Err(error) => {
                 self.rollback(tree)?;
                 Err(error.into())

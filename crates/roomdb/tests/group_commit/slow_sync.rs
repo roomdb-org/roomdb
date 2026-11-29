@@ -3,10 +3,10 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use roomdb::{OsVfs, Vfs};
+use roomdb::{OsFile, OsVfs, Vfs};
 
 use super::slow_sync_file::SlowSyncFile;
 
@@ -16,6 +16,7 @@ pub(crate) struct SlowSync {
     inner: OsVfs,
     pause: Duration,
     syncs: Arc<AtomicU64>,
+    fail: Arc<AtomicBool>,
 }
 
 impl SlowSync {
@@ -24,12 +25,27 @@ impl SlowSync {
             inner: OsVfs,
             pause,
             syncs: Arc::new(AtomicU64::new(0)),
+            fail: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Successful file syncs made through this `Vfs` or its files so far.
     pub(crate) fn syncs(&self) -> u64 {
         self.syncs.load(Ordering::SeqCst)
+    }
+
+    /// Makes the next file sync through this `Vfs` or its files fail with an I/O error, once.
+    pub(crate) fn fail_next_sync(&self) {
+        self.fail.store(true, Ordering::SeqCst);
+    }
+
+    fn wrap(&self, file: OsFile) -> SlowSyncFile {
+        SlowSyncFile::new(
+            file,
+            self.pause,
+            Arc::clone(&self.syncs),
+            Arc::clone(&self.fail),
+        )
     }
 }
 
@@ -38,12 +54,12 @@ impl Vfs for SlowSync {
 
     fn create(&self, path: &str) -> io::Result<Self::File> {
         let file = self.inner.create(path)?;
-        Ok(SlowSyncFile::new(file, self.pause, Arc::clone(&self.syncs)))
+        Ok(self.wrap(file))
     }
 
     fn open(&self, path: &str) -> io::Result<Self::File> {
         let file = self.inner.open(path)?;
-        Ok(SlowSyncFile::new(file, self.pause, Arc::clone(&self.syncs)))
+        Ok(self.wrap(file))
     }
 
     fn exists(&self, path: &str) -> io::Result<bool> {
