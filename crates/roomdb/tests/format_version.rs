@@ -1,12 +1,17 @@
-//! A database file written with the previous format version is refused on open, not misread. The
-//! previous version stored user keys without the 0x01 prefix. The file is produced by the current
-//! code and its version field is then set back to the old value, because the old code is gone.
+//! A database file written with an older format version is refused on open, not misread. Version 5
+//! stored overflow chains without a total length, so a truncated chain read back short. Version 4
+//! stored user keys without the 0x01 prefix. Each file is produced by the current code and its
+//! version field is then set back to the old value, because the old code is gone.
 
 use roomdb::{Database, Error, Options, OsVfs};
 use tempfile::TempDir;
 
+/// The format version this build writes and expects.
+const CURRENT_VERSION: u32 = 6;
+/// The format version before overflow chains recorded their total length.
+const PREVIOUS_VERSION: u32 = 5;
 /// The format version before user keys were prefixed with 0x01.
-const PREVIOUS_VERSION: u32 = 4;
+const OLDER_VERSION: u32 = 4;
 /// The byte offset of the format version in the file header.
 const VERSION_OFFSET: usize = 24;
 
@@ -29,7 +34,7 @@ fn file_with_version(path: &str, version: u32) {
 }
 
 fn expected_message(version: u32) -> String {
-    format!("unsupported format version {version}, expected 5")
+    format!("unsupported format version {version}, expected {CURRENT_VERSION}")
 }
 
 #[test]
@@ -65,6 +70,34 @@ fn a_file_with_the_previous_format_version_is_refused_by_a_read_only_open() {
         }
         Err(other) => panic!("expected a format version refusal, got {other:?}"),
         Ok(_) => panic!("a file with the previous format version was opened"),
+    }
+}
+
+#[test]
+fn a_file_with_an_older_format_version_is_refused_on_open_and_read_only_open() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    file_with_version(&path, OLDER_VERSION);
+
+    match Database::open(&OsVfs, &path, Options::default()) {
+        Err(Error::Corrupt(message)) => {
+            assert!(
+                message.contains(&expected_message(OLDER_VERSION)),
+                "{message}"
+            );
+        }
+        Err(other) => panic!("expected a format version refusal, got {other:?}"),
+        Ok(_) => panic!("a file with an older format version was opened"),
+    }
+    match Database::open_read_only(&OsVfs, &path, Options::default()) {
+        Err(Error::Corrupt(message)) => {
+            assert!(
+                message.contains(&expected_message(OLDER_VERSION)),
+                "{message}"
+            );
+        }
+        Err(other) => panic!("expected a format version refusal, got {other:?}"),
+        Ok(_) => panic!("a file with an older format version was opened read-only"),
     }
 }
 

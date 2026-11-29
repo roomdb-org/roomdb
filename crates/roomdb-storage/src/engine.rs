@@ -37,7 +37,7 @@ pub(crate) use crate::read_state::ReadState;
 use crate::wal::{Lsn, Record, TxnId, Wal};
 
 const MAGIC: &[u8; 8] = b"ROOMDB01";
-const FORMAT_VERSION: u32 = 5;
+const FORMAT_VERSION: u32 = 6;
 const CHECKSUM_CRC32C: u8 = 1;
 const TYPE_HEADER: u8 = 0xF0;
 /// Writer id of a version committed before every open and future snapshot. Purge
