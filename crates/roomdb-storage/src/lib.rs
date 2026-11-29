@@ -26,6 +26,7 @@ mod loom_word;
 mod node;
 mod overflow;
 mod pager;
+mod parent_dir;
 mod ssi;
 mod tuple;
 mod vacuum;

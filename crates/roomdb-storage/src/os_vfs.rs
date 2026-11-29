@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use crate::os_file::OsFile;
 use roomdb_common::Vfs;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
 
@@ -34,8 +34,16 @@ impl Vfs for OsVfs {
         std::fs::remove_file(path)
     }
 
+    #[cfg(unix)]
     fn sync_dir(&self, dir: &str) -> io::Result<()> {
-        File::open(dir)?.sync_all()
+        std::fs::File::open(dir)?.sync_all()
+    }
+
+    /// Windows does not open a directory as a file, so there is nothing to sync here. NTFS
+    /// journals metadata changes, so a create or remove reaches the disk without a directory sync.
+    #[cfg(windows)]
+    fn sync_dir(&self, _dir: &str) -> io::Result<()> {
+        Ok(())
     }
 }
 

@@ -63,6 +63,15 @@ fn line_of(script: &str, prefix: &str) -> usize {
         .unwrap_or_else(|| panic!("no line starts with `{prefix}`"))
 }
 
+/// The report's name for a negative script at `line`. It uses this platform's separator, as
+/// `run_file` does, so the check passes on Windows too.
+fn reported_at(file: &str, line: usize) -> String {
+    format!(
+        "{}:{line}",
+        Path::new("tests/slt_negative").join(file).display()
+    )
+}
+
 #[test]
 fn shipped_scripts_pass() {
     let files = scripts_in("tests/slt");
@@ -91,7 +100,7 @@ fn a_wrong_expected_value_is_reported_at_its_record_line() {
         "wrong report kind:\n{report}"
     );
     assert!(
-        report.contains(&format!("tests/slt_negative/wrong_value.slt:{line}")),
+        report.contains(&reported_at("wrong_value.slt", line)),
         "report should name line {line}:\n{report}"
     );
 }
@@ -106,9 +115,7 @@ fn a_statement_expected_to_fail_that_succeeds_is_reported_at_its_record_line() {
         "wrong report kind:\n{report}"
     );
     assert!(
-        report.contains(&format!(
-            "tests/slt_negative/error_that_succeeds.slt:{line}"
-        )),
+        report.contains(&reported_at("error_that_succeeds.slt", line)),
         "report should name line {line}:\n{report}"
     );
 }
@@ -123,7 +130,7 @@ fn an_error_of_the_wrong_class_is_reported_at_its_record_line() {
         "wrong report kind:\n{report}"
     );
     assert!(
-        report.contains(&format!("tests/slt_negative/wrong_error_class.slt:{line}")),
+        report.contains(&reported_at("wrong_error_class.slt", line)),
         "report should name line {line}:\n{report}"
     );
 }

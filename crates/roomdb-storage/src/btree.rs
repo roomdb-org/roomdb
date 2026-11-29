@@ -40,6 +40,7 @@ use crate::group_commit::GroupCommit;
 use crate::node::{Node, split_internal, split_leaf};
 use crate::overflow;
 use crate::pager::{PageId, check_page_size, corrupt};
+use crate::parent_dir::parent_dir;
 pub use crate::purge_stats::PurgeStats;
 use crate::range_cursor::{RangeCursor, below_lower};
 use crate::removal::Removal;
@@ -2326,14 +2327,6 @@ fn lock_error(e: io::Error) -> Error {
         Error::Locked
     } else {
         Error::Io(e)
-    }
-}
-
-fn parent_dir(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(0) => "/",
-        Some(i) => &path[..i],
-        None => ".",
     }
 }
 

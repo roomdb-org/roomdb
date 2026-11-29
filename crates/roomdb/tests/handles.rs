@@ -5,6 +5,8 @@ use roomdb::{Database, Options, OsVfs};
 use roomdb_testutil::TempDir;
 
 /// The number of files this process has open. Both macOS and Linux list them under `/dev/fd`.
+/// Windows has no such listing, so the file-count test runs on Unix only.
+#[cfg(unix)]
 fn open_files() -> usize {
     std::fs::read_dir("/dev/fd")
         .expect("the open files are listed")
@@ -19,6 +21,7 @@ fn db_path(dir: &TempDir) -> String {
         .to_owned()
 }
 
+#[cfg(unix)]
 #[test]
 fn a_reader_holds_a_few_files_not_one_per_slot() {
     let dir = TempDir::new().expect("temporary directory");

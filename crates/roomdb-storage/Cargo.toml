@@ -13,9 +13,22 @@ fuzzing = ["dep:roomdb-sim"]
 
 [dependencies]
 crc32c = { workspace = true }
-libc = { workspace = true }
 roomdb-common = { version = "0.1.0", path = "../roomdb-common" }
 roomdb-sim = { version = "0.1.0", path = "../roomdb-sim", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+# Only the Win32 modules the OS backend calls: Foundation for CloseHandle and ERROR_NOT_LOCKED,
+# Security for the attributes parameter of CreateFileMappingW, Memory for the mapping calls, and
+# Performance for the monotonic clock.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+] }
 
 [dev-dependencies]
 loom = { workspace = true }

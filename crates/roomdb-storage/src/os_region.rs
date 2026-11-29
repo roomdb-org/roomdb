@@ -36,12 +36,28 @@ impl SharedRegion for OsRegion {
     }
 }
 
+#[cfg(unix)]
 impl Drop for OsRegion {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         // SAFETY: `ptr` and `len` came from one successful `mmap`, unmapped only here.
         unsafe {
             libc::munmap(self.ptr.cast(), self.len);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OsRegion {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        // SAFETY: `ptr` is the base address of the one view from a successful
+        // `MapViewOfFile`, unmapped only here. `len` is not needed: the view is unmapped whole.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.ptr.cast(),
+            });
         }
     }
 }

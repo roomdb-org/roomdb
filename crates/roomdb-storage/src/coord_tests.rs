@@ -1,4 +1,9 @@
+use std::io::{BufRead, BufReader};
+use std::panic::{self, AssertUnwindSafe};
+use std::process::{Command, Stdio};
+
 use super::*;
+use crate::os_vfs::OsVfs;
 use roomdb_common::{Error, Vfs, VfsFile};
 use roomdb_sim::{CrashMode, SimVfs};
 
@@ -676,6 +681,102 @@ mod safe_snapshots {
         let s3 = r.begin_snapshot().unwrap();
         assert_eq!(r.get(s3, &key(0)).unwrap(), Some(value(0, 2)));
         r.commit(s3).unwrap();
+    }
+}
+
+/// Names the database a child process holds a slot on. Set only in the child.
+const CHILD_PATH_VAR: &str = "ROOMDB_COORD_CHILD_PATH";
+
+/// The child side of `killed_process_releases_its_slot_to_the_probe_and_claim`. It attaches a
+/// reader to the database named by `CHILD_PATH_VAR`, publishes a purge snapshot at LSN 100,
+/// prints `READY`, and parks until the parent kills it. Without the variable it does nothing, so
+/// an ordinary test run passes it at once.
+#[test]
+fn child_holds_a_slot_until_killed() {
+    let Ok(path) = std::env::var(CHILD_PATH_VAR) else {
+        return;
+    };
+    let coord = Coord::attach_reader(&OsVfs, &path).unwrap();
+    coord.publish_snapshot(100);
+    println!("READY");
+    loop {
+        std::thread::park();
+    }
+}
+
+/// A process that is killed runs no drop code, so its snapshot word stays in the shared region
+/// and its slot lock goes with the process. This runs real processes over `OsVfs`. While a child
+/// holds a snapshot in its slot, the parent's probe reports the slot live and the snapshot holds
+/// the purge horizon back. After the parent kills and reaps the child, the probe reports the slot
+/// free, the horizon moves past the dead snapshot, and the next attach claims the same slot.
+#[test]
+fn killed_process_releases_its_slot_to_the_probe_and_claim() {
+    let dir = roomdb_testutil::TempDir::new().unwrap();
+    let path = dir.path().join("db.roomdb");
+    let p = path.to_str().unwrap();
+    let mut w = Coord::attach(&OsVfs, p, crate::btree::DEFAULT_MAX_TRANSACTION_AGE_NANOS).unwrap();
+    w.set_stable(100);
+    // The parent holds slot 0, so the child claims the next free slot.
+    let child_slot = 1;
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "coord::tests::child_holds_a_slot_until_killed",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_PATH_VAR, p)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    // Run the checks under catch_unwind, so a failed assertion still kills and reaps the child
+    // before the panic continues. A parked child would otherwise outlive the test.
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        // libtest may print the test name on the same line as READY.
+        loop {
+            let line = lines.next().expect("child exited before READY").unwrap();
+            if line.contains("READY") {
+                break;
+            }
+        }
+
+        w.set_stable(200);
+        assert!(
+            w.is_live(child_slot).unwrap(),
+            "a running child's slot must probe as live"
+        );
+        assert_eq!(
+            w.purge_horizon().unwrap(),
+            100,
+            "a live child's snapshot must hold the horizon back"
+        );
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert!(
+            !w.is_live(child_slot).unwrap(),
+            "a killed child's slot must probe as free"
+        );
+        assert_eq!(
+            w.purge_horizon().unwrap(),
+            200,
+            "a killed child's snapshot must not hold the horizon back"
+        );
+        let claimed = Coord::attach_reader(&OsVfs, p).unwrap();
+        assert_eq!(
+            claimed.slot, child_slot,
+            "the next process must claim the slot the killed child freed"
+        );
+    }));
+
+    let _ = child.kill();
+    let _ = child.wait();
+    if let Err(panic) = outcome {
+        panic::resume_unwind(panic);
     }
 }
 
