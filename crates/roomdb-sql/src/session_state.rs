@@ -11,7 +11,7 @@ use roomdb_storage::{BTree, TxnId};
 use crate::ast::Statement;
 use crate::savepoint_stack::SavepointStack;
 use crate::script_failure::ScriptFailure;
-use crate::session_error::SessionResult;
+use crate::session_error::{SessionError, SessionResult};
 use crate::session_output::SessionOutput;
 
 /// What one statement leaves for its caller to do. See [`SessionState::step`].
@@ -36,6 +36,12 @@ pub enum SessionStep {
 #[derive(Debug, Default)]
 pub struct SessionState {
     pub(crate) txn: Option<TxnId>,
+    /// Whether storage aborted the open transaction when its COMMIT's log sync failed. Storage has
+    /// already ended it, so only ROLLBACK runs, and it clears this without a storage call.
+    pub(crate) aborted: bool,
+    /// Whether the open transaction is the implicit one of an autocommit statement, not one a
+    /// BEGIN opened. Such a transaction has no caller who could ROLLBACK it, so a failed sync ends it.
+    pub(crate) autocommit: bool,
     pub(crate) savepoints: SavepointStack,
     /// Whether a statement has run in the open explicit transaction since BEGIN. SET TRANSACTION is
     /// refused once it has. A statement that failed counts, since it may have read.
@@ -63,7 +69,7 @@ impl SessionState {
         match self.step(tree, statement)? {
             SessionStep::Done(output) => Ok(output),
             SessionStep::Commit { txn, on_success } => {
-                let outcome = tree.commit(txn);
+                let outcome = crate::session_control::commit_in_tree(tree, txn);
                 self.finish_commit(on_success, outcome)
             }
         }
@@ -112,6 +118,9 @@ impl SessionState {
         tree: &mut BTree<V>,
         statement: &Statement,
     ) -> SessionResult<SessionStep> {
+        if self.aborted {
+            return Err(SessionError::TransactionAborted);
+        }
         match self.txn {
             Some(txn) => {
                 self.statement_run = true;
@@ -133,6 +142,7 @@ impl SessionState {
     ) -> SessionResult<SessionStep> {
         let txn = tree.begin()?;
         self.txn = Some(txn);
+        self.autocommit = true;
         match crate::execute::execute(tree, txn, statement) {
             Ok(output) => Ok(SessionStep::Commit {
                 txn,

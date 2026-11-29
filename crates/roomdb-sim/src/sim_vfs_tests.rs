@@ -152,3 +152,46 @@ fn read_past_end_is_unexpected_eof() {
     let err = f.read_at(&mut buf, 0).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 }
+
+#[test]
+fn failed_sync_makes_nothing_durable() {
+    let vfs = SimVfs::new();
+    let mut f = vfs.create("a").unwrap();
+    vfs.sync_dir(".").unwrap();
+    f.write_at(b"hello", 0).unwrap();
+    vfs.fail_next_sync();
+    let error = f.sync().unwrap_err();
+    assert!(error.to_string().contains("injected fault"), "{error}");
+    vfs.crash(CrashMode::DropUnsynced);
+    let f = vfs.open("a").unwrap();
+    assert_eq!(read_all(&f), b"");
+}
+
+#[test]
+fn sync_fault_fails_one_sync_then_disarms_and_leaves_writes_pending() {
+    let vfs = SimVfs::new();
+    let mut f = vfs.create("a").unwrap();
+    vfs.sync_dir(".").unwrap();
+    f.write_at(b"hello", 0).unwrap();
+    vfs.fail_next_sync();
+    assert!(f.sync().is_err());
+    // Writes still succeed, because the fault covers only syncs. The next sync makes all of them
+    // durable, which shows the failed sync left them pending.
+    f.write_at(b"!", 5).unwrap();
+    f.sync().unwrap();
+    vfs.crash(CrashMode::DropUnsynced);
+    let f = vfs.open("a").unwrap();
+    assert_eq!(read_all(&f), b"hello!");
+}
+
+#[test]
+fn crash_disarms_an_armed_sync_fault() {
+    let vfs = SimVfs::new();
+    drop(vfs.create("a").unwrap());
+    vfs.sync_dir(".").unwrap();
+    vfs.fail_next_sync();
+    vfs.crash(CrashMode::DropUnsynced);
+    let mut f = vfs.open("a").unwrap();
+    f.write_at(b"x", 0).unwrap();
+    f.sync().unwrap();
+}

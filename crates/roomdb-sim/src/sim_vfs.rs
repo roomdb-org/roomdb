@@ -35,9 +35,18 @@ impl SimVfs {
         self.lock().fail_budget = Some(n);
     }
 
+    /// Test-only fault injection. The next file sync fails with an injected I/O error and makes
+    /// nothing durable, and the fault then disarms itself. Other operations are unaffected, so a
+    /// test can fail one log sync and still roll back. [`SimVfs::crash`] disarms it.
+    pub fn fail_next_sync(&self) {
+        self.lock().fail_next_sync = true;
+    }
+
     /// Disarms any armed fault without crashing.
     pub fn clear_fault(&self) {
-        self.lock().fail_budget = None;
+        let mut disk = self.lock();
+        disk.fail_budget = None;
+        disk.fail_next_sync = false;
     }
 
     /// How many mutating operations have succeeded since this disk was created. A test runs an
@@ -81,6 +90,7 @@ impl SimVfs {
         }
         // The process that armed an injected fault is gone too.
         disk.fail_budget = None;
+        disk.fail_next_sync = false;
         let created = std::mem::take(&mut disk.created_unsynced);
         for name in created {
             disk.files.remove(&name);
