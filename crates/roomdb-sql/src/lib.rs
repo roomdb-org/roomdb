@@ -165,6 +165,7 @@ pub use row_ops::{
 };
 pub use script_failure::ScriptFailure;
 pub use session::Session;
+pub use session_control::CommitFailure;
 pub use session_error::{SessionError, SessionResult};
 pub use session_output::SessionOutput;
 pub use session_state::{SessionState, SessionStep};

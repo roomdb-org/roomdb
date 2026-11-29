@@ -76,19 +76,26 @@ pub(crate) fn lock<V: Vfs>(tree: &Mutex<BTree<V>>) -> MutexGuard<'_, BTree<V>> {
 /// Commits `txn` on `tree` and returns once its commit is durable and published. The tree lock is
 /// held only to append the commit record and to publish it. The wait for the log sync runs without
 /// the lock, so commits that arrive together share one sync (see `GroupCommit` in roomdb-storage).
-/// Until the commit is published, other transactions do not see it. If the wait fails, the
-/// transaction ends as aborted and the error is returned.
-pub(crate) fn commit_txn<V: Vfs>(tree: &Mutex<BTree<V>>, txn: roomdb_storage::TxnId) -> Result<()> {
+/// Until the commit is published, other transactions do not see it.
+///
+/// A failure says which phase it came from (see [`roomdb_sql::CommitFailure`]). A failed begin
+/// leaves the transaction in the state storage gives it. A failed wait ends it as aborted, because
+/// the caller must not commit it again.
+pub(crate) fn commit_txn<V: Vfs>(
+    tree: &Mutex<BTree<V>>,
+    txn: roomdb_storage::TxnId,
+) -> std::result::Result<(), roomdb_sql::CommitFailure> {
+    use roomdb_sql::CommitFailure;
     let (end, group) = {
         let mut tree = lock(tree);
-        let end = tree.commit_begin(txn)?;
+        let end = tree.commit_begin(txn).map_err(CommitFailure::Begin)?;
         (end, tree.commit_group())
     };
     match group.wait_durable(end) {
-        Ok(()) => lock(tree).commit_finish(txn),
+        Ok(()) => lock(tree).commit_finish(txn).map_err(CommitFailure::Begin),
         Err(error) => {
             lock(tree).commit_abandon(txn);
-            Err(error)
+            Err(CommitFailure::Sync(error))
         }
     }
 }

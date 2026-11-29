@@ -43,7 +43,12 @@
 //! storage refuses with a conflict (the transaction was doomed, or it closed a dependency cycle), or
 //! that finds the transaction expired, ends the transaction too. Storage has already rolled it back,
 //! so the session does not roll it back again: the transaction is closed, and ROLLBACK after it fails
-//! with `NoTransaction`. Any other COMMIT failure leaves the transaction open, and the caller may
+//! with `NoTransaction`.
+//!
+//! A COMMIT whose log sync fails is different. Storage aborts the transaction when the wait fails,
+//! so it is ended in storage, but the session keeps a marker for it. ROLLBACK then succeeds and
+//! clears the marker without a storage call. Until that ROLLBACK, every other statement fails with
+//! `TransactionAborted`. Any other COMMIT failure leaves the transaction open, and the caller may
 //! ROLLBACK it.
 
 use roomdb_common::Error as StorageError;
@@ -137,9 +142,10 @@ impl SessionState {
     }
 
     /// Ends a COMMIT whose commit the caller ran, with the storage result `outcome`. On success the
-    /// transaction ends and `on_success` is returned. On failure the transaction ends too if storage
-    /// ended it (see the module docs), and the error is returned. Any other failure leaves the
-    /// transaction open.
+    /// transaction ends and `on_success` is returned. On a failed begin the transaction ends too if
+    /// storage ended it (see [`storage_ended`]). On a failed log sync storage has aborted it, so the
+    /// session marks it aborted, and ROLLBACK clears the mark. The error is returned in every case.
+    /// Any other failed begin leaves the transaction open.
     ///
     /// # Errors
     ///
@@ -147,24 +153,41 @@ impl SessionState {
     pub fn finish_commit(
         &mut self,
         on_success: SessionOutput,
-        outcome: roomdb_common::Result<()>,
+        outcome: Result<(), CommitFailure>,
     ) -> SessionResult<SessionOutput> {
         match outcome {
             Ok(()) => {
                 self.end_transaction();
                 Ok(on_success)
             }
-            Err(error) => {
+            Err(CommitFailure::Begin(error)) => {
                 if storage_ended(&error) {
                     self.end_transaction();
+                }
+                Err(error.into())
+            }
+            Err(CommitFailure::Sync(error)) => {
+                // Storage aborted the transaction when its wait failed. An autocommit statement has
+                // no caller to ROLLBACK it, so it ends here. An explicit one keeps a marker, so that
+                // ROLLBACK finds it and ends it without a storage call.
+                if self.autocommit {
+                    self.end_transaction();
+                } else {
+                    self.aborted = true;
                 }
                 Err(error.into())
             }
         }
     }
 
-    /// ROLLBACK: undoes the open transaction and ends it. A failure leaves the transaction open.
+    /// ROLLBACK: undoes the open transaction and ends it. A failure leaves the transaction open. A
+    /// transaction that storage aborted after a failed log sync has nothing left to undo, so
+    /// ROLLBACK ends it without calling storage.
     pub(crate) fn rollback<V: Vfs>(&mut self, tree: &mut BTree<V>) -> SessionResult<SessionOutput> {
+        if self.aborted {
+            self.end_transaction();
+            return Ok(SessionOutput::RolledBack);
+        }
         let txn = self.open_txn()?;
         tree.rollback(txn)?;
         self.end_transaction();
@@ -209,6 +232,9 @@ impl SessionState {
 
     /// The transaction the session has open, or `NoTransaction`.
     fn open_txn(&self) -> SessionResult<TxnId> {
+        if self.aborted {
+            return Err(SessionError::TransactionAborted);
+        }
         self.txn.ok_or(SessionError::NoTransaction)
     }
 
@@ -224,8 +250,46 @@ impl SessionState {
     /// Forgets the open transaction and every savepoint in it.
     fn end_transaction(&mut self) {
         self.txn = None;
+        self.aborted = false;
+        self.autocommit = false;
         self.statement_run = false;
         self.savepoints.clear();
+    }
+}
+
+/// Why a COMMIT's storage commit failed. [`SessionState::finish_commit`] acts on the phase, because
+/// the two phases leave the transaction in different states in storage.
+#[derive(Debug)]
+pub enum CommitFailure {
+    /// The commit failed before its log sync was waited for, or while it was published. Storage
+    /// ended the transaction only for the errors [`storage_ended`] names.
+    Begin(StorageError),
+    /// The wait for the commit's log sync failed. Storage has aborted the transaction.
+    Sync(StorageError),
+}
+
+impl CommitFailure {
+    /// The storage error, for a caller that does not need the phase.
+    pub fn into_error(self) -> StorageError {
+        match self {
+            Self::Begin(error) | Self::Sync(error) => error,
+        }
+    }
+}
+
+/// Commits `txn` on `tree` and says which phase failed. [`BTree::commit`] does the same, but it
+/// returns one error for both phases. A read-only tree ends a snapshot, which has no log sync.
+pub(crate) fn commit_in_tree<V: Vfs>(tree: &mut BTree<V>, txn: TxnId) -> Result<(), CommitFailure> {
+    if tree.is_read_only() {
+        return tree.commit(txn).map_err(CommitFailure::Begin);
+    }
+    let end = tree.commit_begin(txn).map_err(CommitFailure::Begin)?;
+    match tree.commit_group().wait_durable(end) {
+        Ok(()) => tree.commit_finish(txn).map_err(CommitFailure::Begin),
+        Err(error) => {
+            tree.commit_abandon(txn);
+            Err(CommitFailure::Sync(error))
+        }
     }
 }
 
@@ -239,8 +303,9 @@ fn storage_level(isolation: Option<IsolationLevel>) -> Isolation {
     }
 }
 
-/// Whether a failed COMMIT has already ended the transaction in storage. A conflict at commit
-/// rolls the transaction back, and an expired transaction was rolled back when it expired.
+/// Whether a failed COMMIT's begin phase has already ended the transaction in storage. A conflict at
+/// commit rolls the transaction back, and an expired transaction was rolled back when it expired.
+/// A failed log sync is not listed here: it is [`CommitFailure::Sync`], which always ends it.
 fn storage_ended(error: &StorageError) -> bool {
     matches!(
         error,
